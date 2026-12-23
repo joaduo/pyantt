@@ -11,8 +11,8 @@ AnTT checks.
 
 ## Status
 
-Research preview. See [`.plans/pyrattle.md`](.plans/pyrattle.md) for the plan
-and [`.plans/architecture.md`](.plans/architecture.md) for the research
+Research preview. See [docs/plan.md](docs/plan.md) for the plan
+and [docs/architecture.md](docs/architecture.md) for the research
 findings.
 
 ## Requirements
