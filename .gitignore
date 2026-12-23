@@ -21,3 +21,15 @@ __pycache__/
 
 # Node
 node_modules/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Generated AnTT projects
+pyrattle-out/

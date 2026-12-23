@@ -1,0 +1,320 @@
+"""AnTT backend: render verification IR to `.antt` files and an
+`antt-project.json`, producing a checkable AnTT library.
+
+Layout written under the output directory::
+
+    antt-project.json
+    src/Lib.antt        -- `pub mod <module>` per Python file
+    src/<module>.antt   -- definitions and specs
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .errors import Loc, PyrattleError
+from .ir import Expr, Function, Sort, Ty
+
+# AnTT keywords a generated name must avoid.
+ANTT_KEYWORDS = frozenset(
+    """
+    data record mod use from where let in unfolding abbrev instance pub mutual
+    open ruleset syntax import as if then else with for while return def class
+    lambda and or not is True False None tt Unit absurd dec elim open'
+    """.split()
+)
+
+_ARITH_OPS = {"+": "◌+◌", "-": "◌-◌", "*": "◌*◌", "//": "◌/◌", "%": "◌%◌", "**": "◌^◌"}
+_INFIX = {"+": "+", "-": "-", "*": "*", "//": "/", "%": "%", "**": "^", "&&": "&&", "||": "||"}
+_INT_TESTS = {"<": "ltb", "<=": "leb", ">": "ltb", ">=": "leb", "==": "eqb"}
+
+# antt surface name -> defining module
+_MODULE_OF = {
+    "ℤ": "native.Int", "of_nat": "native.Int", "neg_of_nat": "native.Int",
+    "neg": "native.Int", "𝟘": "native.Int", "𝟙": "native.Int",
+    "ltb": "native.Int", "leb": "native.Int", "eqb": "native.Int",
+    "linear": "native.Int", "division": "native.Int",
+    "◌+◌": "native.Int", "◌-◌": "native.Int", "◌*◌": "native.Int",
+    "◌/◌": "native.Int", "◌%◌": "native.Int", "◌^◌": "native.Int",
+    "◌<◌": "native.Int", "◌≤◌": "native.Int",
+    "Bool": "std.Bool", "true": "std.Bool", "false": "std.Bool",
+    "cond": "std.Bool", "not": "std.Bool", "beq": "std.Bool",
+    "◌&&◌": "std.Bool", "◌||◌": "std.Bool",
+    "◌≡◌": "std.Path",
+    "◌⊎◌": "std.Logic", "◌↔◌": "std.Logic",
+}
+
+
+def sanitize(name: str, used: set[str]) -> str:
+    """Map a Python identifier to a safe AnTT name."""
+    candidate = name
+    if not candidate or candidate[0].isdigit() or candidate in ANTT_KEYWORDS or not all(
+        c.isalnum() or c == "_" for c in candidate
+    ):
+        candidate = f"v_{name}"
+    base = candidate
+    i = 0
+    while candidate in used:
+        i += 1
+        candidate = f"{base}_{i}"
+    used.add(candidate)
+    return candidate
+
+
+@dataclass
+class _RenderCtx:
+    fn_name: str
+    param_names: dict[str, str]  # python name -> antt name
+    imports: dict[str, set[str]] = field(default_factory=dict)
+
+    def use(self, antt_name: str) -> None:
+        module = _MODULE_OF.get(antt_name)
+        if module is None:
+            return  # prelude names need no import
+        self.imports.setdefault(module, set()).add(antt_name)
+
+
+class _Renderer:
+    def __init__(self) -> None:
+        self.ctx: _RenderCtx | None = None
+
+    # -- expressions ----------------------------------------------------
+
+    def render(self, e: Expr) -> str:
+        assert self.ctx is not None
+        kind = e.kind
+        if kind == "const":
+            v = e.value
+            if e.sort is Sort.INT:
+                if v == 0:
+                    self.ctx.use("𝟘")
+                    return "𝟘"
+                if v == 1:
+                    self.ctx.use("𝟙")
+                    return "𝟙"
+                if v > 1:
+                    self.ctx.use("of_nat")
+                    return f"of_nat {v}"
+                self.ctx.use("neg_of_nat")
+                return f"neg_of_nat {-v}"
+            self.ctx.use("true" if v else "false")
+            return "true" if v else "false"
+        if kind == "nconst":
+            return str(int(e.value))  # ℕ numeral: `^`'s exponent
+        if kind == "pconst":
+            return "Unit {0}" if e.value else "⊥"
+        if kind == "var":
+            return self.ctx.param_names[str(e.value)]
+        if kind == "result":
+            args = " ".join(self.ctx.param_names.values())
+            return f"{self.ctx.fn_name} {args}".rstrip()
+        if kind == "old":
+            return self.render(e.children[0])
+        if kind == "neg":
+            self.ctx.use("neg")
+            return f"neg ({self.render(e.children[0])})"
+        if kind == "not":
+            self.ctx.use("not")
+            return f"not ({self.render(e.children[0])})"
+        if kind == "binop":
+            op = str(e.value)
+            if e.sort is Sort.INT:
+                self.ctx.use(_ARITH_OPS[op])
+            else:
+                self.ctx.use("◌&&◌" if op == "&&" else "◌||◌")
+            return f"({self.render(e.children[0])} {_INFIX[op]} {self.render(e.children[1])})"
+        if kind == "cmp":
+            return self._render_cmp(e)
+        if kind == "ite":
+            self.ctx.use("cond")
+            c, t, el = (self.render(x) for x in e.children)
+            return f"cond ({c}) ({t}) ({el})"
+        if kind == "pand":
+            return f"({self.render(e.children[0])} × {self.render(e.children[1])})"
+        if kind == "por":
+            self.ctx.use("◌⊎◌")
+            return f"({self.render(e.children[0])} ⊎ {self.render(e.children[1])})"
+        if kind == "pnot":
+            return f"¬ ({self.render(e.children[0])})"
+        if kind == "coerce":
+            self.ctx.use("◌≡◌")
+            self.ctx.use("true")
+            return f"({self.render(e.children[0])} ≡ true)"
+        if kind == "all":
+            parts = [self.render(c) for c in e.children]
+            if not parts:
+                return "Unit {0}"
+            return f"({' × '.join(parts)})"
+        if kind == "any":
+            parts = [self.render(c) for c in e.children]
+            if not parts:
+                return "⊥"
+            acc = parts[-1]
+            self.ctx.use("◌⊎◌")
+            for p in reversed(parts[:-1]):
+                acc = f"({p} ⊎ {acc})"
+            return acc
+        raise PyrattleError(f"cannot render IR node {kind!r}", e.loc)
+
+    def _render_cmp(self, e: Expr) -> str:
+        assert self.ctx is not None
+        op = str(e.value)
+        left, right = e.children
+        l, r = self.render(left), self.render(right)
+
+        if e.sort is Sort.BOOL:
+            # body-level comparison -> Bool via ltb/leb/eqb/beq
+            child_sort = left.sort
+            if child_sort is Sort.INT:
+                test = {"<": "ltb", "<=": "leb", ">": "ltb", ">=": "leb", "==": "eqb", "!=": "eqb"}[op]
+                self.ctx.use(test)
+                args = (l, r) if op in ("<", "<=", "==", "!=") else (r, l)
+                out = f"{test} ({args[0]}) ({args[1]})"
+            else:
+                self.ctx.use("beq")
+                out = f"beq ({l}) ({r})"
+            if op == "!=":
+                self.ctx.use("not")
+                return f"not ({out})"
+            return out
+
+        # contract-level comparison -> proposition
+        child_sort = left.sort
+        if op in ("<", "<=", ">", ">="):
+            self.ctx.use("◌<◌" if op in ("<", ">") else "◌≤◌")
+            sym = "<" if op in ("<", ">") else "≤"
+            a, b = (l, r) if op in ("<", "<=") else (r, l)
+            return f"({a} {sym} {b})"
+        # == / !=
+        if child_sort is Sort.PROP:
+            self.ctx.use("◌↔◌")
+            base = f"({l} ↔ {r})"
+        else:
+            self.ctx.use("◌≡◌")
+            base = f"({l} ≡ {r})"
+        if op == "!=":
+            return f"¬ {base}"
+        return base
+
+    # -- declarations ---------------------------------------------------
+
+    def _ty(self, ty: Ty) -> str:
+        if ty is Ty.INT:
+            self.ctx.use("ℤ")  # type: ignore[union-attr]
+            return "ℤ"
+        self.ctx.use("Bool")  # type: ignore[union-attr]
+        return "Bool"
+
+    def render_function(self, fn: Function, antt_name: str, param_names: dict[str, str]) -> str:
+        assert self.ctx is not None
+        self.ctx.fn_name = antt_name
+        self.ctx.param_names = param_names
+
+        lines: list[str] = []
+        if fn.loc:
+            lines.append(f"-- {fn.module}.py:{fn.loc.line} `{fn.name}`")
+        # signature: anonymous telescope of param types -> return type
+        tys = [self._ty(p.ty) for p in fn.params]
+        tys.append(self._ty(fn.return_ty))
+        sig = " → ".join(tys) if tys else "Unit"
+        lines.append(f"{antt_name} : {sig}")
+        if fn.params:
+            binders = " ".join(param_names[p.name] for p in fn.params)
+            lines.append(f"{antt_name} {binders} = {self.render(fn.body)}")
+        else:
+            lines.append(f"{antt_name} = {self.render(fn.body)}")
+        lines.append("")
+
+        # spec: (params) → [requires →] ensures
+        spec_name = f"{antt_name}_spec"
+        telescope: list[str] = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
+        if fn.requires is not None:
+            telescope.append(f"({self.render(fn.requires)})")
+        goal = self.render(fn.ensures) if fn.ensures is not None else "Unit {0}"
+        lines.append(f"{spec_name} : {' → '.join(telescope)} → {goal}")
+        lines.append(f"unfolding {antt_name}")
+        clause_args = [param_names[p.name] for p in fn.params]
+        if fn.requires is not None:
+            clause_args.append(self._hyp_name(set(param_names.values())))
+        proof = self._proof(fn)
+        lines.append(f"{spec_name} {' '.join(clause_args)} = {proof}".rstrip())
+        lines.append("")
+        return "\n".join(lines)
+
+    def _hyp_name(self, taken: set[str]) -> str:
+        for cand in ("h", "h1", "h2", "h3", "h4", "h5"):
+            if cand not in taken:
+                return cand
+        return "h_req"
+
+    def _proof(self, fn: Function) -> str:
+        """Proof term: `tt` for empty ensures, else `first_of (omega, grind)`.
+
+        `omega` is the fast path for linear arithmetic; `grind` adds case
+        splits (needed for `cond`/if bodies and Bool tests). Both share the
+        `linear` ruleset for ℤ, plus `division` when `/` or `%` appear.
+        """
+        if fn.ensures is None:
+            return "tt"
+        if fn.ensures.kind == "pconst" and fn.ensures.value:
+            return "tt"  # goal is `Unit`
+        sets = ["linear"]
+        trees = [fn.ensures, fn.body] + ([fn.requires] if fn.requires else [])
+        if any(self._uses_divmod(t) for t in trees):
+            sets.append("division")
+            self.ctx.use("division")  # type: ignore[union-attr]
+        self.ctx.use("linear")  # type: ignore[union-attr]
+        lst = f"({', '.join(sets)})"
+        return f"first_of (omega {lst}, grind {lst})"
+
+    @staticmethod
+    def _uses_divmod(e: Expr) -> bool:
+        if e.kind == "binop" and e.value in ("//", "%"):
+            return True
+        return any(_Renderer._uses_divmod(c) for c in e.children)
+
+
+def render_project(functions: list[Function], antt_home: str) -> dict[str, str]:
+    """Render all functions to {relative_path: text} for the AnTT project."""
+    by_module: dict[str, list[Function]] = {}
+    for fn in functions:
+        by_module.setdefault(fn.module, []).append(fn)
+
+    files: dict[str, str] = {}
+    lib_mods: list[str] = []
+    for module, fns in sorted(by_module.items()):
+        antt_mod = sanitize(module, set())
+        lib_mods.append(antt_mod)
+        renderer = _Renderer()
+        renderer.ctx = _RenderCtx(fn_name="", param_names={})
+        chunks: list[str] = []
+        used_names: set[str] = set()
+        for fn in fns:
+            antt_fn = sanitize(fn.name, used_names)
+            fn_used = {antt_fn}
+            param_names = {p.name: sanitize(p.name, fn_used) for p in fn.params}
+            chunks.append(renderer.render_function(fn, antt_fn, param_names))
+        imports = renderer.ctx.imports
+        header = [f"-- Generated by PyRattle from {module}.py — do not edit by hand."]
+        for mod in sorted(imports):
+            names = ", ".join(sorted(imports[mod]))
+            header.append(f"from {mod} use {names}")
+        files[f"src/{antt_mod}.antt"] = "\n".join(header) + "\n\n" + "\n".join(chunks)
+
+    files["src/Lib.antt"] = (
+        "-- Generated by PyRattle.\n" + "".join(f"pub mod {m}\n" for m in lib_mods)
+    )
+    files["antt-project.json"] = json.dumps(
+        {
+            "name": "pyrattle",
+            "mounts": {
+                "std": str(Path(antt_home) / "lib"),
+                "native": str(Path(antt_home) / "lib" / "native"),
+            },
+            "native-extensions": ["nat"],
+        },
+        indent=2,
+    )
+    return files
