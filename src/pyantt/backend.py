@@ -17,7 +17,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .errors import Loc, PyanttError
-from .ir import LOOP_ACC, LOOP_CAP, LOOP_FUEL, Expr, Function, LoopHelper, Sort, Ty
+from .ir import (
+    LOOP_ACC,
+    LOOP_CAP,
+    LOOP_FUEL,
+    Expr,
+    Function,
+    LoopHelper,
+    Sort,
+    Ty,
+    ty_of_sort,
+)
 
 # AnTT keywords a generated name must avoid.
 ANTT_KEYWORDS = frozenset(
@@ -46,6 +56,8 @@ _MODULE_OF = {
     "Bool": "std.Bool", "true": "std.Bool", "false": "std.Bool",
     "cond": "std.Bool", "not": "std.Bool", "beq": "std.Bool",
     "◌&&◌": "std.Bool", "◌||◌": "std.Bool",
+    "Option": "std.Option", "Option-elim": "std.Option",
+    "some": "std.Option", "none": "std.Option", "get_or": "std.Option",
     "◌≡◌": "std.Path",
     "◌⊎◌": "std.Logic", "◌↔◌": "std.Logic",
     # RattleIeee (vendored IEEE-754 binary64 model)
@@ -189,6 +201,33 @@ class _Renderer:
             return f"({self.render(e.children[0])} {_INFIX[op]} {self.render(e.children[1])})"
         if kind == "cmp":
             return self._render_cmp(e)
+        if kind == "tuple":
+            parts = []
+            for c in e.children:
+                s = self.render(c)
+                if " " in s and not s.startswith("("):
+                    s = f"({s})"
+                parts.append(s)
+            return "(" + ", ".join(parts) + ")"
+        if kind == "some":
+            self.ctx.use("some")
+            s = self.render(e.children[0])
+            if " " in s and not s.startswith("("):
+                s = f"({s})"
+            return f"some {s}"
+        if kind == "none":
+            self.ctx.use("none")
+            return "none"
+        if kind == "isnone":
+            self.ctx.use("Option-elim")
+            c = self.render(e.children[0])
+            if " " in c and not c.startswith("("):
+                c = f"({c})"
+            self.ctx.use("true")
+            self.ctx.use("false")
+            if e.value == "is_none":
+                return f"Option-elim ({c}) true (λ _a. false)"
+            return f"Option-elim ({c}) false (λ _a. true)"
         if kind == "ite":
             self.ctx.use("cond")
             c, t, el = (self.render(x) for x in e.children)
@@ -254,9 +293,15 @@ class _Renderer:
                 self.ctx.use(test)
                 args = (l, r) if op in ("<", "<=", "==", "!=") else (r, l)
                 out = f"{test} ({args[0]}) ({args[1]})"
-            else:
+            elif child_sort is Sort.BOOL:
                 self.ctx.use("beq")
                 out = f"beq ({l}) ({r})"
+            else:
+                raise PyanttError(
+                    f"no Bool-valued equality on sort {child_sort.value} "
+                    "(the frontend should have rejected this)",
+                    e.loc,
+                )
             if op == "!=":
                 self.ctx.use("not")
                 return f"not ({out})"
@@ -283,14 +328,30 @@ class _Renderer:
     # -- declarations ---------------------------------------------------
 
     def _ty(self, ty: Ty) -> str:
-        if ty is Ty.INT:
+        if ty.kind == "int":
             self.ctx.use("ℤ")  # type: ignore[union-attr]
             return "ℤ"
-        if ty is Ty.FLOAT:
+        if ty.kind == "float":
             self.ctx.use("Float")  # type: ignore[union-attr]
             return "Float"
-        self.ctx.use("Bool")  # type: ignore[union-attr]
-        return "Bool"
+        if ty.kind == "bool":
+            self.ctx.use("Bool")  # type: ignore[union-attr]
+            return "Bool"
+        if ty.kind == "tuple":
+            # AnTT `×` is a flat n-ary product — `tuple[tuple[int]]` still
+            # needs parens around each element type for legibility.
+            return "(" + " × ".join(self._ty(a) for a in ty.args) + ")"
+        if ty.kind == "option":
+            if not ty.args:
+                raise PyanttError(
+                    "cannot render `Optional[?]` — the element type is unknown"
+                )
+            self.ctx.use("Option")  # type: ignore[union-attr]
+            inner = self._ty(ty.args[0])
+            if " " in inner and not inner.startswith("("):
+                inner = f"({inner})"
+            return f"Option {inner}"
+        raise PyanttError(f"cannot render type kind {ty.kind!r}")
 
     def render_function(
         self, fn: Function, antt_name: str, spec_name: str, param_names: dict[str, str]
@@ -324,6 +385,14 @@ class _Renderer:
         unfold_names = [antt_name]
         for h in fn.loops:
             unfold_names.append(self.ctx.loop_names[h.id])
+        # `Option-elim` is unfoldable: spec goals reduce through a body's
+        # `x is None` test only when it's named on the unfolding line.
+        if any(
+            _expr_has_kind(t, "isnone")
+            for t in (fn.body, *fn.requires, *fn.ensures)
+        ):
+            unfold_names.append("Option-elim")
+            self.ctx.use("Option-elim")
         lines.append(f"unfolding {' '.join(unfold_names)}")
         clause_args = [param_names[p.name] for p in fn.params]
         taken = set(clause_args) | set(self.ctx.antt_names.values())
@@ -391,7 +460,7 @@ class _Renderer:
         self.ctx.use("ℕ")
         sig_tys = ["ℕ"]
         for _, sort in h.caps:
-            sig_tys.append(self._ty(_SORT_TY[sort]))
+            sig_tys.append(self._ty(_scalar_ty(sort)))
         sig_tys.extend("ℤ" for _ in h.accs)
         self.ctx.use("ℤ")
         ret = "ℤ" if len(h.accs) == 1 else "(" + " × ".join("ℤ" for _ in h.accs) + ")"
@@ -409,7 +478,7 @@ class _Renderer:
         # spec: clause-style recursive proof of the affine invariant
         telescope = [f"({f_name} : ℕ)"]
         for (c, sort), name in zip(h.caps, cap_binders):
-            telescope.append(f"({name} : {self._ty(_SORT_TY[sort])})")
+            telescope.append(f"({name} : {self._ty(_scalar_ty(sort))})")
         for a, name in zip(h.accs, acc_binders):
             telescope.append(f"({name} : ℤ)")
         fuel_v = Expr("var", Sort.NAT, value=LOOP_FUEL)
@@ -427,7 +496,7 @@ class _Renderer:
                 children=(
                     lhs_call
                     if len(h.accs) == 1
-                    else Expr("proj", Sort.INT, children=(lhs_call,), value=j),
+                    else Expr.proj(lhs_call, j),
                     _loop_psi(a, d),
                 ),
             )
@@ -533,7 +602,7 @@ class _Renderer:
                 lhs = (
                     site
                     if len(h.accs) == 1
-                    else Expr("proj", site.sort, children=(site,), value=j)
+                    else Expr.proj(site, j)
                 )
                 psi = _subst_contract(_loop_psi(a, d), pmap, site)
                 en_exprs.append(
@@ -635,7 +704,14 @@ def _call_sites(body: Expr) -> list[Expr]:
     return out
 
 
-_SORT_TY = {Sort.INT: Ty.INT, Sort.BOOL: Ty.BOOL, Sort.FLOAT: Ty.FLOAT}
+def _scalar_ty(sort: Sort) -> Ty:
+    ty = ty_of_sort(sort)
+    assert ty is not None, f"non-scalar sort {sort}"
+    return ty
+
+
+def _expr_has_kind(e: Expr, kind: str) -> bool:
+    return e.kind == kind or any(_expr_has_kind(c, kind) for c in e.children)
 
 
 def _loop_sites(body: Expr) -> list[Expr]:
@@ -740,7 +816,7 @@ def _expr_uses_float(e: Expr) -> bool:
 
 def _project_uses_float(functions: list[Function]) -> bool:
     for fn in functions:
-        if fn.return_ty is Ty.FLOAT or any(p.ty is Ty.FLOAT for p in fn.params):
+        if fn.return_ty == Ty.FLOAT or any(p.ty == Ty.FLOAT for p in fn.params):
             return True
         trees = [fn.body, *fn.requires, *fn.ensures]
         for h in fn.loops:

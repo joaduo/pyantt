@@ -30,7 +30,7 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from .errors import Loc, PyanttError
-from .ir import LOOP_ACC, LOOP_CAP, LOOP_FUEL, Expr, LoopHelper, Sort
+from .ir import LOOP_ACC, LOOP_CAP, LOOP_FUEL, Expr, LoopHelper, Sort, Ty
 
 _STAGE1 = "needs a manual proof (Stage 1) or a later roadmap stage"
 
@@ -485,7 +485,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
         )
         loopcall = Expr(
             "loopcall",
-            Sort.INT,
+            Sort.INT if len(accs) == 1 else Sort.TUPLE,
             children=(
                 fuel,
                 *(env[c] for c, _ in caps),
@@ -493,13 +493,14 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
             ),
             value=helper.id,
             loc=loc,
+            ty=Ty.INT if len(accs) == 1 else Ty.tuple(*(Ty.INT for _ in accs)),
         )
         acc_delta = dict(helper_accs)
         for j, name in enumerate(accs):
             entries[name] = (
                 loopcall
                 if len(accs) == 1
-                else Expr("proj", Sort.INT, children=(loopcall,), value=j, loc=loc)
+                else Expr.proj(loopcall, j, loc=loc)
             )
 
     # class-B recomputes: E(i ↦ i_last, acc ↦ entry + (q - 1)·d, caps ↦ env)

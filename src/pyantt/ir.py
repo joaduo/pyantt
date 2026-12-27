@@ -6,6 +6,8 @@ and AnTT's surface syntax. Expressions are tagged nodes carrying a *sort*:
 - ``Sort.INT``   — AnTT's ``ℤ`` (native integers)
 - ``Sort.BOOL``  — AnTT's ``Bool``
 - ``Sort.FLOAT`` — ``RattleIeee.Float`` (IEEE-754 binary64)
+- ``Sort.TUPLE`` — AnTT's ``×`` (flat n-ary product)
+- ``Sort.OPTION`` — ``std.Option``
 - ``Sort.PROP``  — a proposition (a ``Type`` that is a proposition)
 
 The frontend produces well-sorted IR; the backend renders it to AnTT text.
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 from enum import Enum
+from typing import ClassVar
 
 from .errors import Loc
 
@@ -25,22 +28,84 @@ class Sort(Enum):
     FLOAT = "float"
     PROP = "prop"
     NAT = "nat"  # native ℕ — loop fuel only (not a first-class Ty)
+    TUPLE = "tuple"
+    OPTION = "option"
 
 
-class Ty(Enum):
-    """The first-class types of the subset."""
+@dataclasses.dataclass(frozen=True)
+class Ty:
+    """A first-class type of the subset.
 
-    INT = "int"
-    BOOL = "bool"
-    FLOAT = "float"
+    Scalar types are singletons — ``Ty.INT``, ``Ty.BOOL``, ``Ty.FLOAT``
+    are class attributes pointing at shared instances, so both
+    ``ty is Ty.INT`` and ``ty == Ty.INT`` hold. Parameterized types are
+    built with ``Ty.tuple(t1, t2, …)`` / ``Ty.option(inner)``;
+    ``Ty.option()`` with no argument is ``Optional[?]`` (bare ``none``
+    whose element type is unknown — it never equals a fully-known option).
+    """
+
+    kind: str  # "int" | "bool" | "float" | "tuple" | "option"
+    args: tuple["Ty", ...] = ()
+
+    INT: ClassVar["Ty"]
+    BOOL: ClassVar["Ty"]
+    FLOAT: ClassVar["Ty"]
 
     @property
     def sort(self) -> Sort:
-        if self is Ty.INT:
-            return Sort.INT
-        if self is Ty.FLOAT:
-            return Sort.FLOAT
-        return Sort.BOOL
+        return {
+            "int": Sort.INT,
+            "bool": Sort.BOOL,
+            "float": Sort.FLOAT,
+            "tuple": Sort.TUPLE,
+            "option": Sort.OPTION,
+        }[self.kind]
+
+    @property
+    def value(self) -> str:
+        """Python-style display name for messages (`tuple[int, bool]`)."""
+        if self.kind == "tuple":
+            return "tuple[" + ", ".join(a.value for a in self.args) + "]"
+        if self.kind == "option":
+            inner = self.args[0].value if self.args else "?"
+            return f"Optional[{inner}]"
+        return self.kind
+
+    @staticmethod
+    def tuple(*args: "Ty") -> "Ty":
+        return Ty("tuple", tuple(args))
+
+    @staticmethod
+    def option(inner: "Ty | None" = None) -> "Ty":
+        return Ty("option", () if inner is None else (inner,))
+
+
+Ty.INT = Ty("int")
+Ty.BOOL = Ty("bool")
+Ty.FLOAT = Ty("float")
+
+_SORT_TY = {
+    Sort.INT: Ty.INT,
+    Sort.BOOL: Ty.BOOL,
+    Sort.FLOAT: Ty.FLOAT,
+}
+
+
+def ty_of_sort(sort: Sort) -> Ty | None:
+    """The scalar ``Ty`` for a sort, or ``None`` for PROP/NAT/data sorts."""
+    return _SORT_TY.get(sort)
+
+
+def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
+    """Whether two (possibly unknown) types may denote the same type.
+
+    ``Optional[?]`` — a bare ``none`` whose element type is unknown — is
+    compatible with any ``Optional``; ``None`` (untracked) is compatible
+    with everything.
+    """
+    if l is None or r is None or l == r:
+        return True
+    return l.kind == r.kind == "option" and (not l.args or not r.args)
 
 
 # IR node kinds (Expr.kind):
@@ -55,8 +120,14 @@ class Ty(Enum):
 #            @pyantt.contract function (contracts may not contain calls)
 #   loopcall value: LoopHelper id — a generated loop-helper application;
 #            children: (fuel, *cap args, *acc args) where fuel is `tonat`
-#   proj     value: int index, children: (loopcall,) — `.j` of a tuple
-#            helper result (only emitted for multi-accumulator helpers)
+#   proj     value: int index, children: (tuple-sorted e,) — `.j`
+#            projection (tuple subscripts, unpacking, multi-acc loopcalls)
+#   tuple    children: element exprs — an n-ary `×` literal (n >= 2)
+#   some     children: (e,) — `Option.some`; ty OPTION(inner)
+#   none     bare `None` — `Option.none`; ty OPTION(inner) or OPTION()
+#            when the element type is unknown
+#   isnone   value: "is_none" | "is_not_none", children: (option e,) —
+#            the `x is None` / `x is not None` Bool test
 #   tonat    children: (e,)            ℤ -> ℕ saturating `up` (loop fuel)
 #   ofnat    children: (e,)            ℕ -> ℤ `of_nat` (fuel back to ℤ)
 #   neg      children: (e,)            int unary minus
@@ -82,18 +153,19 @@ class Expr:
     children: tuple["Expr", ...] = ()
     value: object = None
     loc: Loc | None = None
+    ty: Ty | None = None  # populated where known; None for PROP/NAT sorts
 
     # -- convenience constructors -------------------------------------
 
     @staticmethod
     def const(value: int | bool | float, loc: Loc | None = None) -> "Expr":
         if isinstance(value, bool):
-            sort = Sort.BOOL
+            ty = Ty.BOOL
         elif isinstance(value, float):
-            sort = Sort.FLOAT
+            ty = Ty.FLOAT
         else:
-            sort = Sort.INT
-        return Expr("const", sort, value=value, loc=loc)
+            ty = Ty.INT
+        return Expr("const", ty.sort, value=value, loc=loc, ty=ty)
 
     @staticmethod
     def pconst(value: bool, loc: Loc | None = None) -> "Expr":
@@ -101,15 +173,56 @@ class Expr:
 
     @staticmethod
     def var(name: str, ty: Ty, loc: Loc | None = None) -> "Expr":
-        return Expr("var", ty.sort, value=name, loc=loc)
+        return Expr("var", ty.sort, value=name, loc=loc, ty=ty)
 
     @staticmethod
     def result(ty: Ty, loc: Loc | None = None) -> "Expr":
-        return Expr("result", ty.sort, loc=loc)
+        return Expr("result", ty.sort, loc=loc, ty=ty)
 
     @staticmethod
     def old(inner: "Expr", loc: Loc | None = None) -> "Expr":
-        return Expr("old", inner.sort, children=(inner,), loc=loc)
+        return Expr("old", inner.sort, children=(inner,), loc=loc, ty=inner.ty)
+
+    @staticmethod
+    def tuple(children: tuple["Expr", ...], ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
+        if ty is None:
+            elem_tys = tuple(c.ty for c in children)
+            ty = (
+                Ty.tuple(*elem_tys)
+                if all(t is not None for t in elem_tys)
+                else None
+            )
+        return Expr("tuple", Sort.TUPLE, children=children, loc=loc, ty=ty)
+
+    @staticmethod
+    def proj(inner: "Expr", index: int, loc: Loc | None = None) -> "Expr":
+        if inner.kind == "tuple":
+            # `.j` of a literal collapses at IR level — AnTT can't infer a
+            # bare literal's type for the projection anyway.
+            return inner.children[index]
+        ty = None
+        if inner.ty is not None and inner.ty.kind == "tuple":
+            ty = inner.ty.args[index]
+        sort = ty.sort if ty is not None else Sort.INT
+        return Expr("proj", sort, children=(inner,), value=index, loc=loc, ty=ty)
+
+    @staticmethod
+    def some(inner: "Expr", ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
+        return Expr(
+            "some", Sort.OPTION, children=(inner,), loc=loc,
+            ty=ty if ty is not None else Ty.option(inner.ty),
+        )
+
+    @staticmethod
+    def none(ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
+        return Expr("none", Sort.OPTION, loc=loc, ty=ty if ty is not None else Ty.option())
+
+    @staticmethod
+    def isnone(inner: "Expr", negate: bool, loc: Loc | None = None) -> "Expr":
+        return Expr(
+            "isnone", Sort.BOOL, children=(inner,),
+            value="is_not_none" if negate else "is_none", loc=loc, ty=Ty.BOOL,
+        )
 
     @staticmethod
     def all_of(args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":

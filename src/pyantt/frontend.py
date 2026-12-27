@@ -9,7 +9,7 @@ import ast
 from pathlib import Path
 
 from .body import BodyCompiler
-from .contracts import ContractContext, translate_contract
+from .contracts import ContractContext, annotation_ty, translate_contract
 from .errors import Loc, PyanttError
 from .ir import Expr, Function, Param, Signature, Ty
 
@@ -82,12 +82,12 @@ def _extract_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Signatur
     params = tuple(
         Param(
             arg.arg,
-            _annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg)),
+            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg)),
             Loc.from_node(arg),
         )
         for arg in positional
     )
-    return_ty = _annotation_ty(node.returns, f"return type of `{node.name}`", loc)
+    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
     return Signature(params, return_ty)
 
 
@@ -191,27 +191,6 @@ def _contract_decorator(
     return None
 
 
-def _annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
-    if node is None:
-        raise PyanttError(f"{what} lacks a type annotation (only `int`, `float` and `bool` are supported)", loc)
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        name = node.value
-    elif isinstance(node, ast.Name):
-        name = node.id
-    else:
-        raise PyanttError(
-            f"unsupported annotation for {what}: only `int`, `float` and `bool` are supported", loc
-        )
-    if name == "int":
-        return Ty.INT
-    if name == "bool":
-        return Ty.BOOL
-    if name == "float":
-        return Ty.FLOAT
-    raise PyanttError(
-        f"unsupported type `{name}` for {what}: only `int`, `float` and `bool` are supported", loc
-    )
-
 
 def _extract_function(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -247,11 +226,11 @@ def _extract_function(
                 "parameter name `result` is reserved (it is `pr.var.result` in contracts)",
                 Loc.from_node(arg),
             )
-        ty = _annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg))
+        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg))
         params[arg.arg] = ty
         param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
 
-    return_ty = _annotation_ty(node.returns, f"return type of `{node.name}`", loc)
+    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
 
     requires_asts, ensures_asts = _contract_args(deco, pr_aliases, loc)
 

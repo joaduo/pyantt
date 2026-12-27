@@ -343,7 +343,7 @@ def f(x: int) -> int:
 
 
 def test_unsupported_type_annotation(tmp_path):
-    with pytest.raises(PyanttError, match="only `int`, `float` and `bool`"):
+    with pytest.raises(PyanttError, match="unsupported type `str`"):
         parse_file(write(tmp_path, """
 import pyantt as pr
 

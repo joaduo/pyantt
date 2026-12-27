@@ -20,9 +20,17 @@ from __future__ import annotations
 
 import ast
 
-from .contracts import FLOAT_ARITH_OPS, float_arith, power_expr, promote_pair
+from .contracts import (
+    FLOAT_ARITH_OPS,
+    annotation_ty,
+    float_arith,
+    is_none_literal,
+    power_expr,
+    promote_pair,
+    tuple_index,
+)
 from .errors import Loc, PyanttError
-from .ir import Expr, LoopHelper, Signature, Sort, Ty
+from .ir import Expr, LoopHelper, Signature, Sort, Ty, tys_compatible
 from .loops import analyze_for
 
 INT_BINOPS = {
@@ -107,7 +115,10 @@ class BodyCompiler:
                         "`return` without a value is not supported (None is not a PyAnTT type)",
                         Loc.from_node(stmt),
                     )
-                term = self._value(stmt.value, env)
+                term = self._value_in(
+                    stmt.value, env, self.return_ty,
+                    desc="return type mismatch: expected ",
+                )
                 if term.sort is not self.return_ty.sort:
                     raise PyanttError(
                         f"return type mismatch: expected {self.return_ty.value}, "
@@ -141,23 +152,73 @@ class BodyCompiler:
         return _Seq(env, None, False)
 
     def _assign(self, targets: list[ast.expr], value: ast.expr, env: dict[str, Expr]) -> dict[str, Expr]:
-        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+        if len(targets) != 1:
             raise PyanttError(
-                "only assignment to a plain name is supported",
+                "only a single assignment target is supported",
                 Loc.from_node(targets[0] if targets else value),
             )
-        name = targets[0].id
-        new_env = env.copy()
-        new_env[name] = self._value(value, env)
-        self.possibly_unbound.discard(name)
-        return new_env
+        target = targets[0]
+        if isinstance(target, ast.Name):
+            new_env = env.copy()
+            new_env[target.id] = self._value(value, env)
+            self.possibly_unbound.discard(target.id)
+            return new_env
+        if isinstance(target, (ast.Tuple, ast.List)):
+            new_env = env.copy()
+            self._unpack_target(target, self._value(value, env), new_env)
+            return new_env
+        raise PyanttError(
+            "only assignment to a plain name or tuple unpacking is supported",
+            Loc.from_node(target),
+        )
+
+    def _unpack_target(self, target: ast.expr, term: Expr, new_env: dict[str, Expr]) -> None:
+        """`a, b = f()` / `a, b = (e1, e2)` — bind each name to a `.j`
+        projection of the right-hand tuple. Nested targets recurse."""
+        loc = Loc.from_node(target)
+        if term.ty is None or term.ty.kind != "tuple":
+            raise PyanttError(
+                "tuple unpacking requires a value of tuple type "
+                "(a tuple literal or a call returning `tuple[…]`)",
+                loc,
+            )
+        elts = target.elts  # type: ignore[union-attr]
+        if len(elts) != len(term.ty.args):
+            raise PyanttError(
+                f"cannot unpack {len(term.ty.args)} values into {len(elts)} names",
+                loc,
+            )
+        for j, elt in enumerate(elts):
+            piece = Expr.proj(term, j, loc=Loc.from_node(elt))
+            if isinstance(elt, ast.Name):
+                new_env[elt.id] = piece
+                self.possibly_unbound.discard(elt.id)
+            elif isinstance(elt, (ast.Tuple, ast.List)):
+                self._unpack_target(elt, piece, new_env)
+            else:
+                raise PyanttError(
+                    "only names (and nested tuples) are supported in unpacking targets",
+                    Loc.from_node(elt),
+                )
 
     def _ann_assign(self, stmt: ast.AnnAssign, env: dict[str, Expr]) -> dict[str, Expr]:
         if not isinstance(stmt.target, ast.Name):
             raise PyanttError("annotated assignment only supports plain names", Loc.from_node(stmt))
         if stmt.value is None:
             raise PyanttError("declaration without assignment is not supported", Loc.from_node(stmt))
-        return self._assign([stmt.target], stmt.value, env)
+        declared = annotation_ty(
+            stmt.annotation,
+            f"variable `{stmt.target.id}`",
+            Loc.from_node(stmt.annotation),
+        )
+        term = self._value_in(
+            stmt.value, env, declared,
+            desc=f"variable `{stmt.target.id}` is annotated ",
+        )
+        new_env = env.copy()
+        new_env[stmt.target.id] = term
+        self.possibly_unbound.discard(stmt.target.id)
+        return new_env
 
     def _aug_assign(self, stmt: ast.AugAssign, env: dict[str, Expr]) -> dict[str, Expr]:
         if not isinstance(stmt.target, ast.Name):
@@ -185,7 +246,7 @@ class BodyCompiler:
                     Loc.from_node(stmt),
                 )
             combined = power_expr(current, rhs, Loc.from_node(stmt)) if op == "**" else Expr(
-                "binop", Sort.INT, value=op, children=(current, rhs), loc=Loc.from_node(stmt)
+                "binop", Sort.INT, value=op, children=(current, rhs), loc=Loc.from_node(stmt), ty=Ty.INT
             )
         new_env = env.copy()
         new_env[name] = combined
@@ -207,7 +268,7 @@ class BodyCompiler:
                     "unreachable statement after an `if` whose branches all return",
                     Loc.from_node(stmts[i + 1]),
                 )
-            return _Seq(env, Expr("ite", self.return_ty.sort, children=(test, ret_t, ret_e), loc=loc), True)
+            return _Seq(env, Expr("ite", self.return_ty.sort, children=(test, ret_t, ret_e), loc=loc, ty=self.return_ty), True)
 
         # environment seen by the continuation
         if nr_t:
@@ -222,7 +283,7 @@ class BodyCompiler:
         def combine(then_term: Expr | None, else_term: Expr | None) -> Expr | None:
             if then_term is None or else_term is None:
                 return None
-            return Expr("ite", self.return_ty.sort, children=(test, then_term, else_term), loc=loc)
+            return Expr("ite", self.return_ty.sort, children=(test, then_term, else_term), loc=loc, ty=self.return_ty)
 
         if nr_t:
             return _Seq(cont.env, combine(ret_t, cont.term), cont.noreturn)
@@ -238,18 +299,34 @@ class BodyCompiler:
         for name in env_t.keys() | env_e.keys():
             vt, ve = env_t.get(name), env_e.get(name)
             if vt is not None and ve is not None:
+                if not tys_compatible(vt.ty, ve.ty):
+                    raise PyanttError(
+                        f"variable `{name}` has different types across branches "
+                        f"({vt.ty.value} vs {ve.ty.value})",
+                        test.loc,
+                    )
                 if vt == ve:
                     merged[name] = vt
                 else:
-                    merged[name] = Expr("ite", vt.sort, children=(test, vt, ve), loc=test.loc)
+                    merged[name] = Expr("ite", vt.sort, children=(test, vt, ve), loc=test.loc, ty=vt.ty or ve.ty)
             elif vt is not None:
                 if name in base:
-                    merged[name] = Expr("ite", vt.sort, children=(test, vt, base[name]), loc=test.loc)
+                    if not tys_compatible(vt.ty, base[name].ty):
+                        raise PyanttError(
+                            f"variable `{name}` has different types across branches",
+                            test.loc,
+                        )
+                    merged[name] = Expr("ite", vt.sort, children=(test, vt, base[name]), loc=test.loc, ty=vt.ty or base[name].ty)
                 else:
                     maybe_unbound.add(name)
             else:
                 if name in base:
-                    merged[name] = Expr("ite", ve.sort, children=(test, base[name], ve), loc=test.loc)
+                    if not tys_compatible(ve.ty, base[name].ty):
+                        raise PyanttError(
+                            f"variable `{name}` has different types across branches",
+                            test.loc,
+                        )
+                    merged[name] = Expr("ite", ve.sort, children=(test, base[name], ve), loc=test.loc, ty=ve.ty or base[name].ty)
                 else:
                     maybe_unbound.add(name)
         self.possibly_unbound |= maybe_unbound
@@ -293,14 +370,76 @@ class BodyCompiler:
     def _value(self, node: ast.expr, env: dict[str, Expr]) -> Expr:
         return self._value_in(node, env)
 
-    def _value_in(self, node: ast.expr, env: dict[str, Expr]) -> Expr:
+    def _value_in(
+        self,
+        node: ast.expr,
+        env: dict[str, Expr],
+        expected: Ty | None = None,
+        desc: str = "",
+    ) -> Expr:
+        """Compile an expression, then apply the expected type (if any).
+
+        `expected` drives inference for `None`/`Some`/implicit `some`
+        wrapping — see `_expect`. `desc` prefixes mismatch errors.
+        """
+        term = self._term(node, env, expected)
+        return self._expect(term, expected, Loc.from_node(node), desc)
+
+    def _expect(self, term: Expr, expected: Ty | None, loc: Loc, desc: str) -> Expr:
+        """Apply an expected type to a produced term.
+
+        A term whose `ty` equals `expected` passes through; a bare `none`
+        of unknown element type is re-typed; a non-Optional term in an
+        `Optional[T]` position is wrapped in `some` (the subset's implicit
+        wrap — `return 5` in a `-> int | None` function means `Some 5`).
+        Everything else is a type error (or a sort check when `ty` is
+        untracked).
+        """
+        if expected is None or term.ty == expected:
+            return term
+        ty = term.ty
+        if expected.kind == "option":
+            if ty is not None and ty.kind == "option":
+                if not ty.args:
+                    return Expr.none(expected, loc=term.loc)
+                if not expected.args or ty.args[0] == expected.args[0]:
+                    return term
+            else:
+                inner = expected.args[0] if expected.args else None
+                if inner is None or ty is None or ty == inner:
+                    if inner is not None and term.sort is not inner.sort:
+                        raise PyanttError(
+                            f"{desc}{expected.value}, got {term.sort.value}", loc
+                        )
+                    return Expr.some(term, ty=expected, loc=term.loc)
+            raise PyanttError(
+                f"{desc}{expected.value}, got {ty.value if ty else term.sort.value}",
+                loc,
+            )
+        if ty is not None:
+            raise PyanttError(f"{desc}{expected.value}, got {ty.value}", loc)
+        if term.sort is not expected.sort:
+            raise PyanttError(
+                f"{desc}{expected.value}, got {term.sort.value}", loc
+            )
+        return term
+
+    def _term(self, node: ast.expr, env: dict[str, Expr], expected: Ty | None = None) -> Expr:
         loc = Loc.from_node(node)
 
         if isinstance(node, ast.Constant):
+            if node.value is None:
+                if expected is not None and expected.kind == "option":
+                    return Expr.none(expected, loc=loc)
+                raise PyanttError(
+                    "cannot infer the Optional type of bare `None` — annotate "
+                    "(`x: Optional[T] = None`) or use it where a type is expected",
+                    loc,
+                )
             if isinstance(node.value, (bool, int, float)):
                 return Expr.const(node.value, loc=loc)
             raise PyanttError(
-                f"unsupported constant {node.value!r} (only int, float and bool literals)", loc
+                f"unsupported constant {node.value!r} (only int, float, bool and None literals)", loc
             )
 
         if isinstance(node, ast.Name):
@@ -309,8 +448,33 @@ class BodyCompiler:
         if isinstance(node, ast.Attribute):
             raise PyanttError("attribute access is not supported", loc)
 
+        if isinstance(node, ast.Tuple):
+            if len(node.elts) < 2:
+                raise PyanttError("1-tuples are not supported", loc)
+            elem_expected: tuple[Ty | None, ...] = (
+                expected.args
+                if expected is not None
+                and expected.kind == "tuple"
+                and len(expected.args) == len(node.elts)
+                else (None,) * len(node.elts)
+            )
+            children = tuple(
+                self._value_in(e, env, elem_expected[i])
+                for i, e in enumerate(node.elts)
+            )
+            return Expr.tuple(children, loc=loc)
+
+        if isinstance(node, ast.Subscript):
+            inner = self._value(node.value, env)
+            if inner.ty is None or inner.ty.kind != "tuple":
+                raise PyanttError(
+                    "subscripts are only supported on tuple-typed values",
+                    Loc.from_node(node.value),
+                )
+            return Expr.proj(inner, tuple_index(node.slice, inner.ty, loc), loc=loc)
+
         if isinstance(node, ast.Call):
-            return self._call(node, env)
+            return self._call(node, env, expected)
 
         if isinstance(node, ast.BinOp):
             op_type = type(node.op)
@@ -337,7 +501,7 @@ class BodyCompiler:
                         raise PyanttError(f"operator {op} requires integer operands", loc)
                 if op == "**":
                     return power_expr(left, right, loc)
-                return Expr("binop", Sort.INT, value=op, children=(left, right), loc=loc)
+                return Expr("binop", Sort.INT, value=op, children=(left, right), loc=loc, ty=Ty.INT)
             bop = BOOL_BINOPS.get(type(node.op))
             if bop is not None:
                 left = self._value(node.left, env)
@@ -345,7 +509,7 @@ class BodyCompiler:
                 for e in (left, right):
                     if e.sort is not Sort.BOOL:
                         raise PyanttError("`and`/`or` require boolean operands", loc)
-                return Expr("binop", Sort.BOOL, value=bop, children=(left, right), loc=loc)
+                return Expr("binop", Sort.BOOL, value=bop, children=(left, right), loc=loc, ty=Ty.BOOL)
             if isinstance(node.op, (ast.BitAnd, ast.BitOr)):
                 left = self._value(node.left, env)
                 right = self._value(node.right, env)
@@ -358,6 +522,7 @@ class BodyCompiler:
                     value="&&" if isinstance(node.op, ast.BitAnd) else "||",
                     children=(left, right),
                     loc=loc,
+                    ty=Ty.BOOL,
                 )
             raise PyanttError(f"unsupported operator: {type(node.op).__name__}", loc)
 
@@ -371,7 +536,7 @@ class BodyCompiler:
                 terms.append(e)
             acc = terms[-1]
             for t in reversed(terms[:-1]):
-                acc = Expr("binop", Sort.BOOL, value=op, children=(t, acc), loc=loc)
+                acc = Expr("binop", Sort.BOOL, value=op, children=(t, acc), loc=loc, ty=Ty.BOOL)
             return acc
 
         if isinstance(node, ast.UnaryOp):
@@ -380,19 +545,19 @@ class BodyCompiler:
                 if operand.sort is Sort.FLOAT:
                     if operand.kind == "const":
                         return Expr.const(-float(operand.value), loc=loc)
-                    return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc)
+                    return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc, ty=operand.ty)
                 if operand.sort is not Sort.INT:
                     raise PyanttError("unary minus requires an int or float", loc)
                 if operand.kind == "const":
                     return Expr.const(-int(operand.value), loc=loc)
-                return Expr("neg", Sort.INT, children=(operand,), loc=loc)
+                return Expr("neg", Sort.INT, children=(operand,), loc=loc, ty=operand.ty)
             if isinstance(node.op, ast.UAdd):
                 return self._value(node.operand, env)
             if isinstance(node.op, ast.Not):
                 operand = self._value(node.operand, env)
                 if operand.sort is not Sort.BOOL:
                     raise PyanttError("`not` requires a boolean operand", loc)
-                return Expr("not", Sort.BOOL, children=(operand,), loc=loc)
+                return Expr("not", Sort.BOOL, children=(operand,), loc=loc, ty=Ty.BOOL)
             raise PyanttError(f"unsupported unary operator: {type(node.op).__name__}", loc)
 
         if isinstance(node, ast.Compare):
@@ -400,16 +565,36 @@ class BodyCompiler:
 
         if isinstance(node, ast.IfExp):
             test = self._bool_test(node.test, env)
-            then = self._value(node.body, env)
-            otherwise = self._value(node.orelse, env)
-            if then.sort is not otherwise.sort:
+            t_none = is_none_literal(node.body)
+            e_none = is_none_literal(node.orelse)
+            branch_expected: Ty | None = None
+            if t_none != e_none:
+                # `x if c else None` / `None if c else x` — the other side
+                # fixes the Optional's element type.
+                probe = self._value(node.orelse if t_none else node.body, env)
+                if probe.ty is None:
+                    raise PyanttError(
+                        "cannot infer the Optional type of `None` here", loc
+                    )
+                branch_expected = (
+                    probe.ty if probe.ty.kind == "option" else Ty.option(probe.ty)
+                )
+            elif expected is not None and expected.kind == "option":
+                branch_expected = expected
+            then = self._value_in(node.body, env, branch_expected)
+            otherwise = self._value_in(node.orelse, env, branch_expected)
+            if then.sort is not otherwise.sort or not tys_compatible(then.ty, otherwise.ty):
                 raise PyanttError("if-expression branches must have the same type", loc)
-            return Expr("ite", then.sort, children=(test, then, otherwise), loc=loc)
+            return Expr(
+                "ite", then.sort, children=(test, then, otherwise), loc=loc,
+                ty=then.ty if then.ty == otherwise.ty else None,
+            )
 
         raise PyanttError(f"unsupported expression: {type(node).__name__}", loc)
 
-    def _call(self, node: ast.Call, env: dict[str, Expr]) -> Expr:
-        """A call to another same-module @pyantt.contract function.
+    def _call(self, node: ast.Call, env: dict[str, Expr], expected: Ty | None = None) -> Expr:
+        """A call to another same-module @pyantt.contract function —
+        or `Some(v)`, the subset's Option-injection surface syntax.
 
         The callee's signature (collected by the frontend's signature pass)
         fixes the arity, argument sorts and the result sort; the backend
@@ -430,10 +615,26 @@ class BodyCompiler:
             )
         sig = self.symbols.get(name)
         if sig is None:
-            raise PyanttError(
-                f"unknown function `{name}`: only same-module @pyantt.contract "
-                "functions can be called",
-                loc,
+            if name != "Some":
+                raise PyanttError(
+                    f"unknown function `{name}`: only same-module @pyantt.contract "
+                    "functions can be called (plus `Some(v)`)",
+                    loc,
+                )
+            if len(node.args) != 1 or node.keywords or any(
+                isinstance(a, ast.Starred) for a in node.args
+            ):
+                raise PyanttError("`Some` takes exactly one argument", loc)
+            inner_expected = (
+                expected.args[0]
+                if expected is not None and expected.kind == "option" and expected.args
+                else None
+            )
+            inner = self._value_in(node.args[0], env, inner_expected)
+            return Expr.some(
+                inner,
+                ty=expected if expected is not None and expected.kind == "option" else None,
+                loc=loc,
             )
         if node.keywords:
             raise PyanttError(f"keyword arguments are not supported (call to `{name}`)", loc)
@@ -445,46 +646,110 @@ class BodyCompiler:
             )
         args: list[Expr] = []
         for arg_node, param in zip(node.args, sig.params):
-            arg = self._value(arg_node, env)
-            if arg.sort is not param.ty.sort:
+            arg = self._value_in(
+                arg_node, env, param.ty,
+                desc=f"argument `{param.name}` of `{name}` expects ",
+            )
+            if arg.sort is not param.ty.sort or not tys_compatible(arg.ty, param.ty):
                 raise PyanttError(
                     f"argument `{param.name}` of `{name}` expects {param.ty.value}, "
-                    f"got {arg.sort.value}",
+                    f"got {arg.ty.value if arg.ty else arg.sort.value}",
                     Loc.from_node(arg_node),
                 )
             args.append(arg)
-        return Expr("call", sig.return_ty.sort, children=tuple(args), value=name, loc=loc)
+        return Expr(
+            "call", sig.return_ty.sort, children=tuple(args), value=name,
+            loc=loc, ty=sig.return_ty,
+        )
+
+    def _none_test(self, left: ast.expr, right: ast.expr, negated: bool, env: dict[str, Expr], loc: Loc) -> Expr:
+        """`x is [not] None` (and `x ==/!= None`) -> `isnone` Bool node."""
+        if is_none_literal(left) and is_none_literal(right):
+            raise PyanttError("a `None`-to-`None` comparison is not supported", loc)
+        if not (is_none_literal(left) or is_none_literal(right)):
+            raise PyanttError(
+                "`is` / `is not` are only supported against `None`", loc
+            )
+        operand = right if is_none_literal(left) else left
+        e = self._value(operand, env)
+        if e.sort is not Sort.OPTION:
+            raise PyanttError(
+                "`is None` / `== None` need an Optional-typed operand", loc
+            )
+        return Expr.isnone(e, negated, loc=loc)
 
     def _compare(self, node: ast.Compare, env: dict[str, Expr]) -> Expr:
         loc = Loc.from_node(node)
         operands = [node.left, *node.comparators]
-        terms = [self._value(o, env) for o in operands]
+        terms = [None if is_none_literal(o) else self._value(o, env) for o in operands]
         cmps = []
         for i, op_type in enumerate(node.ops):
+            if isinstance(op_type, (ast.Is, ast.IsNot)):
+                cmps.append(
+                    self._none_test(
+                        operands[i], operands[i + 1],
+                        negated=isinstance(op_type, ast.IsNot),
+                        env=env, loc=loc,
+                    )
+                )
+                continue
+            if (
+                isinstance(op_type, (ast.Eq, ast.NotEq))
+                and (terms[i] is None or terms[i + 1] is None)
+            ):
+                cmps.append(
+                    self._none_test(
+                        operands[i], operands[i + 1],
+                        negated=isinstance(op_type, ast.NotEq),
+                        env=env, loc=loc,
+                    )
+                )
+                continue
             op = CMP_OPS.get(type(op_type))
             if op is None:
                 raise PyanttError(f"unsupported comparison: {type(op_type).__name__}", loc)
+            if terms[i] is None or terms[i + 1] is None:
+                raise PyanttError(
+                    "`None` can only be compared with `is`, `==` or `!=`", loc
+                )
             left, right = promote_pair(terms[i], terms[i + 1], loc)
             if left.sort is not right.sort:
                 raise PyanttError("comparison operands must have the same type", loc)
+            if not tys_compatible(left.ty, right.ty):
+                raise PyanttError(
+                    f"comparison operands must have the same type "
+                    f"({left.ty.value} vs {right.ty.value})",
+                    loc,
+                )
             if left.sort is Sort.BOOL and op in ORDER_OPS:
                 raise PyanttError("ordering comparisons are not supported on bools", loc)
-            cmps.append(Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc))
+            if left.sort in (Sort.TUPLE, Sort.OPTION):
+                raise PyanttError(
+                    "== / != on tuples and Optionals is not supported in bodies "
+                    "(no Bool decider) — `x == None` works via the `is None` "
+                    "test; full equality is available in contracts",
+                    loc,
+                )
+            cmps.append(Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc, ty=Ty.BOOL))
         acc = cmps[-1]
         for c in reversed(cmps[:-1]):
-            acc = Expr("binop", Sort.BOOL, value="&&", children=(c, acc), loc=loc)
+            acc = Expr("binop", Sort.BOOL, value="&&", children=(c, acc), loc=loc, ty=Ty.BOOL)
         return acc
 
     def _bool_test(self, node: ast.expr, env: dict[str, Expr]) -> Expr:
-        """A condition position: bool stays, int coerces via `!= 0`."""
+        """A condition position: bool stays, int/float coerce via `!= 0`."""
         e = self._value(node, env)
         if e.sort is Sort.BOOL:
             return e
         if e.sort is Sort.INT:
-            return Expr("cmp", Sort.BOOL, value="!=", children=(e, Expr.const(0, loc=e.loc)), loc=e.loc)
+            return Expr("cmp", Sort.BOOL, value="!=", children=(e, Expr.const(0, loc=e.loc)), loc=e.loc, ty=Ty.BOOL)
         if e.sort is Sort.FLOAT:
             return Expr(
                 "cmp", Sort.BOOL, value="!=",
-                children=(e, Expr.const(0.0, loc=e.loc)), loc=e.loc,
+                children=(e, Expr.const(0.0, loc=e.loc)), loc=e.loc, ty=Ty.BOOL,
             )
-        raise PyanttError("condition must be a bool, int or float", e.loc)
+        raise PyanttError(
+            "condition must be a bool, int or float "
+            "(use `x is None` / `x is not None` for Optional values)",
+            e.loc,
+        )
