@@ -11,6 +11,7 @@ Layout written under the output directory::
 from __future__ import annotations
 
 import json
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,7 +45,22 @@ _MODULE_OF = {
     "◌&&◌": "std.Bool", "◌||◌": "std.Bool",
     "◌≡◌": "std.Path",
     "◌⊎◌": "std.Logic", "◌↔◌": "std.Logic",
+    # RattleIeee (vendored IEEE-754 binary64 model)
+    "Float": "RattleIeee.Float", "binary64": "RattleIeee.Float",
+    "of_bits": "RattleIeee.Bits",
+    "add": "RattleIeee.Arithmetic", "sub": "RattleIeee.Arithmetic",
+    "mul": "RattleIeee.Arithmetic", "div": "RattleIeee.Arithmetic",
+    "lt": "RattleIeee.Compare", "le": "RattleIeee.Compare",
+    "eq": "RattleIeee.Compare", "ne": "RattleIeee.Compare",
 }
+
+# antt name -> (module, real name) for imports that must be renamed:
+# `neg` exists in both native.Int (ℤ) and RattleIeee.Float; float negation
+# is imported as `fneg`.
+_IMPORT_ALIAS = {"fneg": ("RattleIeee.Float", "neg")}
+
+_FLOAT_BINOP_FN = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
+_FLOAT_CMP_FN = {"<": "lt", "<=": "le", ">": "lt", ">=": "le", "==": "eq", "!=": "ne"}
 
 
 def sanitize(name: str, used: set[str]) -> str:
@@ -70,6 +86,10 @@ class _RenderCtx:
     imports: dict[str, set[str]] = field(default_factory=dict)
 
     def use(self, antt_name: str) -> None:
+        if antt_name in _IMPORT_ALIAS:
+            module, real = _IMPORT_ALIAS[antt_name]
+            self.imports.setdefault(module, set()).add(f"{real} as {antt_name}")
+            return
         module = _MODULE_OF.get(antt_name)
         if module is None:
             return  # prelude names need no import
@@ -87,6 +107,12 @@ class _Renderer:
         kind = e.kind
         if kind == "const":
             v = e.value
+            if e.sort is Sort.FLOAT:
+                # Python float IS binary64: emit the exact bits as `of_bits`.
+                bits = int.from_bytes(struct.pack(">d", float(v)), "big")
+                self.ctx.use("of_bits")
+                self.ctx.use("binary64")
+                return f"of_bits binary64 {bits}"
             if e.sort is Sort.INT:
                 if v == 0:
                     self.ctx.use("𝟘")
@@ -113,6 +139,9 @@ class _Renderer:
         if kind == "old":
             return self.render(e.children[0])
         if kind == "neg":
+            if e.sort is Sort.FLOAT:
+                self.ctx.use("fneg")
+                return f"fneg ({self.render(e.children[0])})"
             self.ctx.use("neg")
             return f"neg ({self.render(e.children[0])})"
         if kind == "not":
@@ -120,6 +149,11 @@ class _Renderer:
             return f"not ({self.render(e.children[0])})"
         if kind == "binop":
             op = str(e.value)
+            if e.sort is Sort.FLOAT:
+                fn = _FLOAT_BINOP_FN[op]
+                self.ctx.use(fn)
+                self.ctx.use("binary64")
+                return f"({fn} binary64 ({self.render(e.children[0])}) ({self.render(e.children[1])}))"
             if e.sort is Sort.INT:
                 self.ctx.use(_ARITH_OPS[op])
             else:
@@ -165,8 +199,13 @@ class _Renderer:
         l, r = self.render(left), self.render(right)
 
         if e.sort is Sort.BOOL:
-            # body-level comparison -> Bool via ltb/leb/eqb/beq
+            # body-level comparison -> Bool
             child_sort = left.sort
+            if child_sort is Sort.FLOAT:
+                fn = _FLOAT_CMP_FN[op]
+                self.ctx.use(fn)
+                args = (l, r) if op in ("<", "<=", "==", "!=") else (r, l)
+                return f"{fn} ({args[0]}) ({args[1]})"
             if child_sort is Sort.INT:
                 test = {"<": "ltb", "<=": "leb", ">": "ltb", ">=": "leb", "==": "eqb", "!=": "eqb"}[op]
                 self.ctx.use(test)
@@ -204,6 +243,9 @@ class _Renderer:
         if ty is Ty.INT:
             self.ctx.use("ℤ")  # type: ignore[union-attr]
             return "ℤ"
+        if ty is Ty.FLOAT:
+            self.ctx.use("Float")  # type: ignore[union-attr]
+            return "Float"
         self.ctx.use("Bool")  # type: ignore[union-attr]
         return "Bool"
 
@@ -233,7 +275,8 @@ class _Renderer:
         for req in fn.requires:
             telescope.append(f"({self.render(req)})")
         goal = self._ensures_goal(fn)
-        lines.append(f"{spec_name} : {' → '.join(telescope)} → {goal}")
+        spec_sig = " → ".join([*telescope, goal])
+        lines.append(f"{spec_name} : {spec_sig}")
         lines.append(f"unfolding {antt_name}")
         clause_args = [param_names[p.name] for p in fn.params]
         taken = set(clause_args)
@@ -288,6 +331,42 @@ class _Renderer:
         return any(_Renderer._uses_divmod(c) for c in e.children)
 
 
+def _expr_uses_float(e: Expr) -> bool:
+    if e.sort is Sort.FLOAT:
+        return True
+    return any(_expr_uses_float(c) for c in e.children)
+
+
+def _project_uses_float(functions: list[Function]) -> bool:
+    for fn in functions:
+        if fn.return_ty is Ty.FLOAT or any(p.ty is Ty.FLOAT for p in fn.params):
+            return True
+        trees = [fn.body, *fn.requires, *fn.ensures]
+        if any(_expr_uses_float(t) for t in trees):
+            return True
+    return False
+
+
+def _find_ieee(antt_home: str) -> Path:
+    """Locate the vendored `RattleIeee` project.
+
+    Bundled layout: `<home>/lib/ieee`. An antt checkout of the rattle
+    monorepo keeps it at `<repo>/rattle/logic/semantics/ieee`.
+    """
+    home = Path(antt_home)
+    for cand in (
+        home / "lib" / "ieee",
+        home.parent / "rattle" / "logic" / "semantics" / "ieee",
+    ):
+        if (cand / "antt-project.json").is_file():
+            return cand
+    raise PyanttError(
+        "float support needs the RattleIeee library (IEEE-754 model), which is "
+        "missing from this AnTT installation. The bundled copy lives at "
+        "~/.local/share/pyantt/lib/ieee."
+    )
+
+
 def render_project(functions: list[Function], antt_home: str) -> dict[str, str]:
     """Render all functions to {relative_path: text} for the AnTT project."""
     by_module: dict[str, list[Function]] = {}
@@ -318,13 +397,18 @@ def render_project(functions: list[Function], antt_home: str) -> dict[str, str]:
     files["src/Lib.antt"] = (
         "-- Generated by PyAnTT.\n" + "".join(f"pub mod {m}\n" for m in lib_mods)
     )
+    mounts = {
+        "std": str(Path(antt_home) / "lib"),
+        "native": str(Path(antt_home) / "lib" / "native"),
+    }
+    if _project_uses_float(functions):
+        # RattleIntegers comes in transitively through RattleIeee's own
+        # mounts; the generated modules only name RattleIeee.* directly.
+        mounts["RattleIeee"] = str(_find_ieee(antt_home))
     files["antt-project.json"] = json.dumps(
         {
             "name": "pyantt",
-            "mounts": {
-                "std": str(Path(antt_home) / "lib"),
-                "native": str(Path(antt_home) / "lib" / "native"),
-            },
+            "mounts": mounts,
             "native-extensions": ["nat"],
         },
         indent=2,

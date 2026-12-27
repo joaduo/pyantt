@@ -85,6 +85,20 @@ cargo build --release -p antt        # ~15 min first time; workspace root is ant
 - If the build ever breaks on macOS, the bundled copy keeps working — it is
   a self-contained `lib/` (symlinks already dereferenced) + binary.
 
+### Floats: the vendored `RattleIeee` library
+
+`float` maps to `RattleIeee.Float` (IEEE-754 binary64), vendored at
+`~/.local/share/pyantt/lib/{ieee,integers}` — copies of
+`rattle/logic/semantics/{ieee,integers}` from the rattle clone with
+`antt-project.json` mounts rewritten to relative paths inside `lib/`.
+The library name is **`RattleIeee`** (with `Ieee`, not `Iepi`): its
+modules self-import `from RattleIeee.X`, so the `"name"` field must
+match exactly. For an `ANTT_HOME` pointing at a rattle checkout,
+`backend._find_ieee` falls back to `<repo>/rattle/logic/semantics/ieee`
+(unmodified upstream files). Mount rules: every project in the dep
+chain must agree on dep paths, and no self-mount is needed. See
+`.plans/floats-ieee.md`.
+
 ### Useful `antt check` flags (for Stage-1 manual proofs later)
 
 `--allow-holes` (holed defs admitted by signature), `--goals` (print hole

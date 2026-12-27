@@ -72,8 +72,12 @@ def max_of(x: int, y: int) -> int:
   positional `pr.requires(e1, e2, ...)` / `pr.ensures(e1, e2, ...)` calls
   each contribute clauses. Requires clauses become separate hypotheses;
   ensures clauses conjoin.
-- Supported types: `int` (AnTT `ℤ`) and `bool`. Everything else is rejected
-  with a source location.
+- Supported types: `int` (AnTT `ℤ`), `bool`, and `float` — the latter maps
+  to `RattleIeee.Float`, a vendored IEEE-754 binary64 model, so float
+  semantics are exact (`0.1 + 0.2 != 0.3` verifies). See
+  [docs/subset.md](docs/subset.md) for the float deltas (`/` by zero gives
+  `inf`/`nan` instead of raising; `**`/`//`/`%` on floats rejected).
+  Everything else is rejected with a source location.
 
 ## What is verified
 

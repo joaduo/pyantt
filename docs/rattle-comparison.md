@@ -216,7 +216,7 @@ it is the difference between "PyAnTT proves what omega+grind can" and
 "PyAnTT is a frontend for AnTT with Python syntax". It is also the
 most faithful translation of Rattle's own workflow.
 
-## 6. Floats — ❌ today, 🅷 the hardest gap
+## 6. Floats — 🟡 partially landed (exact IEEE model, weak automation)
 
 ```rattle
 // Rattle: f64 is IEEE binary64; even `a * 2.0` is unprovable by the
@@ -236,43 +236,39 @@ pub fn root(a: f64, b: f64, c: f64) -> Option<f64>
 ```
 
 ```python
-# PyAnTT: `float` annotation → "only `int` and `bool` are supported"
-def root(a: float, b: float, c: float):
-    d = b * b - 4.0 * a * c
-    if d < 0.0:
-        return None
-    return (-b + d ** 0.5) / (2.0 * a)
+# PyAnTT today: `float` → RattleIeee.Float (vendored IEEE-754 binary64).
+# Literal computations verify; `result == x` is *correctly rejected*
+# for NaN (IEEE `==`, same as Python).
+@pr.contract(
+    pr.requires(pr.var.x >= 0.0),
+    pr.ensures(pr.var.result >= 0.0),
+)
+def half_nonneg(x: float) -> float:
+    return x * 0.5   # verifies: grind reasons through the IEEE defs
 ```
 
 Why this is categorically harder than `int`:
 
 - Python `float` *is* IEEE-754 binary64 — including NaN, ±0, subnormals,
-  rounding. An honest model exists (`RattleIeee.Float`/`binary64` in the
-  Rattle logic libraries), but it is built on **separation logic**
-  (`RattleSep`), not on `native.Int`'s `omega`.
+  rounding. The honest model (`RattleIeee.Float`/`binary64`) turned out
+  to be **pure AnTT with no separation-logic dependency** — it vendored
+  cleanly (~96K with `RattleIntegers`) and needs no Rattle toolchain.
 - `==` on floats is not equivalence-respecting (`NaN != NaN`); contracts
-  need `NotNan`/`IsFinite` side conditions everywhere.
+  need `NotNan`/`IsFinite` side conditions everywhere. The model is
+  faithful enough to *reject* `result == x` for NaN inputs — correctly.
 - The default tactic "doesn't prove even `a * 2.0`" — every float fact
-  needs library lemmas (`mul_mono`, `sqrt_nonneg`, `finite_mul_finite`…).
+  needs library lemmas (`mul_mono`, `sqrt_nonneg`, `finite_mul_finite`).
+  `grind` does unfold the IEEE definitions and proves shallow facts
+  (closed computations, sign preservation); deeper facts need Stage 1.
 
-**Translation sketch, in increasing honesty:**
+**What landed** (see `.plans/floats-ieee.md`): `float` → `RattleIeee.Float`
+via `of_bits` literals, `Arithmetic`/`Compare` ops, exact IEEE semantics.
+Rejected: `**`, `//`, `%` on floats, `math.*`, mixed int-var arithmetic.
 
-- **(a) `float` → `Rat` (`native.Rat`)**: easy to wire (a third `Ty`),
-  and `omega`-adjacent tactics may handle linear rational goals — but
-  *unsound for `==`/rounding*: `0.1` isn't `1/10`. Only acceptable if
-  documented as "exact-rational fragment", or restricted to contracts
-  that don't depend on binary representation (bounds, signs).
-- **(b) `float` → `RattleIeee.Float`**: the honest model, but it lives
-  in `rattle/logic/`, outside `antt/lib` — would need vendoring that
-  logic subtree into the bundle and giving up `omega` entirely. Real
-  project, not a weekend.
-- **(c) Float-free fragment**: accept `float` annotations but only for
-  bodies whose contracts avoid `==` on floats — verify sign/bounds
-  properties via `up`/`down` projections. Still needs (b)'s types.
-
-Recommendation: defer floats. `int`+`bool`+calls+loops+manual proofs
-already multiply the expressible fragment enormously; floats are a
-project of their own.
+Recommendation: floats are in for the literal/shallow fragment; the
+`root` example above still needs Stage 1 (manual proofs) plus a lemma
+library — same conclusion as before, but the type model is no longer
+the blocker.
 
 ## 7. Data: tuples, `Option`/`None`, enums, dataclasses — 🅷 mixed
 

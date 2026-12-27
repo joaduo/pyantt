@@ -21,8 +21,8 @@ lowers contract-annotated functions to a small verification IR, renders
 
 - Module-level `def` (not `async def`, not nested) decorated with
   `@pr.contract(...)` — the decorator call is mandatory.
-- Type annotations `-> int` / `-> bool` on parameters and return; every
-  parameter must be annotated.
+- Type annotations `-> int` / `-> float` / `-> bool` on parameters and
+  return; every parameter must be annotated.
 - Assignments to plain names: `x = e`, `x: int = e`, `x += e` (and `-=`,
   `*=`, `//=`, `%=`, `**=`).
 - `return <expr>` on every path; bare `return` is rejected.
@@ -35,6 +35,34 @@ lowers contract-annotated functions to a small verification IR, renders
   conditions (`if x:` means `x != 0`).
 - `**` only with a **non-negative integer literal** exponent
   (`x ** 2` → `x ^ 2`, since AnTT's `^` takes a `ℕ`). Literal bases fold.
+- **Floats** map to `RattleIeee.Float` — a vendored IEEE-754 binary64
+  model, so Python `float` semantics are *exact*, not approximated:
+  - `float` literals emit `of_bits binary64 <bits>` with the bits Python
+    itself computed (`struct.pack`); `0.1 + 0.2 != 0.3` verifies.
+  - `+ - * /` and unary `-` on floats → `Arithmetic.{add,sub,mul,div}`,
+    `neg`; comparisons → `Compare.{lt,le,eq,ne}` (Bool-valued).
+  - Int **literals** promote in float contexts (`x * 2`); int
+    *expressions* mixed with floats are rejected.
+  - `**`, `//`, `%` on floats are rejected (`pow` isn't correctly
+    rounded; `fmod`/floor ≠ IEEE `rem`).
+  - `if x:` on a float means `x != 0.0` (IEEE truthiness: `nan` is
+    truthy, `-0.0` is falsy — both match Python).
+
+### Floats: semantic deltas
+
+| Python | IEEE/RattleIeee | Verdict |
+|---|---|---|
+| `+ - * /` | same ops, ties-to-even | **exact** |
+| overflow `1e308*10` | `inf` | same (Python gives `inf`) |
+| `1.0/0.0` | `inf`/`nan` | **differs**: Python raises — guard with `requires=...y != 0.0` |
+| `x ** y` float | — | rejected |
+| `math.*`, `float.hex` etc. | — | rejected |
+| NaN payloads | canonical `nan` | `nan != nan` holds in both |
+
+Two consequences worth internalizing: `result == x` is **false for NaN**
+(IEEE `==`, same as Python), and tiny products can underflow to `0.0`, so
+`x > 0.0 → x * 0.5 > 0.0` is *not* a theorem — contracts the model
+rejects may be genuinely false, not just unprovable.
 
 ### Contracts
 
@@ -69,10 +97,11 @@ v = pr.var  # optional alias, module level, before the def
 
 Loops (`for`, `while`), calls of any kind (so **no recursion and no
 calls between verified functions**), mutation of parameters,
-attributes/subscripts, tuples, lists, strings, floats, dataclasses,
+attributes/subscripts, tuples, lists, strings, dataclasses,
 `try`/`with`/`assert`/walrus, comprehensions, `*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
-ints, shifts, and every type annotation other than `int`/`bool`.
+ints, shifts, float `**`/`//`/`%`, `math.*`, and every type annotation
+other than `int`/`float`/`bool`.
 Note that `bool` is *not* `int` here: `True + 1` is a sort error, where
 Python would compute `2`.
 
@@ -176,8 +205,10 @@ Concrete failures this produces:
 - `int` is unbounded `ℤ` — actually *more* faithful to Python than
   Rattle's fixed-width `u32`/`i32` (whose specs must reason about
   overflow), but it also means no wrap-around lemmas exist.
-- There are no floats, so no rounding semantics to worry about — and no
-  float contracts to write.
+- Floats are *exact* IEEE-754 binary64 (via the vendored `RattleIeee`
+  model), but `omega` knows nothing about `Float`: goals about computed
+  float results mostly need `grind`'s case-splitting or manual proofs
+  (roadmap Stage 1). Literal/closed computations do verify.
 
 ### 3.4 No escape hatch
 

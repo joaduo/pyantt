@@ -344,7 +344,7 @@ def f(x: int) -> int:
 
 
 def test_unsupported_type_annotation(tmp_path):
-    with pytest.raises(PyanttError, match="only `int` and `bool`"):
+    with pytest.raises(PyanttError, match="only `int`, `float` and `bool`"):
         parse_file(write(tmp_path, """
 import pyantt as pr
 
@@ -414,3 +414,156 @@ def mx(x: int, y: int) -> int:
     # two requires binders + conjoined ensures goal
     assert antt.count("→") >= 4
     assert " × " in antt
+
+
+# -- floats ---------------------------------------------------------------
+
+
+def test_float_signature_and_literal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def half(x: float) -> float:
+    return x * 0.5
+"""))
+    fn = fns[0]
+    assert fn.params[0].ty.value == "float"
+    assert fn.return_ty.value == "float"
+    assert fn.body.sort is Sort.FLOAT
+    # `x * 0.5`: int literal `0.5` is already a float const
+    mul = fn.body
+    assert mul.kind == "binop" and mul.value == "*" and mul.sort is Sort.FLOAT
+    lit = mul.children[1]
+    assert lit.kind == "const" and lit.sort is Sort.FLOAT and lit.value == 0.5
+
+
+def test_float_int_literal_promotes(tmp_path):
+    """`x * 2` where x is float: the int literal promotes to 2.0."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def double(x: float) -> float:
+    return x * 2
+"""))
+    lit = fns[0].body.children[1]
+    assert lit.sort is Sort.FLOAT and lit.value == 2.0
+
+
+def test_float_mixed_int_var_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="int expression"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: float, y: int) -> float:
+    return x + y
+"""))
+
+
+def test_float_pow_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="\\*\\*"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: float) -> float:
+    return x ** 2.0
+"""))
+
+
+def test_float_floordiv_mod_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="not supported on floats"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: float) -> float:
+    return x // 2.0
+"""))
+    with pytest.raises(PyanttError, match="not supported on floats"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: float, y: float) -> float:
+    return x % y
+"""))
+
+
+def test_float_contract_comparison_coerces(tmp_path):
+    """`x > 0.0` in a contract -> Bool cmp wrapped in `≡ true`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(pr.requires(pr.var.x > 0.0), pr.ensures(pr.var.result))
+def positive(x: float) -> bool:
+    return x > 0.0
+"""))
+    fn = fns[0]
+    assert fn.requires[0].kind == "coerce"
+    cmp_ = fn.requires[0].children[0]
+    assert cmp_.kind == "cmp" and cmp_.sort is Sort.BOOL and cmp_.value == ">"
+    assert fn.return_ty.value == "bool"
+    assert fn.body.sort is Sort.BOOL
+
+
+def test_float_unary_minus(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def negv(x: float) -> float:
+    return -x
+"""))
+    assert fns[0].body.kind == "neg" and fns[0].body.sort is Sort.FLOAT
+
+
+def test_float_condition(tmp_path):
+    """`if x:` on a float -> `x != 0.0` (IEEE truthiness, nan is truthy)."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: float) -> float:
+    if x:
+        return 1.0
+    return 0.0
+"""))
+    test = fns[0].body.children[0]
+    assert test.kind == "cmp" and test.value == "!=" and test.sort is Sort.BOOL
+
+
+def test_float_render_smoke(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend, "_find_ieee", lambda home: __import__("pathlib").Path("/x/ieee"))
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def half(x: float) -> float:
+    return x * 0.5
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "half : Float → Float" in antt
+    assert "of_bits binary64 4602678819172646912" in antt  # 0.5 bits
+    assert "mul binary64" in antt
+    assert "from RattleIeee.Arithmetic use mul" in antt
+    import json
+    mounts = json.loads(files["antt-project.json"])["mounts"]
+    assert mounts["RattleIeee"] == "/x/ieee"
+
+
+def test_int_project_has_no_ieee_mount(tmp_path):
+    """Projects without floats don't mount RattleIeee."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def inc(x: int) -> int:
+    return x + 1
+"""))
+    import json
+    mounts = json.loads(backend.render_project(fns, antt_home="/tmp/antt")["antt-project.json"])["mounts"]
+    assert not any(k.startswith("RattleI") for k in mounts)

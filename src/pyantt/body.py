@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import ast
 
-from .contracts import power_expr
+from .contracts import FLOAT_ARITH_OPS, float_arith, power_expr, promote_pair
 from .errors import Loc, PyanttError
 from .ir import Expr, Sort, Ty
 
@@ -32,6 +32,7 @@ AUG_OPS = {
     "Add": "+",
     "Sub": "-",
     "Mult": "*",
+    "Div": "/",
     "FloorDiv": "//",
     "Mod": "%",
     "Pow": "**",
@@ -147,11 +148,21 @@ class BodyCompiler:
                 raise PyanttError(f"variable `{name}` may be unbound on some path", Loc.from_node(stmt))
             raise PyanttError(f"augmented assignment to undefined name `{name}`", Loc.from_node(stmt))
         rhs = self._value(stmt.value, env)
-        if current.sort is not Sort.INT or rhs.sort is not Sort.INT:
-            raise PyanttError("augmented arithmetic assignment requires integers", Loc.from_node(stmt))
-        combined = power_expr(current, rhs, Loc.from_node(stmt)) if op == "**" else Expr(
-            "binop", Sort.INT, value=op, children=(current, rhs), loc=Loc.from_node(stmt)
-        )
+        if current.sort is Sort.FLOAT or rhs.sort is Sort.FLOAT:
+            if op in ("**", "//", "%"):
+                raise PyanttError(f"`{op}` is not supported on floats", Loc.from_node(stmt))
+            combined = float_arith(op, current, rhs, Loc.from_node(stmt))
+        else:
+            if current.sort is not Sort.INT or rhs.sort is not Sort.INT:
+                raise PyanttError("augmented arithmetic assignment requires integers", Loc.from_node(stmt))
+            if op == "/":
+                raise PyanttError(
+                    "`/=` requires float operands (true division is not defined on int)",
+                    Loc.from_node(stmt),
+                )
+            combined = power_expr(current, rhs, Loc.from_node(stmt)) if op == "**" else Expr(
+                "binop", Sort.INT, value=op, children=(current, rhs), loc=Loc.from_node(stmt)
+            )
         new_env = env.copy()
         new_env[name] = combined
         self.possibly_unbound.discard(name)
@@ -239,10 +250,10 @@ class BodyCompiler:
         loc = Loc.from_node(node)
 
         if isinstance(node, ast.Constant):
-            if isinstance(node.value, (bool, int)):
+            if isinstance(node.value, (bool, int, float)):
                 return Expr.const(node.value, loc=loc)
             raise PyanttError(
-                f"unsupported constant {node.value!r} (only int and bool literals)", loc
+                f"unsupported constant {node.value!r} (only int, float and bool literals)", loc
             )
 
         if isinstance(node, ast.Name):
@@ -255,10 +266,25 @@ class BodyCompiler:
             raise PyanttError("function calls are not supported", loc)
 
         if isinstance(node, ast.BinOp):
-            op = INT_BINOPS.get(type(node.op))
-            if op is not None:
+            op_type = type(node.op)
+            if op_type in INT_BINOPS or op_type is ast.Div:
                 left = self._value(node.left, env)
                 right = self._value(node.right, env)
+                if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
+                    if op_type is ast.Pow:
+                        raise PyanttError(
+                            "`**` is not supported on floats (CPython `pow` is not correctly rounded)",
+                            loc,
+                        )
+                    if op_type in (ast.FloorDiv, ast.Mod):
+                        raise PyanttError(f"`{op_type.__name__}` is not supported on floats", loc)
+                    op = FLOAT_ARITH_OPS[op_type]
+                    return float_arith(op, left, right, loc)
+                op = INT_BINOPS.get(op_type)
+                if op is None:
+                    raise PyanttError(
+                        "`/` requires float operands (true division is not defined on int)", loc
+                    )
                 for e in (left, right):
                     if e.sort is not Sort.INT:
                         raise PyanttError(f"operator {op} requires integer operands", loc)
@@ -304,8 +330,12 @@ class BodyCompiler:
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.USub):
                 operand = self._value(node.operand, env)
+                if operand.sort is Sort.FLOAT:
+                    if operand.kind == "const":
+                        return Expr.const(-float(operand.value), loc=loc)
+                    return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc)
                 if operand.sort is not Sort.INT:
-                    raise PyanttError("unary minus requires an integer", loc)
+                    raise PyanttError("unary minus requires an int or float", loc)
                 if operand.kind == "const":
                     return Expr.const(-int(operand.value), loc=loc)
                 return Expr("neg", Sort.INT, children=(operand,), loc=loc)
@@ -340,7 +370,7 @@ class BodyCompiler:
             op = CMP_OPS.get(type(op_type))
             if op is None:
                 raise PyanttError(f"unsupported comparison: {type(op_type).__name__}", loc)
-            left, right = terms[i], terms[i + 1]
+            left, right = promote_pair(terms[i], terms[i + 1], loc)
             if left.sort is not right.sort:
                 raise PyanttError("comparison operands must have the same type", loc)
             if left.sort is Sort.BOOL and op in ORDER_OPS:
@@ -358,4 +388,9 @@ class BodyCompiler:
             return e
         if e.sort is Sort.INT:
             return Expr("cmp", Sort.BOOL, value="!=", children=(e, Expr.const(0, loc=e.loc)), loc=e.loc)
-        raise PyanttError("condition must be a bool or int", e.loc)
+        if e.sort is Sort.FLOAT:
+            return Expr(
+                "cmp", Sort.BOOL, value="!=",
+                children=(e, Expr.const(0.0, loc=e.loc)), loc=e.loc,
+            )
+        raise PyanttError("condition must be a bool, int or float", e.loc)

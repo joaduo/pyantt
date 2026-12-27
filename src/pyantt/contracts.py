@@ -25,9 +25,10 @@ from __future__ import annotations
 import ast
 
 from .errors import Loc, PyanttError
-from .ir import Expr, Sort, Ty
+from .ir import Expr, Sort, Ty, promote_int_literal
 
 INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
+FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
 CONTRACT_CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
 
 
@@ -65,7 +66,7 @@ def as_prop(expr: Expr, ctx: ContractContext | None = None) -> Expr:
         return Expr("coerce", Sort.PROP, children=(expr,), loc=expr.loc)
     loc = expr.loc
     raise PyanttError(
-        "expected a proposition (a comparison or logical combination), got an integer",
+        f"expected a proposition (a comparison or logical combination), got {expr.sort.value}",
         loc,
     )
 
@@ -94,10 +95,10 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
     if isinstance(node, ast.Constant):
         if isinstance(node.value, bool):
             return Expr.const(node.value, loc=loc)
-        if isinstance(node.value, int):
+        if isinstance(node.value, (int, float)):
             return Expr.const(node.value, loc=loc)
         raise PyanttError(
-            f"unsupported constant {node.value!r} in contract (only int and bool)", loc
+            f"unsupported constant {node.value!r} in contract (only int, float and bool)", loc
         )
 
     if isinstance(node, ast.Name):
@@ -149,8 +150,12 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
             return Expr("pnot", Sort.PROP, children=(inner,), loc=loc)
         if isinstance(node.op, ast.USub):
             operand = _translate(node.operand, ctx)
+            if operand.sort is Sort.FLOAT:
+                if operand.kind == "const":
+                    return Expr.const(-float(operand.value), loc=loc)
+                return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc)
             if operand.sort is not Sort.INT:
-                raise PyanttError("unary minus requires an integer operand", loc)
+                raise PyanttError("unary minus requires an int or float operand", loc)
             if operand.kind == "const":
                 return Expr.const(-int(operand.value), loc=loc)
             return Expr("neg", Sort.INT, children=(operand,), loc=loc)
@@ -159,15 +164,31 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         raise PyanttError(f"unsupported unary operator in contract: {type(node.op).__name__}", loc)
 
     if isinstance(node, ast.BinOp):
+        left = _translate(node.left, ctx)
+        right = _translate(node.right, ctx)
+        if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
+            if isinstance(node.op, ast.Pow):
+                raise PyanttError(
+                    "`**` is not supported on floats (CPython `pow` is not correctly rounded)",
+                    loc,
+                )
+            if isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+                raise PyanttError(
+                    f"`{type(node.op).__name__}` is not supported on floats", loc
+                )
+            op = FLOAT_ARITH_OPS.get(type(node.op))
+            if op is None:
+                raise PyanttError(
+                    f"unsupported operator in contract: {type(node.op).__name__}", loc
+                )
+            return float_arith(op, left, right, loc)
         op = INT_ARITH_OPS.get(type(node.op))
         if op is None:
             raise PyanttError(
                 f"unsupported operator in contract: {type(node.op).__name__} "
-                "(only + - * // % ** on integers)",
+                "(only + - * // % ** on integers, + - * / on floats)",
                 loc,
             )
-        left = _translate(node.left, ctx)
-        right = _translate(node.right, ctx)
         for side, e in (("left", left), ("right", right)):
             if e.sort is not Sort.INT:
                 raise PyanttError(f"operator {op} requires integer operands ({side} is not int)", loc)
@@ -203,6 +224,68 @@ def power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
         return Expr.const(int(left.value) ** exponent, loc=loc)
     nat = Expr("nconst", Sort.INT, value=exponent, loc=right.loc)
     return Expr("binop", Sort.INT, value="**", children=(left, nat), loc=loc)
+
+
+def float_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
+    """Float `+ - * /` -> IR `binop` of sort FLOAT (backend: `Arithmetic.*`).
+
+    Int literals on either side are promoted (`x * 2` where `x` is float);
+    an int *expression* mixed with a float is rejected — Python's int↔float
+    coercion is exact where `of_int` would round. Literal pairs fold: Python
+    float ops are IEEE binary64, so folding is exact — except `/` by a
+    literal zero, which Python rejects but IEEE defines (`inf`/`nan`); that
+    case stays symbolic so the model reports what IEEE does.
+    """
+    for side, e in (("left", left), ("right", right)):
+        if e.sort is Sort.INT:
+            promoted = promote_int_literal(e)
+            if promoted is None:
+                raise PyanttError(
+                    f"cannot mix an int expression with a float in `{op}` "
+                    f"({side} side; only int literals promote)",
+                    e.loc or loc,
+                )
+            if side == "left":
+                left = promoted
+            else:
+                right = promoted
+    if left.sort is not Sort.FLOAT or right.sort is not Sort.FLOAT:
+        raise PyanttError(f"operator `{op}` requires float operands", loc)
+    if left.kind == "const" and right.kind == "const":
+        lv, rv = float(left.value), float(right.value)
+        if op == "/" and rv == 0.0:
+            pass  # IEEE: x/0 -> inf or nan; Python raises — keep symbolic
+        else:
+            try:
+                v = {"+": lv + rv, "-": lv - rv, "*": lv * rv, "/": lv / rv}[op]
+            except ZeroDivisionError:
+                v = None
+            if v is not None:
+                return Expr.const(v, loc=loc)
+    return Expr("binop", Sort.FLOAT, value=op, children=(left, right), loc=loc)
+
+
+def promote_pair(left: Expr, right: Expr, loc: Loc) -> tuple[Expr, Expr]:
+    """Promote an int literal when the other comparison side is FLOAT."""
+    if left.sort is Sort.FLOAT and right.sort is Sort.INT:
+        promoted = promote_int_literal(right)
+        if promoted is None:
+            raise PyanttError(
+                "cannot compare a float with an int expression "
+                "(only int literals promote)",
+                right.loc or loc,
+            )
+        right = promoted
+    elif right.sort is Sort.FLOAT and left.sort is Sort.INT:
+        promoted = promote_int_literal(left)
+        if promoted is None:
+            raise PyanttError(
+                "cannot compare a float with an int expression "
+                "(only int literals promote)",
+                left.loc or loc,
+            )
+        left = promoted
+    return left, right
 
 
 def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
@@ -288,8 +371,18 @@ def _translate_compare(node: ast.Compare, ctx: ContractContext) -> Expr:
         op = CONTRACT_CMP_OPS.get(type(op_type))
         if op is None:
             raise PyanttError(f"unsupported comparison operator in contract: {type(op_type).__name__}", loc)
-        left, right = terms[i], terms[i + 1]
+        left, right = promote_pair(terms[i], terms[i + 1], loc)
         sort = _operand_sort(left, right, loc)
+        if sort is Sort.FLOAT:
+            # Float comparisons are Bool-valued (`lt`/`le`/`eq`/`ne`);
+            # coerce each to a proposition.
+            cmps.append(
+                as_prop(
+                    Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc),
+                    ctx,
+                )
+            )
+            continue
         if op in ("<", "<=", ">", ">="):
             if sort is not Sort.INT:
                 raise PyanttError(f"operator {op} requires integer operands", loc)

@@ -131,21 +131,23 @@ def _contract_decorator(
 
 def _annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
     if node is None:
-        raise PyanttError(f"{what} lacks a type annotation (only `int` and `bool` are supported)", loc)
+        raise PyanttError(f"{what} lacks a type annotation (only `int`, `float` and `bool` are supported)", loc)
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         name = node.value
     elif isinstance(node, ast.Name):
         name = node.id
     else:
         raise PyanttError(
-            f"unsupported annotation for {what}: only `int` and `bool` are supported", loc
+            f"unsupported annotation for {what}: only `int`, `float` and `bool` are supported", loc
         )
     if name == "int":
         return Ty.INT
     if name == "bool":
         return Ty.BOOL
+    if name == "float":
+        return Ty.FLOAT
     raise PyanttError(
-        f"unsupported type `{name}` for {what}: only `int` and `bool` are supported", loc
+        f"unsupported type `{name}` for {what}: only `int`, `float` and `bool` are supported", loc
     )
 
 

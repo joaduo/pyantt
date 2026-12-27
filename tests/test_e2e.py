@@ -154,3 +154,91 @@ def f(x: int) -> int:
     assert (out / "antt-project.json").is_file()
     assert (out / "src" / "Lib.antt").is_file()
     assert list((out / "src").glob("*.antt"))
+
+
+# -- floats (RattleIeee IEEE-754 binary64) ---------------------------------
+
+
+def test_float_trivial_contract_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def half(x: float) -> float:
+    return x * 0.5
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_float_literal_computation_verifies(tmp_path):
+    """`0.1 + 0.2 == 0.30000000000000004` — closed IEEE terms compute."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == 0.30000000000000004)
+def sum01() -> float:
+    return 0.1 + 0.2
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_float_guarded_bool_result_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    pr.requires(pr.var.x > 0.0),
+    pr.ensures(pr.var.result),
+)
+def positive(x: float) -> bool:
+    return x > 0.0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_float_nonneg_mul_verifies(tmp_path):
+    """grind reasons through the IEEE definitions: x >= 0 -> x*0.5 >= 0."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    pr.requires(pr.var.x >= 0.0),
+    pr.ensures(pr.var.result >= 0.0),
+)
+def half_nonneg(x: float) -> float:
+    return x * 0.5
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_float_division_with_guard_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    pr.requires(pr.var.y != 0.0),
+    pr.ensures(True),
+)
+def divide(x: float, y: float) -> float:
+    return x / y
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_float_nan_eq_rejected(tmp_path):
+    """`result == x` is FALSE for NaN under IEEE `==` (nan != nan) —
+    the model is faithful, so this contract must be rejected."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == pr.var.x)
+def ident(x: float) -> float:
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1

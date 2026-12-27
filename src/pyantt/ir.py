@@ -3,9 +3,10 @@
 An explicit intermediate representation, independent of both Python's `ast`
 and AnTT's surface syntax. Expressions are tagged nodes carrying a *sort*:
 
-- ``Sort.INT``  — AnTT's ``ℤ`` (native integers)
-- ``Sort.BOOL`` — AnTT's ``Bool``
-- ``Sort.PROP`` — a proposition (a ``Type`` that is a proposition)
+- ``Sort.INT``   — AnTT's ``ℤ`` (native integers)
+- ``Sort.BOOL``  — AnTT's ``Bool``
+- ``Sort.FLOAT`` — ``RattleIeee.Float`` (IEEE-754 binary64)
+- ``Sort.PROP``  — a proposition (a ``Type`` that is a proposition)
 
 The frontend produces well-sorted IR; the backend renders it to AnTT text.
 """
@@ -21,22 +22,29 @@ from .errors import Loc
 class Sort(Enum):
     INT = "int"
     BOOL = "bool"
+    FLOAT = "float"
     PROP = "prop"
 
 
 class Ty(Enum):
-    """The only two first-class types of the subset."""
+    """The first-class types of the subset."""
 
     INT = "int"
     BOOL = "bool"
+    FLOAT = "float"
 
     @property
     def sort(self) -> Sort:
-        return Sort.INT if self is Ty.INT else Sort.BOOL
+        if self is Ty.INT:
+            return Sort.INT
+        if self is Ty.FLOAT:
+            return Sort.FLOAT
+        return Sort.BOOL
 
 
 # IR node kinds (Expr.kind):
-#   const    value: int | bool | None-for-prop? (prop consts use kind "pconst")
+#   const    value: int | bool | float — int→ℤ, bool→Bool, float→Float
+#            (floats carry the Python value; the backend emits `of_bits`)
 #   pconst   value: True | False  (prop-level True/False -> Unit / ⊥)
 #   nconst   value: int >= 0  — a ℕ literal, only as the exponent of `**`
 #             (AnTT's `◌^◌ : ℤ → ℕ → ℤ` takes a natural, not an integer)
@@ -68,8 +76,13 @@ class Expr:
     # -- convenience constructors -------------------------------------
 
     @staticmethod
-    def const(value: int | bool, loc: Loc | None = None) -> "Expr":
-        sort = Sort.INT if isinstance(value, int) and not isinstance(value, bool) else Sort.BOOL
+    def const(value: int | bool | float, loc: Loc | None = None) -> "Expr":
+        if isinstance(value, bool):
+            sort = Sort.BOOL
+        elif isinstance(value, float):
+            sort = Sort.FLOAT
+        else:
+            sort = Sort.INT
         return Expr("const", sort, value=value, loc=loc)
 
     @staticmethod
@@ -95,6 +108,26 @@ class Expr:
     @staticmethod
     def any_of(args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
         return Expr("any", Sort.PROP, children=args, loc=loc)
+
+
+def promote_int_literal(e: Expr) -> Expr | None:
+    """An int literal exactly representable as binary64 -> FLOAT const.
+
+    Python promotes int literals in float contexts (`x * 2` where `x` is
+    float); we do the same, but only for literals — promoting an int
+    *expression* would need a rounding `of_int` that Python's exact
+    int↔float comparison does not have. Returns None when not applicable.
+    """
+    if not (e.kind == "const" and e.sort is Sort.INT and isinstance(e.value, int)):
+        return None
+    v = int(e.value)
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    if not f.is_integer() or int(f) != v:
+        return None
+    return Expr.const(f, loc=e.loc)
 
 
 @dataclasses.dataclass(frozen=True)
