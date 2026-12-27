@@ -1262,3 +1262,457 @@ def f(n: int) -> int:
 """))
     assert fns[0].loops == ()
     assert fns[0].body.kind == "ite"
+
+
+# -- tuples and Optional (Stage 4) -------------------------------------------
+
+
+def test_tuple_annotation(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(t: tuple[int, bool]) -> tuple[int, bool]:
+    return t
+"""))
+    fn = fns[0]
+    assert fn.params[0].ty.value == "tuple[int, bool]"
+    assert fn.return_ty.value == "tuple[int, bool]"
+    assert fn.return_ty.sort is Sort.TUPLE
+
+
+def test_optional_annotations(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int | None) -> int:
+    return 0
+
+@pr.contract(ensures=True)
+def g(x: int) -> Optional[int]:
+    return 0
+
+@pr.contract(ensures=True)
+def h(x: int) -> None | bool:
+    return True
+"""))
+    assert fns[0].params[0].ty.value == "Optional[int]"
+    assert fns[0].params[0].ty.sort is Sort.OPTION
+    assert fns[1].return_ty.value == "Optional[int]"
+    assert fns[2].return_ty.value == "Optional[bool]"
+
+
+def test_nested_tuple_annotation(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(t: tuple[tuple[int, int], bool]) -> int:
+    return t[0][0]
+"""))
+    assert fns[0].params[0].ty.value == "tuple[tuple[int, int], bool]"
+
+
+def test_bad_annotations_rejected(tmp_path):
+    for ann, msg in [
+        ("list[int]", "Stage 6"),
+        ("int | str", "unions other than"),
+        ("tuple[int, ...]", "ellipsis"),
+        ("Optional", "unsupported type `Optional`"),
+        ("tuple[int]", "1-tuples"),
+        ("None", "`None` is not a type"),
+    ]:
+        with pytest.raises(PyanttError, match=msg):
+            parse_file(write(tmp_path, f"""
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: {ann}) -> int:
+    return 0
+"""))
+
+
+def test_return_none_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`None` is not a type"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> None:
+    return 0
+"""))
+
+
+def test_tuple_literal_body(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> tuple[int, int]:
+    return (1, x)
+"""))
+    body = fns[0].body
+    assert body.kind == "tuple" and body.ty.value == "tuple[int, int]"
+    assert body.children[0].kind == "const"
+
+
+def test_one_tuple_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="1-tuples"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return (x,)
+"""))
+
+
+def test_tuple_unpacking(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> tuple[int, int]:
+    return (x, x + 1)
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    a, b = f(x)
+    return a
+"""))
+    proj = fns[1].body
+    # `a` binds to `(f x).0`
+    assert proj.kind == "proj" and proj.value == 0
+    assert proj.children[0].kind == "call" and proj.children[0].value == "f"
+    assert proj.ty.value == "int"
+
+
+def test_tuple_unpacking_literal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    a, b = (x, x * 2)
+    return b
+"""))
+    # proj-of-literal collapses: `b` is `x * 2` directly
+    assert fns[0].body.kind == "binop" and fns[0].body.value == "*"
+
+
+def test_tuple_swap_unpacking(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(a: int, b: int) -> int:
+    a, b = b, a
+    return a
+"""))
+    assert fns[0].body.kind == "var" and fns[0].body.value == "b"
+
+
+def test_unpack_arity_mismatch(tmp_path):
+    with pytest.raises(PyanttError, match="cannot unpack 2 values into 3"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> tuple[int, int]:
+    return (x, x)
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    a, b, c = f(x)
+    return a
+"""))
+
+
+def test_tuple_subscript(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(t: tuple[int, bool]) -> int:
+    return t[0]
+"""))
+    assert fns[0].body.kind == "proj" and fns[0].body.value == 0
+    assert fns[0].body.ty.value == "int"
+
+
+def test_tuple_subscript_rejections(tmp_path):
+    for sub, msg in [
+        ("t[i]", "integer literals"),
+        ("t[-1]", "negative"),
+        ("t[2]", "out of range"),
+    ]:
+        with pytest.raises(PyanttError, match=msg):
+            parse_file(write(tmp_path, f"""
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(t: tuple[int, bool], i: int) -> int:
+    return {sub}
+"""))
+
+
+def test_subscript_on_non_tuple_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="tuple-typed"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return x[0]
+"""))
+
+
+def test_return_none_in_optional(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int | None:
+    return None
+"""))
+    assert fns[0].body.kind == "none" and fns[0].body.ty.value == "Optional[int]"
+
+
+def test_bare_none_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="cannot infer the Optional type"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    y = None
+    return x
+"""))
+
+
+def test_annotated_none_assign(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int | None:
+    y: Optional[int] = None
+    return y
+"""))
+    assert fns[0].body.kind == "none"
+
+
+def test_some_node(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int | None:
+    return Some(x)
+"""))
+    body = fns[0].body
+    assert body.kind == "some" and body.ty.value == "Optional[int]"
+    assert body.children[0].kind == "var"
+
+
+def test_implicit_some_wrap(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int | None:
+    return 5
+"""))
+    body = fns[0].body
+    assert body.kind == "some" and body.children[0].kind == "const"
+
+
+def test_optional_type_mismatch_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="return type mismatch"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int | None:
+    y: Optional[bool] = Some(True)
+    return y
+"""))
+
+
+def test_is_none_nodes(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(o: int | None) -> int:
+    if o is None:
+        return 0
+    return 1
+"""))
+    ite = fns[0].body
+    assert ite.kind == "ite"
+    test = ite.children[0]
+    assert test.kind == "isnone" and test.value == "is_none"
+
+
+def test_is_not_none_and_eq_none(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(o: int | None) -> int:
+    if o is not None:
+        return 1
+    if o == None:
+        return 0
+    return 2
+"""))
+    ite = fns[0].body
+    assert ite.children[0].kind == "isnone" and ite.children[0].value == "is_not_none"
+    inner_ite = ite.children[2]
+    assert inner_ite.children[0].kind == "isnone" and inner_ite.children[0].value == "is_none"
+
+
+def test_is_none_on_non_optional_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="Optional-typed"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    if x is None:
+        return 0
+    return 1
+"""))
+
+
+def test_body_eq_on_tuples_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="== / != on tuples and Optionals"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(a: tuple[int, int], b: tuple[int, int]) -> int:
+    if a == b:
+        return 1
+    return 0
+"""))
+
+
+def test_body_option_eq_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="== / != on tuples and Optionals"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(a: int | None, b: int | None) -> int:
+    if a == b:
+        return 1
+    return 0
+"""))
+
+
+def test_contract_result_eq_none(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == None)
+def f(x: int) -> int | None:
+    return None
+"""))
+    clause = fns[0].ensures[0]
+    assert clause.kind == "cmp" and clause.value == "=="
+    assert clause.children[1].kind == "none"
+
+
+def test_contract_is_some_is_none(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=pr.is_none(pr.var.o),
+    ensures=pr.is_some(pr.var.result),
+)
+def f(o: int | None) -> int | None:
+    return Some(0)
+"""))
+    req = fns[0].requires[0]
+    assert req.kind == "cmp" and req.value == "=="
+    ens = fns[0].ensures[0]
+    assert ens.kind == "cmp" and ens.value == "!="
+
+
+def test_contract_pr_some_pr_none(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == pr.some(5) or pr.var.result == pr.none)
+def f(x: int) -> int | None:
+    return Some(x)
+"""))
+    clause = fns[0].ensures[0]
+    assert clause.kind == "por"
+
+
+def test_contract_tuple_eq(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == (pr.var.a, pr.var.b))
+def f(a: int, b: int) -> tuple[int, int]:
+    return (a, b)
+"""))
+    clause = fns[0].ensures[0]
+    assert clause.kind == "cmp" and clause.children[1].kind == "tuple"
+
+
+def test_contract_tuple_ty_mismatch_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="cannot compare tuple"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == (True, pr.var.b))
+def f(b: int) -> tuple[int, int]:
+    return (b, b)
+"""))
+
+
+def test_contract_result_subscript(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result[0] == pr.var.a)
+def f(a: int, b: int) -> tuple[int, int]:
+    return (a, b)
+"""))
+    clause = fns[0].ensures[0]
+    assert clause.children[0].kind == "proj" and clause.children[0].value == 0
+
+
+def test_render_tuple_option(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result[0] == pr.var.a)
+def f(a: int, b: bool) -> tuple[int, bool]:
+    return (a, b)
+
+@pr.contract(ensures=True)
+def g(x: int) -> int | None:
+    return None
+
+@pr.contract(ensures=True)
+def h(o: int | None) -> int:
+    if o is None:
+        return 7
+    return 3
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "f : ℤ → Bool → (ℤ × Bool)" in antt
+    assert "g : ℤ → Option ℤ" in antt
+    assert "from std.Option use" in antt
+    assert "Option-elim (o) true (λ _a. false)" in antt
+    assert "unfolding h Option-elim" in antt
+    assert "(f a b).0" in antt

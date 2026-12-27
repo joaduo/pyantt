@@ -119,10 +119,30 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   aliases and `pr.requires(...)`/`pr.ensures(...)` clause calls are the
   current surface — see `.plans/contract-syntax.md` before touching
   `contracts.py`/`frontend.py`.
-- `int` → AnTT `ℤ` (unbounded), `bool` → `Bool`. Semantic deltas
-  (`//`/`%` Euclidean vs Python floor, `x//0 == 0`, `**` literal-ℕ
-  exponent) are documented in `docs/subset.md` §3.3 — keep them accurate
-  when adding features.
+- `int` → AnTT `ℤ` (unbounded), `bool` → `Bool`, `float` →
+  `RattleIeee.Float`, `tuple[…]` → flat `×`, `Optional`/`T | None` →
+  `Option`. Semantic deltas (`//`/`%` Euclidean vs Python floor,
+  `x//0 == 0`, `**` literal-ℕ exponent, implicit `some` wrap in
+  `-> T | None`) are documented in `docs/subset.md` §3.3 — keep them
+  accurate when adding features.
+- `Ty` is a frozen dataclass `Ty(kind, args)` — scalar singletons
+  `Ty.INT`/`Ty.BOOL`/`Ty.FLOAT` survive as `ClassVar`s (so `ty is
+  Ty.INT` still works) and `Ty.tuple(*a)`/`Ty.option(a)` build the
+  parameterized kinds; `Sort` gains `TUPLE`/`OPTION`. `Expr.ty` is the
+  frontend's refined type (PROP nodes leave it `None`) — compare via
+  `tys_compatible`, which lets the frontend reject
+  `tuple[int] == tuple[bool]` itself instead of surfacing an AnTT type
+  error. `Expr.proj` on a `tuple`-literal child collapses to the
+  element at IR level — AnTT refuses `(lit).j` ("a tuple or record
+  literal needs a type").
+- Tuple/Option lowering: `t[<literal>]` → `proj`, `a, b = f()` → `proj`
+  binds, `None`/`Some`/implicit `some` wrap only where an expected ty is
+  known (return/AnnAssign/call args), `is None`/`== None` → `isnone`
+  Bool test (`Option-elim`; the backend adds `Option-elim` to the spec's
+  `unfolding` line when a body uses it). Body `==`/`!=` between two
+  tuple/Option values is rejected — no Bool decider; contract `==` is
+  `≡` and works on every ty. Contracts get `v.t[j]`, tuple literals,
+  `x is None`, and `pr.is_some`/`pr.is_none`/`pr.some`/`pr.none`.
 - Proofs are a fixed cascade `first_of (omega (linear[, division]),
   grind (linear[, division]))` — hand-fillable via `?` holes since the
   Stage-1 manual-proofs overlay; still no rule-set extension.

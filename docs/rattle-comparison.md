@@ -272,7 +272,7 @@ Recommendation: floats are in for the literal/shallow fragment; the
 library — same conclusion as before, but the type model is no longer
 the blocker.
 
-## 7. Data: tuples, `Option`/`None`, enums, dataclasses — 🅷 mixed
+## 7. Data: tuples ✅, `Option`/`None` ✅, enums/dataclasses 🅷, lists 🅷
 
 ```rattle
 match root(1.0, -5.0, 6.0) {
@@ -282,16 +282,26 @@ match root(1.0, -5.0, 6.0) {
 ```
 
 ```python
-def f(x: int) -> int | None:      # or a dataclass / Enum
-    ...
+# PyAnTT — verifies today (see `.plans/stage4-tuples-option.md`)
+def divmod2(a: int, b: int) -> tuple[int, int]:   # → ℤ × ℤ
+    return (a // b, a % b)
+
+def sign(x: int) -> int | None:                    # → Option ℤ
+    if x > 0:
+        return 1        # implicit `some` wrap
+    return None
 ```
 
-- **Tuples** `(a, b)` / multi-return: AnTT `×` and dependent pairs
-  already exist; `-> tuple[int, int]` could lower to `ℤ × ℤ` with `.0`/`.1`
-  projections — small, clean win.
-- **`None`/`Optional`**: `data ⊎`/`Option` exists in `std`; `return None`
-  + early returns map naturally. Contracts gain `result ≡ inl v` /
-  `inr ⋆` patterns — expressive but doubles case analysis for `grind`.
+- **Tuples** `(a, b)` / multi-return: **landed**. `-> tuple[T, U, …]`
+  lowers to the flat product `T × U × …`; `t[<literal>]` is a `.j`
+  projection, `a, b = f()` unpacks to projections, and contract
+  `v.result[j]`/`==` on tuples work via `≡`.
+- **`None`/`Optional`**: **landed**. `Optional[T]` / `T | None` →
+  `Option T`; `None`/`Some(e)`/implicit `some`-wrap in `-> T | None`
+  contexts; `x is None` is a Bool `Option-elim` test; contracts get
+  `pr.is_none`/`pr.is_some` (`o ≡ none` / `¬ (o ≡ none)`). Caveat: body
+  `==` on tuple/Option values is rejected — no Bool decider; value
+  equality is contract-level only.
 - **dataclasses / Enum**: AnTT `record`/`data` exist, but bodies need
   construction and `match` → `elim`; feasible via `if`-chains on a tag
   int, ugly for real enums. Low priority.
@@ -331,7 +341,7 @@ covered. `nonlocal`/`global` stay rejected.
    enables composition, which real code needs.
 3. **Bounded `for i in range(n)`** via `ℕ` recursion (§3) — the most
    common Python loop shape.
-4. **Tuples + `Optional`** (§7) — cheap expressiveness wins.
+4. ~~**Tuples + `Optional`** (§7)~~ — **landed** (Stage 4).
 5. **Recursion + `decreases`** (§4) — after calls exist.
 6. **Lists** (§7) — the real project; revisit after 1–5 prove the
    architecture scales.

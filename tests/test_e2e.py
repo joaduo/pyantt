@@ -609,3 +609,131 @@ def tally(n: int) -> int:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
+
+
+# -- tuples and Optional (Stage 4) -------------------------------------------
+
+
+def test_divmod2_tuple_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=pr.var.b != 0,
+    ensures=(pr.var.result[0] == pr.var.a // pr.var.b,
+             pr.var.result[1] == pr.var.a % pr.var.b),
+)
+def divmod2(a: int, b: int) -> tuple[int, int]:
+    q = a // b
+    r = a % b
+    return (q, r)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_tuple_unpack_and_subscript_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=pr.var.b != 0,
+    ensures=(pr.var.result[0] == pr.var.a // pr.var.b,
+             pr.var.result[1] == pr.var.a % pr.var.b),
+)
+def divmod2(a: int, b: int) -> tuple[int, int]:
+    return (a // b, a % b)
+
+@pr.contract(ensures=pr.var.result == 6)
+def use_it() -> int:
+    q, r = divmod2(11, 2)
+    return q + r
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_option_sign_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=pr.var.x > 0,
+    ensures=pr.is_some(pr.var.result),
+)
+def sign(x: int) -> int | None:
+    if x > 0:
+        return 1
+    if x < 0:
+        return -1
+    return None
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_option_is_none_body_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=pr.is_none(pr.var.o),
+    ensures=pr.var.result == 7,
+)
+def absent(o: int | None) -> int:
+    if o is None:
+        return 7
+    return 3
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_option_roundtrip_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == pr.var.o)
+def roundtrip(o: int | None) -> int | None:
+    if o is not None:
+        return o
+    return None
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_tuple_eq_contract_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == (pr.var.a, pr.var.b))
+def mk(a: int, b: int) -> tuple[int, int]:
+    return (a, b)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_false_option_contract_rejected(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.is_none(pr.var.result))
+def f(x: int) -> int | None:
+    return Some(x)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_false_tuple_contract_rejected(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result[0] == pr.var.b)
+def f(a: int, b: int) -> tuple[int, int]:
+    return (a, b)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1

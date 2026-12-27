@@ -10,19 +10,24 @@ AnTT integration details see [architecture.md](architecture.md).
 
 PyAnTT never executes the analyzed module: it reads the Python AST,
 lowers contract-annotated functions to a small verification IR, renders
-`.antt` files, and runs `antt check`. Two sorts exist:
+`.antt` files, and runs `antt check`. Four type families exist:
 
 | Python | AnTT |
 |---|---|
 | `int` (unbounded) | `ℤ`, the integers as a quotient of `ℕ × ℕ` pairs |
 | `bool` | `Bool` (a datatype, *not* a proposition) |
+| `float` | `RattleIeee.Float` (exact IEEE-754 binary64) |
+| `tuple[T, U, …]` (≥2 elements) | flat product `T × U × …` |
+| `Optional[T]` / `T \| None` | `std.Option`'s `Option T` |
 
 ### Statements and expressions that work
 
 - Module-level `def` (not `async def`, not nested) decorated with
   `@pr.contract(...)` — the decorator call is mandatory.
-- Type annotations `-> int` / `-> float` / `-> bool` on parameters and
-  return; every parameter must be annotated.
+- Type annotations `-> int` / `-> float` / `-> bool` /
+  `-> tuple[int, bool, …]` / `-> Optional[int]` / `-> int | None` on
+  parameters and return; every parameter must be annotated. Nesting
+  works (`tuple[tuple[int, int], bool]`, `Optional[tuple[int, int]]`).
 - Assignments to plain names: `x = e`, `x: int = e`, `x += e` (and `-=`,
   `*=`, `//=`, `%=`, `**=`).
 - `return <expr>` on every path; bare `return` is rejected.
@@ -54,6 +59,18 @@ lowers contract-annotated functions to a small verification IR, renders
     rounded; `fmod`/floor ≠ IEEE `rem`).
   - `if x:` on a float means `x != 0.0` (IEEE truthiness: `nan` is
     truthy, `-0.0` is falsy — both match Python).
+- **Tuples**: literals `(e1, e2, …)` (≥2 elements — Python 1-tuples are
+  rejected), subscripts `t[<non-negative int literal>]` → `.j`
+  projection, and unpacking `a, b = f()` / `a, b = (e1, e2)` (arity and
+  types must line up; nested patterns are not unpacked).
+- **`Optional` / `None`**: `return None`, `x: Optional[int] = None`,
+  and `None` as a call argument lower to `none`; `Some(e)` (a subset
+  extension — no Python analogue) and **implicit wrapping** lower to
+  `some e`: in a `-> T | None` context a bare `T` value wraps
+  (`return 5` means `some 5`). `x is None` / `x is not None` (and the
+  `== None` / `!= None` spellings) are Bool tests via `Option-elim`;
+  `if x is None:` works. Bare `x = None` with no annotation is
+  rejected — the `Option` element type cannot be inferred.
 
 ### Floats: semantic deltas
 
@@ -99,6 +116,13 @@ v = pr.var  # optional alias, module level, before the def
   separate spec hypotheses; ensures clauses conjoin with `×`.
 - Comparisons produce propositions; a bare `bool` expression coerces via
   `b ≡ true`. `pr.var.result` is forbidden in `requires`.
+- **Tuples and options in contracts**: `v.t[<int literal>]` projects a
+  tuple parameter/result (`v.result[0]`); tuple literals and `==`/`!=`
+  on tuples compare componentwise via `≡`. `v.o == None`,
+  `v.o is None`, `pr.is_none(v.o)` all mean `o ≡ none`;
+  `pr.is_some(v.o)` / `v.o is not None` mean `¬ (o ≡ none)`. `pr.some(e)`
+  builds an `Option` for comparisons (`v.result == pr.some(5)`).
+  Ordering ops (`<`, `<=`, …) on tuples/options stay rejected.
 
 ### `for i in range(…)` loops
 
@@ -158,11 +182,15 @@ Semantic deltas vs Python:
 acyclic graph), calls to anything but a same-module contract function —
 builtins (`len`, `abs`), uncontracted `def`s, `obj.m()`, cross-module
 names — keyword or `*args` call arguments, mutation of parameters,
-attributes/subscripts, tuples, lists, strings, dataclasses,
+attribute access, non-literal or negative or out-of-range tuple
+subscripts, 1-tuples, `tuple[int, ...]` (ellipsis), bare `Optional`/
+`-> None`, unions other than `| None`, lists, strings, dataclasses,
 `try`/`with`/`assert`/walrus, comprehensions, `*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
-ints, shifts, float `**`/`//`/`%`, `math.*`, and every type annotation
-other than `int`/`float`/`bool`.
+ints, shifts, float `**`/`//`/`%`, `math.*`, bare `x = None` (no
+inferable `Option` type), and body-level `==`/`!=` between two
+tuple/Option values — no Bool decider exists for those types, so value
+equality stays a contract-level `≡`; in bodies use `is None`.
 Note that `bool` is *not* `int` here: `True + 1` is a sort error, where
 Python would compute `2`.
 
@@ -175,7 +203,7 @@ native code. The contrast is instructive.
 | | PyAnTT | Rattle |
 |---|---|---|
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
-| First-class types | `int` (`ℤ`), `bool` | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
+| First-class types | `int` (`ℤ`), `bool`, `float`, `tuple[…]` (`×`), `Optional` (`Option`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
 | Control flow | `if`/`elif`/`else` + `for i in range(…)` + calls between contracted functions | `for`, `while`, `loop`, `match`, recursion |
 | Termination | `for` fuel is `up (b - a)` — termination is free | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
@@ -215,7 +243,8 @@ The contract language only sees parameters, `result`, `old`, `all`,
 - No calling in contracts: a contract cannot mention another function,
   so `ensures` of `f` cannot name `g` (bodies may call `g` — the caller
   then reasons through `g`'s contract, never its body).
-- No data: no lists, tuples, records, enums — only `int` and `bool`.
+- No recursive data: tuples and `Option` exist, but lists, records and
+  enums do not — nothing with unbounded or user-defined structure.
 - No state: nothing like Rattle's `now`/`old`/`new`, so frame and
   mutation properties do not exist here.
 - `pr.old` is a no-op (parameters are immutable), so it cannot express
@@ -275,6 +304,15 @@ Concrete failures this produces:
   model), but `omega` knows nothing about `Float`: goals about computed
   float results mostly need `grind`'s case-splitting or manual proofs
   (roadmap Stage 1). Literal/closed computations do verify.
+- `-> T | None` **implicitly wraps** bare `T` returns in `some` —
+  `return 5` verifies `result ≡ some 5`, where Python would return the
+  plain `int` `5` (a type error under a strict reading of the
+  annotation). The subset deliberately picks the `Option`-return
+  convention; write `return Some(5)` for the explicit form or
+  `return None` for `none`.
+- An empty tuple subscript like `t[i]` with a non-literal index is
+  rejected rather than treated as out-of-bounds — Python would raise
+  `IndexError`/evaluate `i`; here it must be a literal in range.
 
 ### 3.4 The escape hatch: manual proofs
 
