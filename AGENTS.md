@@ -19,10 +19,12 @@ Read first, in order:
 
 ```
 src/pyantt/
-  frontend.py   AST -> IR entry point (parse_file, alias scan, clauses)
+  frontend.py   AST -> IR entry point (parse_file, signature pass, alias
+                scan, clauses, call-graph cycle check)
   contracts.py  contract-expression AST -> PROP IR (`pr.var`, `old/all/any`)
-  body.py       statement/expression bodies -> value IR (SSA-ish env merge)
-  ir.py         Expr/Sort/Ty/Param/Function dataclasses
+  body.py       statement/expression bodies -> value IR (SSA-ish env merge,
+                `call` nodes for same-module contract functions)
+  ir.py         Expr/Sort/Ty/Param/Signature/Function dataclasses
   backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)
   verify.py     orchestration: resolve antt, emit project, run `antt check`
   cli.py        typer CLI: check / emit / show
@@ -122,6 +124,15 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
 - Proofs are a fixed cascade `first_of (omega (linear[, division]),
   grind (linear[, division]))` — hand-fillable via `?` holes since the
   Stage-1 manual-proofs overlay; still no rule-set extension.
+- Bodies may call other same-module `@contract` functions (`call` IR
+  node, `value` = callee python name): `parse_file` does a signature
+  pass first (forward refs OK), `BodyCompiler` gets `symbols`/`self_name`
+  (self-calls → Stage-5 message; cycles of length ≥ 2 → "mutual
+  recursion"). The backend topologically sorts emission (callees first)
+  and the caller's spec proof is a `let`-script: `let rq : <instantiated
+  requires> = first_of(…)` subgoals, then `let en : <instantiated
+  ensures×goal> = <callee>_spec args rq…` — let-bound facts are in scope
+  for tactics automatically, `×`-ensures need no projections.
 - Tests: prefer a failing unit test in `test_frontend.py` for frontend/IR
   changes; add an e2e case in `test_e2e.py` only when the property needs a
   real `antt` verdict.

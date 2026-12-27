@@ -630,3 +630,287 @@ def test_cli_check_no_inputs(tmp_path):
 
     result = CliRunner().invoke(app, ["check"])
     assert result.exit_code == 2
+
+
+# -- calls between contracted functions -------------------------------------
+
+
+def test_call_node(tmp_path):
+    """`g(e)` -> a `call` IR node carrying the callee name and arg Exprs."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+def twice(x: int) -> int:
+    return x + x
+
+@pr.contract(ensures=pr.var.result == 4 * pr.var.x)
+def quad(x: int) -> int:
+    return twice(twice(x))
+"""))
+    quad = next(f for f in fns if f.name == "quad")
+    outer = quad.body
+    assert outer.kind == "call" and outer.value == "twice" and outer.sort is Sort.INT
+    inner = outer.children[0]
+    assert inner.kind == "call" and inner.value == "twice" and inner.sort is Sort.INT
+    assert quad.calls == ("twice",)
+
+
+def test_call_forward_reference(tmp_path):
+    """Calls work before the callee's definition (signature pass sees all)."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return g(x)
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return x
+"""))
+    assert fns[0].body.kind == "call"
+
+
+def test_unknown_callee_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="unknown function `g`.*@pyantt.contract"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return g(x)
+"""))
+
+
+def test_call_uncontracted_def_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="only same-module @pyantt.contract"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+def helper(x: int) -> int:
+    return x
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return helper(x)
+"""))
+
+
+def test_self_call_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="recursion.*Stage 5.*decreases"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return f(x - 1)
+"""))
+
+
+def test_mutual_recursion_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="mutual recursion"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return g(x)
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return f(x)
+"""))
+
+
+def test_call_arity_mismatch_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="takes 1 argument"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return x
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return g(x, x)
+"""))
+
+
+def test_call_arg_sort_mismatch_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="expects int, got bool"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return x
+
+@pr.contract(ensures=True)
+def f(b: bool) -> int:
+    return g(b)
+"""))
+
+
+def test_call_keyword_arg_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="keyword"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return x
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return g(x=x)
+"""))
+
+
+def test_call_starred_arg_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="\\*args"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return x
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return g(*[x])
+"""))
+
+
+def test_call_attribute_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="only calls to same-module"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return obj.m(x)
+"""))
+
+
+def test_call_builtin_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="unknown function `len`"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return len(x)
+"""))
+
+
+def test_call_in_contract_still_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="only `pr.old"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return x
+
+@pr.contract(ensures=pr.var.result == g(pr.var.x))
+def f(x: int) -> int:
+    return g(x)
+"""))
+
+
+def test_call_in_condition_and_ifexp(tmp_path):
+    """Calls in `if` tests and ternary expressions compile (sort-driven)."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def g(x: int) -> int:
+    return x
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    y = g(x) if g(x) > 0 else x
+    if g(y):
+        return y
+    return 0
+"""))
+    assert fns[0].body is not None
+
+
+def test_call_return_sort_mismatch(tmp_path):
+    """`return g(x)` type-checks via the callee's return sort."""
+    with pytest.raises(PyanttError, match="return type"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def g(x: int) -> bool:
+    return x > 0
+
+@pr.contract(ensures=True)
+def f(x: int) -> int:
+    return g(x)
+"""))
+
+
+def test_call_render_smoke(tmp_path):
+    """Emission: callee before caller, application syntax, let-script proof."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == 4 * pr.var.x)
+def quad(x: int) -> int:
+    return twice(twice(x))
+
+@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+def twice(x: int) -> int:
+    return x + x
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "quad x = twice (twice x)" in antt
+    assert "let en1 :" in antt and "let en2 :" in antt
+    assert "= twice_spec x" in antt
+    assert "= twice_spec (twice x)" in antt
+    # callee textually precedes caller (AnTT sees only what's above)
+    assert antt.index("twice : ℤ → ℤ") < antt.index("quad : ℤ → ℤ")
+    assert antt.index("twice_spec") < antt.index("quad_spec :")
+
+
+def test_call_render_requires_lets(tmp_path):
+    """Callee `requires` become `let rq` subgoals feeding `<callee>_spec`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.y > 0, ensures=pr.var.result == 2 * pr.var.y)
+def twice_pos(y: int) -> int:
+    return y + y
+
+@pr.contract(requires=pr.var.x > 0, ensures=pr.var.result == 2 * pr.var.x)
+def caller(x: int) -> int:
+    return twice_pos(x)
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "let rq1 : (" in antt
+    assert "= twice_pos_spec x rq1" in antt
+
+
+def test_call_spec_name_no_collision(tmp_path):
+    """A python `foo_spec` function cannot collide with `foo`'s spec."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def foo(x: int) -> int:
+    return x
+
+@pr.contract(ensures=True)
+def foo_spec(x: int) -> int:
+    return x
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert antt.count("foo_spec : ") == 1  # only the fn decl keeps the name
+    assert "foo_spec_1" in antt  # foo's spec renamed out of the way
+    assert "foo_spec_spec" in antt  # foo_spec's own spec

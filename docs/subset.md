@@ -29,6 +29,13 @@ lowers contract-annotated functions to a small verification IR, renders
 - `if` / `elif` / `else`, including branches that assign different
   variables (environments merge through `cond`).
 - `pass`, docstrings.
+- Calls to other `@pr.contract` functions **in the same module** —
+  `g(a, b + 1)`, nested `g(h(x))`, in conditions and ternaries. The
+  callee's signature fixes the arity and sorts; the caller's spec
+  discharges each callee `requires` clause (instantiated at the call
+  arguments) as a subgoal and takes the callee's `ensures` as facts about
+  the call term. Forward references are fine — definitions may come in
+  any order.
 - Expressions: int arithmetic `+ - * // % **`, unary `-`/`+`, comparisons
   `< <= > >= == !=` (including chained `a < b < c`), `and`/`or`/`not` on
   bools, `&`/`|` on bools, ternary `x if c else y`, int literals used as
@@ -93,10 +100,24 @@ v = pr.var  # optional alias, module level, before the def
 - Comparisons produce propositions; a bare `bool` expression coerces via
   `b ≡ true`. `pr.var.result` is forbidden in `requires`.
 
+### Calls: semantics worth knowing
+
+- A callee `requires` is proved **unconditionally** at each call site —
+  a call sitting under an `if` branch that never returns has its
+  preconditions discharged up front anyway. Sound (stronger than needed),
+  but a valid branch-conditional call may be rejected.
+- The caller sees the callee's *contract*, not its body: `unfolding f`
+  opens only `f`; applications of callees stay opaque to the tactics —
+  all knowledge about `g(x)` comes from `g`'s proved spec.
+- Calls in contract expressions stay forbidden — `ensures` cannot
+  mention another function.
+
 ### Explicitly rejected (with a source location)
 
-Loops (`for`, `while`), calls of any kind (so **no recursion and no
-calls between verified functions**), mutation of parameters,
+Loops (`for`, `while`), recursion and mutual recursion (calls form an
+acyclic graph), calls to anything but a same-module contract function —
+builtins (`len`, `abs`), uncontracted `def`s, `obj.m()`, cross-module
+names — keyword or `*args` call arguments, mutation of parameters,
 attributes/subscripts, tuples, lists, strings, dataclasses,
 `try`/`with`/`assert`/walrus, comprehensions, `*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
@@ -116,8 +137,8 @@ native code. The contrast is instructive.
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
 | First-class types | `int` (`ℤ`), `bool` | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
-| Control flow | `if`/`elif`/`else` only | `for`, `while`, `loop`, `match`, recursion |
-| Termination | N/A (no loops/recursion) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
+| Control flow | `if`/`elif`/`else` + calls between contracted functions | `for`, `while`, `loop`, `match`, recursion |
+| Termination | N/A (no loops; calls are acyclic) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
 | Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
 | Proofs | `first_of (omega, grind)`, else hand-edited `?` holes via `check --project` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
 | User lemmas | Hand-filled proof terms only; no rule-set extension | First-class: `pub` lemmas join the tactic's rule set |
@@ -151,8 +172,9 @@ The contract language only sees parameters, `result`, `old`, `all`,
 `any`, arithmetic, comparisons and the logical connectives. Consequently:
 
 - No quantification: "for all `i`, `result[i] == x[i]`" cannot be said.
-- No calling: a contract cannot mention another function, so there are
-  no compositional specs (`ensures` of `f` cannot reference `g`).
+- No calling in contracts: a contract cannot mention another function,
+  so `ensures` of `f` cannot name `g` (bodies may call `g` — the caller
+  then reasons through `g`'s contract, never its body).
 - No data: no lists, tuples, records, enums — only `int` and `bool`.
 - No state: nothing like Rattle's `now`/`old`/`new`, so frame and
   mutation properties do not exist here.

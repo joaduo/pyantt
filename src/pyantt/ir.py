@@ -49,6 +49,9 @@ class Ty(Enum):
 #   nconst   value: int >= 0  — a ℕ literal, only as the exponent of `**`
 #             (AnTT's `◌^◌ : ℤ → ℕ → ℤ` takes a natural, not an integer)
 #   var      value: str (parameter name)
+#   call     value: callee python name, children: arg Exprs,
+#            sort: callee return sort — a call to another same-module
+#            @pyantt.contract function (contracts may not contain calls)
 #   neg      children: (e,)            int unary minus
 #   not      children: (e,)            Bool `not`   (value level)
 #   binop    value: op, children: (l, r)   arith on int, && / || on bool
@@ -138,6 +141,19 @@ class Param:
 
 
 @dataclasses.dataclass(frozen=True)
+class Signature:
+    """A contract function's call interface: parameter and return types.
+
+    Collected in a first pass over the module so that calls can be compiled
+    before the callee's body has been extracted (forward references are
+    fine; the backend topologically sorts emission order).
+    """
+
+    params: tuple[Param, ...]
+    return_ty: Ty
+
+
+@dataclasses.dataclass(frozen=True)
 class Function:
     """A verified function: signature, contract and compiled body term."""
 
@@ -147,5 +163,6 @@ class Function:
     body: Expr  # value-level term of sort return_ty.sort
     requires: tuple[Expr, ...] = ()  # PROP clauses; empty = no requires
     ensures: tuple[Expr, ...] = ()  # PROP clauses; empty = Unit goal
+    calls: tuple[str, ...] = ()  # python names of callees in `body` (sorted, deduped)
     loc: Loc | None = None
     module: str = ""

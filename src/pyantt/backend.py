@@ -10,6 +10,7 @@ Layout written under the output directory::
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import struct
 from dataclasses import dataclass, field
@@ -85,6 +86,9 @@ class _RenderCtx:
     param_names: dict[str, str]  # python name -> antt name
     holes: bool = False  # emit `?<spec>` holes instead of tactic proofs
     imports: dict[str, set[str]] = field(default_factory=dict)
+    module_fns: dict[str, Function] = field(default_factory=dict)  # python name -> Function
+    antt_names: dict[str, str] = field(default_factory=dict)  # python fn name -> antt name
+    spec_names: dict[str, str] = field(default_factory=dict)  # python fn name -> its spec's name
 
     def use(self, antt_name: str) -> None:
         if antt_name in _IMPORT_ALIAS:
@@ -134,6 +138,11 @@ class _Renderer:
             return "Unit {0}" if e.value else "⊥"
         if kind == "var":
             return self.ctx.param_names[str(e.value)]
+        if kind == "call":
+            name = self.ctx.antt_names[str(e.value)]
+            if not e.children:
+                return name
+            return f"{name} {self._app_args(e.children)}"
         if kind == "result":
             args = " ".join(self.ctx.param_names.values())
             return f"{self.ctx.fn_name} {args}".rstrip()
@@ -193,6 +202,21 @@ class _Renderer:
             return acc
         raise PyanttError(f"cannot render IR node {kind!r}", e.loc)
 
+    def _app_args(self, children: tuple[Expr, ...]) -> str:
+        """Function-application arguments, space-separated.
+
+        AnTT application binds tight: a non-atomic render (`of_nat 2`,
+        `g x`, `neg (y)`) needs parens or `f of_nat 2` would mis-parse as
+        `(f of_nat) 2`.
+        """
+        args = []
+        for c in children:
+            s = self.render(c)
+            if " " in s and not s.startswith("("):
+                s = f"({s})"
+            args.append(s)
+        return " ".join(args)
+
     def _render_cmp(self, e: Expr) -> str:
         assert self.ctx is not None
         op = str(e.value)
@@ -250,7 +274,9 @@ class _Renderer:
         self.ctx.use("Bool")  # type: ignore[union-attr]
         return "Bool"
 
-    def render_function(self, fn: Function, antt_name: str, param_names: dict[str, str]) -> str:
+    def render_function(
+        self, fn: Function, antt_name: str, spec_name: str, param_names: dict[str, str]
+    ) -> str:
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
@@ -271,7 +297,6 @@ class _Renderer:
         lines.append("")
 
         # spec: (params) → [requires →]* ensures
-        spec_name = f"{antt_name}_spec"
         telescope: list[str] = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
         for req in fn.requires:
             telescope.append(f"({self.render(req)})")
@@ -280,12 +305,12 @@ class _Renderer:
         lines.append(f"{spec_name} : {spec_sig}")
         lines.append(f"unfolding {antt_name}")
         clause_args = [param_names[p.name] for p in fn.params]
-        taken = set(clause_args)
+        taken = set(clause_args) | set(self.ctx.antt_names.values())
         for _ in fn.requires:
             hyp = self._hyp_name(taken)
             taken.add(hyp)
             clause_args.append(hyp)
-        proof = self._proof(fn, spec_name)
+        proof = self._proof(fn, spec_name, taken)
         lines.append(f"{spec_name} {' '.join(clause_args)} = {proof}".rstrip())
         lines.append("")
         return "\n".join(lines)
@@ -305,22 +330,49 @@ class _Renderer:
             i += 1
         return f"h{i}"
 
-    def _proof(self, fn: Function, spec_name: str) -> str:
+    def _proof(self, fn: Function, spec_name: str, taken: set[str]) -> str:
         """Proof term: `tt` for empty ensures, else `first_of (omega, grind)`.
 
         `omega` is the fast path for linear arithmetic; `grind` adds case
         splits (needed for `cond`/if bodies and Bool tests). Both share the
         `linear` ruleset for ℤ, plus `division` when `/` or `%` appear.
 
+        When the body calls contracted functions the proof is a let-script:
+        for each call site (post-order — inner calls first), the callee's
+        `requires` instantiated at the call arguments are discharged as `rq`
+        subgoals, then `callee_spec args rq…` yields the instantiated
+        `ensures` as an `en` hypothesis. Let-bound facts are in scope for
+        later tactics, so the final cascade needs no explicit arguments —
+        and a callee `requires` that does not follow is rejected loudly.
+
         In holes mode the proof is a named hole `?<spec>` admitted by
         signature under `antt check --allow-holes`; the cascade's imports
         are still recorded so a hand-filled proof can use them.
         """
-        if not fn.ensures or all(e.kind == "pconst" and e.value for e in fn.ensures):
+        sites = _call_sites(fn.body)
+        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
+        for site in sites:
+            callee = self.ctx.module_fns[str(site.value)]  # type: ignore[union-attr]
+            pmap = {p.name: a for p, a in zip(callee.params, site.children)}
+            instantiated.append(
+                (
+                    callee,
+                    site,
+                    [_subst_contract(r, pmap, site) for r in callee.requires],
+                    [_subst_contract(e, pmap, site) for e in callee.ensures],
+                )
+            )
+
+        trivial = not fn.ensures or all(
+            e.kind == "pconst" and e.value for e in fn.ensures
+        )
+        if trivial and not instantiated:
             # goal is `Unit` / `Unit {0}` — `tt` proves it
             return f"?{spec_name}" if self.ctx.holes else "tt"  # type: ignore[union-attr]
         sets = ["linear"]
         trees = list(fn.ensures) + [fn.body] + list(fn.requires)
+        for _, _, reqs, ens in instantiated:
+            trees += reqs + ens
         if any(self._uses_divmod(t) for t in trees):
             sets.append("division")
             self.ctx.use("division")  # type: ignore[union-attr]
@@ -328,13 +380,104 @@ class _Renderer:
         if self.ctx.holes:  # type: ignore[union-attr]
             return f"?{spec_name}"
         lst = f"({', '.join(sets)})"
-        return f"first_of (omega {lst}, grind {lst})"
+        final = "tt" if trivial else f"first_of (omega {lst}, grind {lst})"
+        if not instantiated:
+            return final
+
+        lets: list[str] = []
+        for callee, site, reqs, ens in instantiated:
+            rq_names: list[str] = []
+            for r in reqs:
+                rq = _fresh("rq", taken)
+                rlst = "(linear, division)" if self._uses_divmod(r) else "(linear)"
+                lets.append(
+                    f"let {rq} : ({self.render(r)}) = "
+                    f"first_of (omega {rlst}, grind {rlst}) in"
+                )
+                rq_names.append(rq)
+            if ens:
+                en = _fresh("en", taken)
+                goal = " × ".join(f"({self.render(e)})" for e in ens)
+                app = self.ctx.spec_names[callee.name]  # type: ignore[union-attr]
+                if site.children:
+                    app += f" {self._app_args(site.children)}"
+                if rq_names:
+                    app += " " + " ".join(rq_names)
+                lets.append(f"let {en} : ({goal}) = {app} in")
+        return " ".join([*lets, final])
 
     @staticmethod
     def _uses_divmod(e: Expr) -> bool:
         if e.kind == "binop" and e.value in ("//", "%"):
             return True
         return any(_Renderer._uses_divmod(c) for c in e.children)
+
+
+def _call_sites(body: Expr) -> list[Expr]:
+    """`call` nodes in post-order — a call's argument calls come first, so
+    their facts are let-bound before the outer site needs them."""
+    out: list[Expr] = []
+    seen: set[Expr] = set()
+
+    def walk(e: Expr) -> None:
+        for c in e.children:
+            walk(c)
+        if e.kind == "call" and e not in seen:
+            seen.add(e)
+            out.append(e)
+
+    walk(body)
+    return out
+
+
+def _subst_contract(e: Expr, param_map: dict[str, Expr], call_node: Expr) -> Expr:
+    """Instantiate a callee contract clause at a call site.
+
+    `var` nodes naming callee params become the argument Exprs; `result`
+    becomes the call node itself (it denotes `g args`). `old` substitutes
+    inside — the backend renders `old` as its child anyway.
+    """
+    if e.kind == "var":
+        return param_map.get(str(e.value), e)
+    if e.kind == "result":
+        return call_node
+    if e.children:
+        return dataclasses.replace(
+            e,
+            children=tuple(_subst_contract(c, param_map, call_node) for c in e.children),
+        )
+    return e
+
+
+def _fresh(base: str, taken: set[str]) -> str:
+    i = 1
+    while f"{base}{i}" in taken:
+        i += 1
+    name = f"{base}{i}"
+    taken.add(name)
+    return name
+
+
+def _topo_sort(fns: list[Function]) -> list[Function]:
+    """Order functions so every callee precedes its callers — AnTT names
+    see only what stands above them. Call cycles were already rejected."""
+    by_name = {f.name: f for f in fns}
+    done: set[str] = set()
+    out: list[Function] = []
+
+    def emit(f: Function) -> None:
+        if f.name in done:
+            return
+        done.add(f.name)
+        for callee in f.calls:
+            g = by_name.get(callee)
+            if g is not None:
+                emit(g)
+        out.append(f)
+
+    for f in fns:
+        emit(f)
+    return out
 
 
 def _expr_uses_float(e: Expr) -> bool:
@@ -393,14 +536,31 @@ def render_project(
         antt_mod = sanitize(module, set())
         lib_mods.append(antt_mod)
         renderer = _Renderer()
-        renderer.ctx = _RenderCtx(fn_name="", param_names={}, holes=holes)
-        chunks: list[str] = []
+        fns = _topo_sort(fns)
+        module_fns = {fn.name: fn for fn in fns}
+        antt_names: dict[str, str] = {}
         used_names: set[str] = set()
         for fn in fns:
-            antt_fn = sanitize(fn.name, used_names)
+            antt_names[fn.name] = sanitize(fn.name, used_names)
+        spec_names = {
+            fn.name: sanitize(f"{antt_names[fn.name]}_spec", used_names) for fn in fns
+        }
+        renderer.ctx = _RenderCtx(
+            fn_name="",
+            param_names={},
+            holes=holes,
+            module_fns=module_fns,
+            antt_names=antt_names,
+            spec_names=spec_names,
+        )
+        chunks: list[str] = []
+        for fn in fns:
+            antt_fn = antt_names[fn.name]
             fn_used = {antt_fn}
             param_names = {p.name: sanitize(p.name, fn_used) for p in fn.params}
-            chunks.append(renderer.render_function(fn, antt_fn, param_names))
+            chunks.append(
+                renderer.render_function(fn, antt_fn, spec_names[fn.name], param_names)
+            )
         imports = renderer.ctx.imports
         header = [f"-- Generated by PyAnTT from {module}.py — do not edit by hand."]
         for mod in sorted(imports):

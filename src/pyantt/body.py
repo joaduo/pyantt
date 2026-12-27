@@ -8,8 +8,10 @@ Supported subset (everything else is rejected with a source location):
   branch environments are merged with ``cond`` per variable
 - ``pass``
 
-Every path must end in ``return``. There are no loops, calls, recursion,
+Every path must end in ``return``. There are no loops, recursion,
 attribute or subscript targets, ``try``, ``with``, walrus, or comprehensions.
+Calls to other same-module ``@pyantt.contract`` functions are supported;
+recursion, cross-module and uncontracted calls are rejected.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import ast
 
 from .contracts import FLOAT_ARITH_OPS, float_arith, power_expr, promote_pair
 from .errors import Loc, PyanttError
-from .ir import Expr, Sort, Ty
+from .ir import Expr, Signature, Sort, Ty
 
 INT_BINOPS = {
     ast.Add: "+",
@@ -54,9 +56,17 @@ class _Seq:
 
 
 class BodyCompiler:
-    def __init__(self, params: dict[str, Ty], return_ty: Ty) -> None:
+    def __init__(
+        self,
+        params: dict[str, Ty],
+        return_ty: Ty,
+        symbols: dict[str, Signature] | None = None,
+        self_name: str | None = None,
+    ) -> None:
         self.return_ty = return_ty
         self.params = params
+        self.symbols = symbols if symbols is not None else {}
+        self.self_name = self_name
         self.possibly_unbound: set[str] = set()
 
     # -- entry point ----------------------------------------------------
@@ -263,7 +273,7 @@ class BodyCompiler:
             raise PyanttError("attribute access is not supported", loc)
 
         if isinstance(node, ast.Call):
-            raise PyanttError("function calls are not supported", loc)
+            return self._call(node, env)
 
         if isinstance(node, ast.BinOp):
             op_type = type(node.op)
@@ -360,6 +370,53 @@ class BodyCompiler:
             return Expr("ite", then.sort, children=(test, then, otherwise), loc=loc)
 
         raise PyanttError(f"unsupported expression: {type(node).__name__}", loc)
+
+    def _call(self, node: ast.Call, env: dict[str, Expr]) -> Expr:
+        """A call to another same-module @pyantt.contract function.
+
+        The callee's signature (collected by the frontend's signature pass)
+        fixes the arity, argument sorts and the result sort; the backend
+        turns each call site into proof obligations (callee `requires`) and
+        hypotheses (callee `ensures`) in the caller's spec.
+        """
+        loc = Loc.from_node(node)
+        func = node.func
+        if not isinstance(func, ast.Name):
+            raise PyanttError(
+                "only calls to same-module @pyantt.contract functions are supported",
+                loc,
+            )
+        name = func.id
+        if name == self.self_name:
+            raise PyanttError(
+                "recursion is not supported yet (roadmap Stage 5: @pr.decreases)", loc
+            )
+        sig = self.symbols.get(name)
+        if sig is None:
+            raise PyanttError(
+                f"unknown function `{name}`: only same-module @pyantt.contract "
+                "functions can be called",
+                loc,
+            )
+        if node.keywords:
+            raise PyanttError(f"keyword arguments are not supported (call to `{name}`)", loc)
+        if any(isinstance(a, ast.Starred) for a in node.args):
+            raise PyanttError(f"`*args` unpacking is not supported (call to `{name}`)", loc)
+        if len(node.args) != len(sig.params):
+            raise PyanttError(
+                f"`{name}` takes {len(sig.params)} argument(s), got {len(node.args)}", loc
+            )
+        args: list[Expr] = []
+        for arg_node, param in zip(node.args, sig.params):
+            arg = self._value(arg_node, env)
+            if arg.sort is not param.ty.sort:
+                raise PyanttError(
+                    f"argument `{param.name}` of `{name}` expects {param.ty.value}, "
+                    f"got {arg.sort.value}",
+                    Loc.from_node(arg_node),
+                )
+            args.append(arg)
+        return Expr("call", sig.return_ty.sort, children=tuple(args), value=name, loc=loc)
 
     def _compare(self, node: ast.Compare, env: dict[str, Expr]) -> Expr:
         loc = Loc.from_node(node)

@@ -38,7 +38,7 @@ already visible: Rattle's `u8` wraps at 255 (specs must reason about
 overflow or use `wrapping_add`); PyAnTT's `int` is unbounded `ℤ`, which
 is *closer to Python* and avoids overflow goals entirely.
 
-## 2. Function calls and composition — ❌ today, 🅷 feasible
+## 2. Function calls and composition — ✅ landed
 
 ```rattle
 // Rattle: callers see the callee's contract, not its body
@@ -55,35 +55,28 @@ pub fn quad(x: u8) -> u8
 ```
 
 ```python
-# PyAnTT — "function calls are not supported"
+# PyAnTT — verifies today (see `.plans/stage2-calls.md`)
+@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+def twice(x: int) -> int:
+    return x + x
+
 @pr.contract(ensures=pr.var.result == 4 * pr.var.x)
 def quad(x: int) -> int:
-    return twice(twice(x))
+    return twice(twice(x))   # spec composed from twice's ensures
 ```
 
-**Translation sketch.** This is the most tractable gap. Bodies already
-compile to AnTT terms; a call `g(a, b)` renders as `g a' b'`. The hard
-part is the *proof*: the caller's spec must (a) assume each callee's
-`ensures` instantiated at the call arguments, and (b) *discharge* each
-callee's `requires` — that is a proof obligation, not a hypothesis.
-
-AnTT proof terms support `let`, so the generated proof can be a small
-script:
-
-```antt
-quad_spec x =
-  let h1 : (requires of twice at x+x) = first_of (omega (linear), grind (linear)) in
-  let h2 : (ensures of twice at x+x) = twice_spec (x + x) h1 in
-  let h3 : (requires of twice at result-of-h2-call) = first_of (...) in
-  first_of (omega (linear), grind (linear), h2, h3)
-```
-
-Each `*_spec` is already a proved theorem, so `twice_spec args hreq`
-yields the instantiated postcondition as a usable hypothesis. Work
-needed: a `call` IR node, per-call-site obligation generation, hypothesis
-threading in `_proof`, and recursion-depth limits (mutual recursion needs
-`mutual` blocks or a fuel argument). Estimated: the single biggest
-*capability-per-effort* win after manual proofs.
+**What landed.** A `call` IR node (`g a' b'` — same module only); the
+caller's spec proof becomes a `let`-script: for each call site
+(post-order, inner first) the callee's `requires` — instantiated at the
+arguments — is discharged as a `rq` subgoal, and `twice_spec args rq…`
+yields the instantiated `ensures` as an `en` hypothesis. AnTT puts
+let-bound facts in scope for the tactics, so the final
+`first_of (omega, grind)` needs no explicit hypothesis list, and a
+`×`-shaped ensures is usable conjunct-by-conjunct without projections.
+Callees are emitted before callers (topological order — AnTT names see
+only what stands above them); recursion and mutual recursion stay
+rejected (recursion points at Stage 5's `@pr.decreases`), as do
+cross-module/uncontracted calls and calls in contract expressions.
 
 ## 3. Loops — ❌ today, 🅷 two very different paths
 

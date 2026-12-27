@@ -11,7 +11,7 @@ from pathlib import Path
 from .body import BodyCompiler
 from .contracts import ContractContext, translate_contract
 from .errors import Loc, PyanttError
-from .ir import Expr, Function, Param, Ty
+from .ir import Expr, Function, Param, Signature, Ty
 
 
 def parse_file(path: str | Path) -> list[Function]:
@@ -38,6 +38,15 @@ def parse_file(path: str | Path) -> list[Function]:
                 Loc.from_node(node),
             )
 
+    # Signature pass: name + param/return types of every @pyantt.contract
+    # function, so calls can be compiled regardless of definition order.
+    sigs: dict[str, Signature] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if _contract_decorator(node, pr_aliases, contract_names) is not None:
+            sigs[node.name] = _extract_signature(node)
+
     # Ordered pass over module level: `v = pr.var` aliases accumulate and
     # must precede the functions that use them.
     var_aliases: set[str] = set()
@@ -59,10 +68,63 @@ def parse_file(path: str | Path) -> list[Function]:
             continue
         functions.append(
             _extract_function(
-                node, deco, module_name, pr_aliases, frozenset(var_aliases)
+                node, deco, module_name, pr_aliases, frozenset(var_aliases), sigs
             )
         )
+    _check_call_cycles(functions)
     return functions
+
+
+def _extract_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Signature:
+    """Name + parameter/return types only — no contracts, no body."""
+    loc = Loc.from_node(node)
+    positional = list(node.args.posonlyargs) + list(node.args.args)
+    params = tuple(
+        Param(
+            arg.arg,
+            _annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg)),
+            Loc.from_node(arg),
+        )
+        for arg in positional
+    )
+    return_ty = _annotation_ty(node.returns, f"return type of `{node.name}`", loc)
+    return Signature(params, return_ty)
+
+
+def _call_names(e: Expr, out: set[str]) -> None:
+    if e.kind == "call":
+        out.add(str(e.value))
+    for c in e.children:
+        _call_names(c, out)
+
+
+def _check_call_cycles(functions: list[Function]) -> None:
+    """Reject call-graph cycles of length >= 2 (self-loops were already
+    rejected as recursion during body compilation)."""
+    graph = {fn.name: fn.calls for fn in functions}
+    locs = {fn.name: fn.loc for fn in functions}
+    color: dict[str, int] = {}  # 1 = on stack, 2 = done
+    stack: list[str] = []
+
+    def dfs(n: str) -> None:
+        color[n] = 1
+        stack.append(n)
+        for m in graph.get(n, ()):
+            c = color.get(m, 0)
+            if c == 1:
+                i = stack.index(m)
+                raise PyanttError(
+                    "mutual recursion is not supported: " + " -> ".join([*stack[i:], m]),
+                    locs.get(m),
+                )
+            if c == 0:
+                dfs(m)
+        stack.pop()
+        color[n] = 2
+
+    for fn in functions:
+        if color.get(fn.name, 0) == 0:
+            dfs(fn.name)
 
 
 def _var_alias(node: ast.stmt, pr_aliases: frozenset[str]) -> str | None:
@@ -157,6 +219,7 @@ def _extract_function(
     module_name: str,
     pr_aliases: frozenset[str],
     var_aliases: frozenset[str],
+    symbols: dict[str, Signature],
 ) -> Function:
     loc = Loc.from_node(node)
     if isinstance(node, ast.AsyncFunctionDef):
@@ -192,7 +255,9 @@ def _extract_function(
 
     requires_asts, ensures_asts = _contract_args(deco, pr_aliases, loc)
 
-    body_compiler = BodyCompiler(params, return_ty)
+    body_compiler = BodyCompiler(
+        params, return_ty, symbols=symbols, self_name=node.name
+    )
     body = body_compiler.compile(node.body)
 
     requires_ir = _translate_clauses(
@@ -202,6 +267,8 @@ def _extract_function(
         ensures_asts, params, return_ty, pr_aliases, var_aliases, in_requires=False
     )
 
+    calls: set[str] = set()
+    _call_names(body, calls)
     return Function(
         name=node.name,
         params=tuple(param_list),
@@ -209,6 +276,7 @@ def _extract_function(
         body=body,
         requires=requires_ir,
         ensures=ensures_ir,
+        calls=tuple(sorted(calls)),
         loc=loc,
         module=module_name,
     )

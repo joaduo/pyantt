@@ -338,3 +338,100 @@ def inc(x: int) -> int:
 
     r = verify_project(out, antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# -- calls between contracted functions --------------------------------------
+
+
+def test_quad_verifies(tmp_path):
+    """Roadmap exit criterion: `quad x = twice (twice x)` proves `result == 4x`
+    from the callee's spec alone — the body stays opaque."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == 4 * pr.var.x)
+def quad(x: int) -> int:
+    return twice(twice(x))
+
+@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+def twice(x: int) -> int:
+    return x + x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_callee_requires_undischarged_fails(tmp_path):
+    """The callee's `requires` is a subgoal: no hypothesis to discharge it
+    -> antt exits 1 with the obligation printed."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.y > 0, ensures=pr.var.result == 2 * pr.var.y)
+def twice_pos(y: int) -> int:
+    return y + y
+
+@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+def caller(x: int) -> int:
+    return twice_pos(x)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_callee_multi_ensures_usable(tmp_path):
+    """Both conjuncts of a ×-ensures are hypotheses: `result == 2*x` gives
+    the equation, `result >= 0` the bound the caller's spec needs."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=pr.var.x >= 0,
+    ensures=(pr.var.result == 2 * pr.var.x, pr.var.result >= 0),
+)
+def twice_nn(x: int) -> int:
+    return x + x
+
+@pr.contract(
+    requires=pr.var.x >= 0,
+    ensures=(pr.var.result == 4 * pr.var.x, pr.var.result >= 0),
+)
+def quad_nn(x: int) -> int:
+    return twice_nn(twice_nn(x))
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_call_result_feeds_call_and_compare(tmp_path):
+    """A call result can feed another call's argument and a comparison."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == pr.var.x + 1)
+def incr(x: int) -> int:
+    return x + 1
+
+@pr.contract(ensures=pr.var.result > pr.var.x)
+def f(x: int) -> int:
+    return incr(incr(x)) + incr(x) - x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_call_requires_discharged_by_caller_hypothesis(tmp_path):
+    """The caller's own `requires` discharges the callee's."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.y > 0, ensures=pr.var.result == 2 * pr.var.y)
+def twice_pos(y: int) -> int:
+    return y + y
+
+@pr.contract(requires=pr.var.x > 0, ensures=pr.var.result == 4 * pr.var.x)
+def quad_pos(x: int) -> int:
+    return twice_pos(twice_pos(x))
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
