@@ -8,7 +8,7 @@ interpreted as a logical formula, not evaluated.
 
 from __future__ import annotations
 
-__all__ = ["contract", "pr"]
+__all__ = ["contract", "pr", "var", "requires", "ensures"]
 __version__ = "0.1.0"
 
 
@@ -75,3 +75,10 @@ def contract(*args: object, **kwargs: object):
 
 pr = _PrModule()
 pr.contract = contract  # type: ignore[attr-defined]
+
+# `pr.var.<name>` / `v = pr.var` aliases and the `pr.requires(...)` /
+# `pr.ensures(...)` clause constructors must evaluate when the decorated
+# module is imported; the static checker reads them from the AST instead.
+var = _Symbol("pr.var")
+requires = _Symbol("pr.requires")
+ensures = _Symbol("pr.ensures")

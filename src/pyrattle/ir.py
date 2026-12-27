@@ -112,7 +112,7 @@ class Function:
     params: tuple[Param, ...]
     return_ty: Ty
     body: Expr  # value-level term of sort return_ty.sort
-    requires: Expr | None = None  # PROP or None
-    ensures: Expr | None = None  # PROP or None
+    requires: tuple[Expr, ...] = ()  # PROP clauses; empty = no requires
+    ensures: tuple[Expr, ...] = ()  # PROP clauses; empty = Unit goal
     loc: Loc | None = None
     module: str = ""

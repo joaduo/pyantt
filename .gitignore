@@ -33,3 +33,6 @@ build/
 
 # Generated AnTT projects
 pyrattle-out/
+.plans-history/
+.blue_agent/
+temp/

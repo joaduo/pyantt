@@ -1,9 +1,13 @@
 import pyrattle as pr
 
+v = pr.var
+
 
 @pr.contract(
-    requires=pr.x >= 0 and pr.y >= 0,
-    ensures=pr.result >= pr.x and pr.result >= pr.y,
+    pr.requires(v.x >= 0, v.y >= 0),
+    pr.ensures(v.result >= v.x),
+    pr.ensures(v.result >= v.y),
+    ensures=v.result <= v.x + v.y,
 )
 def max_of(x: int, y: int) -> int:
     if x > y:

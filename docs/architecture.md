@@ -112,12 +112,13 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
   assignment semantics via `cond`-merged environments), `pass`. No loops,
   calls, recursion, mutation, `try`, `with`, walrus, f-strings.
 - Contracts: arithmetic, comparisons, `and`/`or`/`not`, `==`/`!=`,
-  `pr.result`, `pr.old(e)` (params are immutable ⇒ old ≡ new),
-  `pr.all`/`pr.any` (n-ary folds of `×`/`⊎`). `or` is the *computational*
-  sum `⊎`, equivalent to mere-or for the decidable contracts we support.
+  `pr.var.<param>` / `pr.var.result`, `pr.old(e)` (params are immutable
+  ⇒ old ≡ new), `pr.all`/`pr.any` (n-ary folds of `×`/`⊎`). `or` is the
+  *computational* sum `⊎`, equivalent to mere-or for the decidable
+  contracts we support.
 - Automation: `omega (linear, division)` covers linear integer arithmetic.
-  Anything else (Bool equalities, `↔`, non-linear goals) leaves a `?proof`
-  hole for interactive discharge in the generated `.antt` file.
+  Anything else (Bool equalities, `↔`, non-linear goals) is rejected —
+  see §7 for the tactic cascade that replaced the original `?proof` plan.
 - AnTT upstream warns it is only tested on x86-64 Linux; the aarch64 macOS
   build is unofficial — if `cargo build -p antt` fails there, users need an
   AnTT checkout + toolchain anyway (documented in README).

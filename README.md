@@ -11,9 +11,10 @@ AnTT checks.
 
 ## Status
 
-Research preview. See [docs/plan.md](docs/plan.md) for the plan
-and [docs/architecture.md](docs/architecture.md) for the research
-findings.
+Research preview. See [`.plans/pyrattle.md`](.plans/pyrattle.md) for the
+original plan, [`.plans/roadmap.md`](.plans/roadmap.md) for the feature
+roadmap, and [docs/architecture.md](docs/architecture.md) for the
+research findings.
 
 ## Requirements
 
@@ -44,9 +45,13 @@ cleaned of stale `.antt` files first).
 ```python
 import pyrattle as pr
 
+v = pr.var  # optional alias for the contract variables
+
 @pr.contract(
-    requires=pr.x >= 0 and pr.y >= 0,
-    ensures=pr.result >= pr.x and pr.result >= pr.y,
+    pr.requires(v.x >= 0, v.y >= 0),  # clause calls (positional, first)
+    pr.ensures(v.result >= v.x),
+    pr.ensures(v.result >= v.y),
+    ensures=v.result <= v.x + v.y,    # kwargs: one clause (or a tuple)
 )
 def max_of(x: int, y: int) -> int:
     if x > y:
@@ -58,16 +63,22 @@ def max_of(x: int, y: int) -> int:
 - `requires` / `ensures` are AST-interpreted logical expressions, never
   evaluated. `and`/`or`/`not` are logical connectives (`×`/`⊎`/`¬`), not
   Python truthiness; `True`/`False` fold away.
-- `pr.<param>` refers to a parameter, `pr.result` to the return value,
-  `pr.old(e)` to its pre-state (identical to `e` here: parameters are
-  immutable), `pr.all(...)` / `pr.any(...)` to n-ary conjunction/disjunction.
+- Variables live under `pr.var`: `pr.var.x` is a parameter, `pr.var.result`
+  the return value. `v = pr.var` at module level (before the `def`) gives a
+  shorter alias. `pr.old(e)` is the pre-state (identical to `e` here:
+  parameters are immutable), `pr.all(...)` / `pr.any(...)` are n-ary
+  conjunction/disjunction.
+- Multiple clauses: kwargs take one clause (or a tuple of them);
+  positional `pr.requires(e1, e2, ...)` / `pr.ensures(e1, e2, ...)` calls
+  each contribute clauses. Requires clauses become separate hypotheses;
+  ensures clauses conjoin.
 - Supported types: `int` (AnTT `ℤ`) and `bool`. Everything else is rejected
   with a source location.
 
 ## What is verified
 
 Each function gets a `*_spec` declaration in the generated AnTT:
-`(params) → [requires →] ensures`, proved under `unfolding` by
+`(params) → [requires →]* ensures`, proved under `unfolding` by
 `first_of (omega (linear[, division]), grind (linear[, division]))`.
 `omega` handles linear integer arithmetic; `grind` adds the case splits
 needed for `if`/`cond` bodies and `Bool` tests. Goals beyond that are
@@ -83,8 +94,8 @@ rejected loudly — there are no proof holes.
   yields `0` rather than raising.
 - `**` requires a non-negative integer **literal** exponent (AnTT's `^`
   takes a `ℕ`); variable exponents are rejected. Constant bases fold.
-- Contracts cannot call other functions; `pr.*` mentions only parameters,
-  `result`, `old`, `all`, `any`.
+- Contracts cannot call other functions; `pr.*` is limited to `var`,
+  `old`, `all`, `any` and the decorator-only `requires`/`ensures`.
 - Proof power is bounded by `omega`/`grind` over `native.Int`: linear
   arithmetic, `cond` case splits and `Bool` coercions. Nonlinear goals
   (e.g. `x*x` bounds) are typically rejected.

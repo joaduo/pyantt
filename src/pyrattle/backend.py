@@ -227,27 +227,39 @@ class _Renderer:
             lines.append(f"{antt_name} = {self.render(fn.body)}")
         lines.append("")
 
-        # spec: (params) → [requires →] ensures
+        # spec: (params) → [requires →]* ensures
         spec_name = f"{antt_name}_spec"
         telescope: list[str] = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
-        if fn.requires is not None:
-            telescope.append(f"({self.render(fn.requires)})")
-        goal = self.render(fn.ensures) if fn.ensures is not None else "Unit {0}"
+        for req in fn.requires:
+            telescope.append(f"({self.render(req)})")
+        goal = self._ensures_goal(fn)
         lines.append(f"{spec_name} : {' → '.join(telescope)} → {goal}")
         lines.append(f"unfolding {antt_name}")
         clause_args = [param_names[p.name] for p in fn.params]
-        if fn.requires is not None:
-            clause_args.append(self._hyp_name(set(param_names.values())))
+        taken = set(clause_args)
+        for _ in fn.requires:
+            hyp = self._hyp_name(taken)
+            taken.add(hyp)
+            clause_args.append(hyp)
         proof = self._proof(fn)
         lines.append(f"{spec_name} {' '.join(clause_args)} = {proof}".rstrip())
         lines.append("")
         return "\n".join(lines)
 
+    def _ensures_goal(self, fn: Function) -> str:
+        """Ensures clauses conjoined with `×`; empty -> `Unit {0}`."""
+        if not fn.ensures:
+            return "Unit {0}"
+        parts = [f"({self.render(e)})" for e in fn.ensures]
+        return " × ".join(parts)
+
     def _hyp_name(self, taken: set[str]) -> str:
-        for cand in ("h", "h1", "h2", "h3", "h4", "h5"):
-            if cand not in taken:
-                return cand
-        return "h_req"
+        if "h" not in taken:
+            return "h"
+        i = 1
+        while f"h{i}" in taken:
+            i += 1
+        return f"h{i}"
 
     def _proof(self, fn: Function) -> str:
         """Proof term: `tt` for empty ensures, else `first_of (omega, grind)`.
@@ -256,12 +268,12 @@ class _Renderer:
         splits (needed for `cond`/if bodies and Bool tests). Both share the
         `linear` ruleset for ℤ, plus `division` when `/` or `%` appear.
         """
-        if fn.ensures is None:
+        if not fn.ensures:
             return "tt"
-        if fn.ensures.kind == "pconst" and fn.ensures.value:
+        if all(e.kind == "pconst" and e.value for e in fn.ensures):
             return "tt"  # goal is `Unit`
         sets = ["linear"]
-        trees = [fn.ensures, fn.body] + ([fn.requires] if fn.requires else [])
+        trees = list(fn.ensures) + [fn.body] + list(fn.requires)
         if any(self._uses_divmod(t) for t in trees):
             sets.append("division")
             self.ctx.use("division")  # type: ignore[union-attr]

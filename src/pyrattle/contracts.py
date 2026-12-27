@@ -1,8 +1,13 @@
 """Contract expression translation: Python AST -> verification IR.
 
 Contract expressions are interpreted from the AST, never evaluated. The
-``pr`` namespace is syntactic: ``pr.<param>``, ``pr.result``, ``pr.old(e)``,
-``pr.all(...)`` and ``pr.any(...)``.
+contract namespace is syntactic:
+
+- ``pr.var.<param>`` / ``pr.var.result`` — bound variables, also
+  reachable through a module-level alias ``v = pr.var`` as ``v.<name>``
+- ``pr.old(e)``, ``pr.all(...)``, ``pr.any(...)`` — combinators
+- ``pr.requires(...)`` / ``pr.ensures(...)`` — clause constructors,
+  valid only as ``@pyrattle.contract`` arguments, never in expressions
 
 Every contract subexpression is assigned a *sort*:
 
@@ -34,11 +39,13 @@ class ContractContext:
         params: dict[str, Ty],
         return_ty: Ty,
         pr_aliases: frozenset[str],
+        var_aliases: frozenset[str],
         in_requires: bool,
     ) -> None:
         self.params = params
         self.return_ty = return_ty
         self.pr_aliases = pr_aliases
+        self.var_aliases = var_aliases
         self.in_requires = in_requires
 
 
@@ -70,6 +77,17 @@ def _is_pr(node: ast.expr, ctx: ContractContext) -> bool:
     )
 
 
+def _is_var_ns(node: ast.expr, ctx: ContractContext) -> bool:
+    """Whether `node` denotes the variable namespace: `pr.var` or an alias."""
+    if isinstance(node, ast.Name):
+        return node.id in ctx.var_aliases
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "var"
+        and _is_pr(node.value, ctx)
+    )
+
+
 def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
     loc = Loc.from_node(node)
 
@@ -88,9 +106,13 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         )
 
     if isinstance(node, ast.Attribute):
+        if _is_var_ns(node.value, ctx):
+            return _translate_var_attr(node.attr, loc, ctx)
         if _is_pr(node.value, ctx):
             return _translate_pr_attr(node.attr, loc, ctx)
-        raise PyrattleError("attribute access is not supported in contracts", loc)
+        raise PyrattleError(
+            f"unsupported attribute access `{ast.unparse(node)}` in contracts", loc
+        )
 
     if isinstance(node, ast.Call):
         return _translate_call(node, ctx)
@@ -183,17 +205,34 @@ def power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
     return Expr("binop", Sort.INT, value="**", children=(left, nat), loc=loc)
 
 
-def _translate_pr_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
+def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
+    """`pr.var.<name>` / `<alias>.<name>`: parameters and `result`."""
     if attr == "result":
         if ctx.in_requires:
-            raise PyrattleError("`pr.result` cannot be used in `requires`", loc)
+            raise PyrattleError("`pr.var.result` cannot be used in `requires`", loc)
         return Expr.result(ctx.return_ty, loc=loc)
-    if attr in ("old", "all", "any"):
-        raise PyrattleError(f"`pr.{attr}` must be called: `pr.{attr}(...)`", loc)
     if attr in ctx.params:
         return Expr.var(attr, ctx.params[attr], loc=loc)
     raise PyrattleError(
-        f"unknown contract symbol `pr.{attr}`; expected a parameter, `result`, `old`, `all` or `any`",
+        f"unknown contract variable `{attr}`; expected a parameter name or `result`",
+        loc,
+    )
+
+
+def _translate_pr_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
+    if attr in ("old", "all", "any"):
+        raise PyrattleError(f"`pr.{attr}` must be called: `pr.{attr}(...)`", loc)
+    if attr in ("requires", "ensures"):
+        raise PyrattleError(
+            f"`pr.{attr}(...)` is only valid as a `@pyrattle.contract` argument", loc
+        )
+    if attr == "var":
+        raise PyrattleError(
+            "`pr.var` is a namespace, not a value; write `pr.var.<name>`", loc
+        )
+    raise PyrattleError(
+        f"unknown contract symbol `pr.{attr}`; expected `var`, `old`, `all`, `any`, "
+        "`requires` or `ensures` — parameters live under `pr.var`",
         loc,
     )
 
@@ -211,6 +250,10 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
     if not (isinstance(func, ast.Attribute) and _is_pr(func.value, ctx)):
         raise PyrattleError("only `pr.old(...)`, `pr.all(...)` and `pr.any(...)` calls are supported in contracts", loc)
     kind = func.attr
+    if kind in ("requires", "ensures"):
+        raise PyrattleError(
+            f"`pr.{kind}(...)` is only valid as a `@pyrattle.contract` argument", loc
+        )
     if kind == "old":
         if len(node.args) != 1 or node.keywords:
             raise PyrattleError("`pr.old` takes exactly one argument", loc)

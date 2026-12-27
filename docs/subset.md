@@ -1,0 +1,205 @@
+# What PyRattle can express, verify — and why some true things still fail
+
+This document describes the accepted Python subset, compares it with the
+[Rattle](https://github.com/anthropics/rattle) language it borrows its
+proof backend from, and explains the layers at which verification can
+fail. For setup and CLI usage see [../README.md](../README.md); for the
+AnTT integration details see [architecture.md](architecture.md).
+
+## 1. The accepted subset
+
+PyRattle never executes the analyzed module: it reads the Python AST,
+lowers contract-annotated functions to a small verification IR, renders
+`.antt` files, and runs `antt check`. Two sorts exist:
+
+| Python | AnTT |
+|---|---|
+| `int` (unbounded) | `ℤ`, the integers as a quotient of `ℕ × ℕ` pairs |
+| `bool` | `Bool` (a datatype, *not* a proposition) |
+
+### Statements and expressions that work
+
+- Module-level `def` (not `async def`, not nested) decorated with
+  `@pr.contract(...)` — the decorator call is mandatory.
+- Type annotations `-> int` / `-> bool` on parameters and return; every
+  parameter must be annotated.
+- Assignments to plain names: `x = e`, `x: int = e`, `x += e` (and `-=`,
+  `*=`, `//=`, `%=`, `**=`).
+- `return <expr>` on every path; bare `return` is rejected.
+- `if` / `elif` / `else`, including branches that assign different
+  variables (environments merge through `cond`).
+- `pass`, docstrings.
+- Expressions: int arithmetic `+ - * // % **`, unary `-`/`+`, comparisons
+  `< <= > >= == !=` (including chained `a < b < c`), `and`/`or`/`not` on
+  bools, `&`/`|` on bools, ternary `x if c else y`, int literals used as
+  conditions (`if x:` means `x != 0`).
+- `**` only with a **non-negative integer literal** exponent
+  (`x ** 2` → `x ^ 2`, since AnTT's `^` takes a `ℕ`). Literal bases fold.
+
+### Contracts
+
+```python
+v = pr.var  # optional alias, module level, before the def
+
+@pr.contract(
+    pr.requires(v.x >= 0, v.y >= 0),  # clause calls: positional, first
+    ensures=v.result >= v.x and v.result >= v.y,
+)
+```
+
+- `requires` / `ensures` are AST-interpreted formulas, never evaluated.
+  `and`/`or`/`not` are logical connectives (`×` / `⊎` / `¬`), *not*
+  Python truthiness; `True`/`False` fold away.
+- Variables live under `pr.var`: `pr.var.<param>` names a parameter,
+  `pr.var.result` the return value. `v = pr.var` at module level (before
+  the `def`) aliases the namespace to `v.<name>`. This keeps `pr.*` free
+  for contract combinators: `pr.old(e)` (the pre-state — identical to
+  `e`: parameters are immutable), `pr.all(...)` / `pr.any(...)` n-ary
+  `×` / `⊎`. A parameter may be named `old`/`all`/`any`/`var` (reachable
+  as `pr.var.<name>`); `result` is reserved.
+- **Multiple clauses**: `requires=`/`ensures=` kwargs take one clause (or
+  a tuple/list of them); positional `pr.requires(e1, e2, ...)` /
+  `pr.ensures(e1, e2, ...)` calls each contribute clauses (Python
+  requires positional args before kwargs). Requires clauses become
+  separate spec hypotheses; ensures clauses conjoin with `×`.
+- Comparisons produce propositions; a bare `bool` expression coerces via
+  `b ≡ true`. `pr.var.result` is forbidden in `requires`.
+
+### Explicitly rejected (with a source location)
+
+Loops (`for`, `while`), calls of any kind (so **no recursion and no
+calls between verified functions**), mutation of parameters,
+attributes/subscripts, tuples, lists, strings, floats, dataclasses,
+`try`/`with`/`assert`/walrus, comprehensions, `*args`/`**kwargs`/keyword-
+only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
+ints, shifts, and every type annotation other than `int`/`bool`.
+Note that `bool` is *not* `int` here: `True + 1` is a sort error, where
+Python would compute `2`.
+
+## 2. Comparison with Rattle
+
+Rattle is a Rust-like *systems* language: its contracts and proofs are
+also written in AnTT, but it verifies a real compiler pipeline down to
+native code. The contrast is instructive.
+
+| | PyRattle | Rattle |
+|---|---|---|
+| Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
+| First-class types | `int` (`ℤ`), `bool` | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
+| State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
+| Control flow | `if`/`elif`/`else` only | `for`, `while`, `loop`, `match`, recursion |
+| Termination | N/A (no loops/recursion) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
+| Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
+| Proofs | Fully automatic: `first_of (omega, grind)` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
+| User lemmas | Impossible | First-class: `pub` lemmas join the tactic's rule set |
+| Output | Verdict only (`antt check` pass/fail) | Verified native code (x86_64-linux target) |
+| Automation | `omega` + `grind` over `native.Int` | `auto`, `omega`, `grind`, `grw`, `simp`, `rw`, `search`, induction by hand |
+
+Two consequences worth stating plainly:
+
+- **PyRattle is a strict subset of what Rattle can even express.** There
+  is no way to state "the output is a permutation of the input", "this
+  loop preserves `i ≤ len`", or "`f` terminates" — the IR has no lists,
+  no heap, no quantifiers, and no recursion.
+- **Rattle's answer to a hard goal is "prove it yourself"; PyRattle's is
+  "rejected".** Rattle generates open goals with the facts in scope and
+  expects the user to discharge them with lemmas and tactics. PyRattle
+  emits one fixed tactic call per spec — there is no escape hatch.
+
+## 3. Why some provable-in-principle things cannot be proved
+
+Verification failure has four distinct layers. Keeping them separate
+matters: "the contract is false", "the contract is inexpressible", and
+"the contract is true but the tactic can't find the proof" are different
+situations with different fixes.
+
+### 3.1 Inexpressible — the property cannot be stated
+
+The contract language only sees parameters, `result`, `old`, `all`,
+`any`, arithmetic, comparisons and the logical connectives. Consequently:
+
+- No quantification: "for all `i`, `result[i] == x[i]`" cannot be said.
+- No calling: a contract cannot mention another function, so there are
+  no compositional specs (`ensures` of `f` cannot reference `g`).
+- No data: no lists, tuples, records, enums — only `int` and `bool`.
+- No state: nothing like Rattle's `now`/`old`/`new`, so frame and
+  mutation properties do not exist here.
+- `pr.old` is a no-op (parameters are immutable), so it cannot express
+  "the old value of a mutated variable" — there is nothing mutable.
+
+### 3.2 Automation gaps — the property is statable but the tactic fails
+
+Every spec is discharged by
+`first_of (omega (linear[, division]), grind (linear[, division]))`.
+Understanding exactly what those tactics read explains most failures.
+
+**`omega` reads linear arithmetic.** With the `linear` ruleset it sees
+through the `ℤ` encoding (`up`, `down`, `of_nat`, `𝟘`, `𝟙`) and proves
+goals in the Presburger fragment: sums, differences, comparisons,
+equations. With `division` it additionally knows the Euclidean facts
+`a = b·(a/b) + a%b` and `0 ≤ a%b < |b|`. Anything `omega` cannot parse
+as linear arithmetic — `cond`, `^`, `Bool` coercions, `≡` on non-arithmetic
+terms — it refuses immediately.
+
+**`grind` adds search.** It splits on `Bool` hypotheses and `cond`
+branches (this is what verifies `if`-returning bodies like `max_of`),
+does congruence-style reasoning and bounded lemma search over the
+imported rulesets. Its budget is finite (a step limit per call).
+
+Concrete failures this produces:
+
+- **Nonlinear arithmetic.** `ensures=pr.result >= pr.x * pr.x` for
+  `x ** 2` needs `x^2 = x·x` — a ring identity `omega` cannot use and
+  `grind` will not multiply out. True, statable, rejected.
+- **Disjunctions from order.** `x ≤ y → (x < y) ⊎ (x ≡ y)` (trichotomy
+  for `ℤ`) was *rejected* in testing: it is true, but closing it needs a
+  case split on the underlying `ℕ` comparison that the `linear` ruleset
+  does not expose to `grind`. In Rattle the user would prove this once
+  as a lemma and add it to the rule set; PyRattle has no such mechanism.
+- **`Bool` equalities.** `(b₁ ≡ b₂)` goals reduce to `beq`/`eqb` lemmas;
+  `grind` finds the simple ones (e.g. `is_positive x ≡ true` from
+  `x > 0`) but not compositions.
+- **Deep `cond` nesting.** Each `if` doubles the cases `grind` must
+  split; beyond a handful of branches the step budget runs out.
+
+### 3.3 Semantic mismatches — proved, but not quite Python
+
+- `//` and `%` compile to AnTT's **Euclidean** division
+  (`a = b·(a/b) + a%b` with `0 ≤ a%b < |b|`). For a *positive* divisor
+  this coincides with Python's floor semantics; for a **negative**
+  divisor both quotient and remainder differ (`-7 // -3` is `3` and
+  `-7 % -3` is `2` in AnTT's `ℤ`, versus `2` and `-1` in Python), and
+  `x // 0` yields `0` instead of raising `ZeroDivisionError`. A contract
+  proved here is a theorem about AnTT's operators, so it can be *false
+  in Python* for negative divisors — put `pr.y > 0` in `requires` when
+  it matters.
+- `int` is unbounded `ℤ` — actually *more* faithful to Python than
+  Rattle's fixed-width `u32`/`i32` (whose specs must reason about
+  overflow), but it also means no wrap-around lemmas exist.
+- There are no floats, so no rounding semantics to worry about — and no
+  float contracts to write.
+
+### 3.4 No escape hatch
+
+Rattle's workflow is built around open goals: the checker prints the
+goal, the facts in scope (`known.loop-i.invariant`, `known.push.ensures`),
+and the user writes lemmas until `bazel build` is green. PyRattle
+deliberately automates the whole loop — which means a goal beyond
+`omega`/`grind` is simply **rejected**, with no way to supply a manual
+proof term, add a lemma to the rule set, or weaken the encoding. The
+`.antt` files are marked "do not edit" because editing them would break
+the correspondence with the Python source.
+
+## 4. Practical guidance
+
+- Prefer contracts in the linear fragment: bounds (`>=`, `<=`),
+  differences, and `==` on results of straight-line arithmetic.
+- `if`-returning bodies verify when the postcondition is a `×`/`⊎`
+  combination `grind` can split — `max_of` is the canonical example.
+- Bool-returning functions verify well when `ensures=pr.result` and the
+  body is a comparison the `linear` ruleset can reflect (`x > 0` →
+  `ltb 𝟘 x ≡ true`).
+- If a contract fails, first check whether it is *false* (AnTT prints
+  counterexample-style values for arithmetic goals). If it is true but
+  rejected, it is almost certainly in §3.2 — there is no user-side
+  workaround today beyond restating the goal in a more linear form.

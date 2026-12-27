@@ -39,7 +39,7 @@ def test_increment_verifies(tmp_path):
     src = _src(tmp_path, """
 import pyrattle as pr
 
-@pr.contract(requires=pr.x >= 0, ensures=pr.result >= pr.x)
+@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
 def increment(x: int) -> int:
     return x + 1
 """)
@@ -51,7 +51,7 @@ def test_false_postcondition_rejected(tmp_path):
     src = _src(tmp_path, """
 import pyrattle as pr
 
-@pr.contract(requires=pr.x >= 0, ensures=pr.result >= pr.x + 5)
+@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x + 5)
 def increment(x: int) -> int:
     return x + 1
 """)
@@ -64,8 +64,31 @@ def test_max_of_if_else_verifies(tmp_path):
 import pyrattle as pr
 
 @pr.contract(
-    requires=pr.x >= 0 and pr.y >= 0,
-    ensures=pr.result >= pr.x and pr.result >= pr.y,
+    requires=pr.var.x >= 0 and pr.var.y >= 0,
+    ensures=pr.var.result >= pr.var.x and pr.var.result >= pr.var.y,
+)
+def max_of(x: int, y: int) -> int:
+    if x > y:
+        return x
+    else:
+        return y
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_multiple_clauses_verifies(tmp_path):
+    """pr.requires/pr.ensures calls and kwargs mix into separate clauses."""
+    src = _src(tmp_path, """
+import pyrattle as pr
+
+v = pr.var
+
+@pr.contract(
+    pr.requires(v.y >= 0, v.y <= v.x + 10),
+    pr.ensures(v.result >= v.y, v.result <= v.x + 10),
+    requires=v.x >= 0,
+    ensures=v.result >= v.x,
 )
 def max_of(x: int, y: int) -> int:
     if x > y:
@@ -81,7 +104,7 @@ def test_bool_result_contract(tmp_path):
     src = _src(tmp_path, """
 import pyrattle as pr
 
-@pr.contract(requires=pr.x > 0, ensures=pr.result)
+@pr.contract(requires=pr.var.x > 0, ensures=pr.var.result)
 def is_positive(x: int) -> bool:
     return x > 0
 """)
@@ -93,7 +116,7 @@ def test_pow_body(tmp_path):
     src = _src(tmp_path, """
 import pyrattle as pr
 
-@pr.contract(ensures=pr.result == pr.x ** 2)
+@pr.contract(ensures=pr.var.result == pr.var.x ** 2)
 def square(x: int) -> int:
     return x ** 2
 """)
@@ -106,7 +129,7 @@ def test_unsatisfiable_requires_still_checks(tmp_path):
     src = _src(tmp_path, """
 import pyrattle as pr
 
-@pr.contract(requires=pr.x > 0 and pr.x < 0, ensures=pr.result >= pr.x)
+@pr.contract(requires=pr.var.x > 0 and pr.var.x < 0, ensures=pr.var.result >= pr.var.x)
 def weird(x: int) -> int:
     return x
 """)

@@ -117,8 +117,8 @@ def show(
             for fn in parse_file(f):
                 typer.echo(f"{fn.module}.py:{fn.loc.line if fn.loc else '?'} {fn.name}")
                 typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]} -> {fn.return_ty.value}")
-                typer.echo(f"  requires: {fn.requires}")
-                typer.echo(f"  ensures:  {fn.ensures}")
+                typer.echo(f"  requires: {list(fn.requires) or '-'}")
+                typer.echo(f"  ensures:  {list(fn.ensures) or '-'}")
                 typer.echo(f"  body:     {fn.body}")
     except PyrattleError as e:
         typer.echo(f"error: {e}", err=True)
