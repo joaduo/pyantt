@@ -1,0 +1,109 @@
+# PyRattle — agent guide
+
+Python-subset → AnTT verification pipeline. `@pr.contract` functions are
+parsed from the AST (the module is **never executed or imported**), lowered
+to a small IR (`ir.py`), rendered to `.antt` files (`backend.py`), and
+discharged by `antt check` (`verify.py`).
+
+Read first, in order:
+
+- [`.plans/pyrattle.md`](.plans/pyrattle.md) — original MVP plan
+- [`.plans/roadmap.md`](.plans/roadmap.md) — feature roadmap (manual proofs →
+  calls → bounded `for` → tuples/Optional → recursion → lists → floats)
+- [`.plans/contract-syntax.md`](.plans/contract-syntax.md) — current contract
+  syntax (`pr.var.*`, multi-clause `pr.requires`/`pr.ensures`)
+- [docs/subset.md](docs/subset.md) — what verifies, what can't, semantic deltas
+- [docs/architecture.md](docs/architecture.md) — AnTT integration research
+
+## Layout
+
+```
+src/pyrattle/
+  frontend.py   AST -> IR entry point (parse_file, alias scan, clauses)
+  contracts.py  contract-expression AST -> PROP IR (`pr.var`, `old/all/any`)
+  body.py       statement/expression bodies -> value IR (SSA-ish env merge)
+  ir.py         Expr/Sort/Ty/Param/Function dataclasses
+  backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)
+  verify.py     orchestration: resolve antt, emit project, run `antt check`
+  cli.py        typer CLI: check / emit / show
+tests/
+  test_frontend.py  unit tests, no antt needed (~fast)
+  test_e2e.py       real `antt check` subprocess (skips if antt missing)
+examples/            runnable .py files — see caveat below
+docs/                user-facing/reference docs (English)
+.plans/              plans and design docs (English)
+```
+
+## Dev cycles
+
+```sh
+uv sync                                  # install (uv-managed venv)
+uv run pytest tests/test_frontend.py -q  # fast loop: AST/IR only
+uv run pytest tests/ -q                  # full suite incl. real antt e2e
+uv run pyrattle show examples/x.py       # dump IR for one file
+uv run pyrattle emit f.py -o /tmp/out    # write the .antt project, inspect it
+uv run pyrattle check f.py               # full pipeline (tempdir, cleaned)
+```
+
+- `check` exits 0 verified / 1 rejected / 2 usage-or-parse error.
+- `examples/failing_postcondition.py` is **intentionally false** — it must
+  keep failing. Check the other examples, or pass files individually.
+- The generated `.antt` says "do not edit" but Stage 1 of the roadmap will
+  make spec declarations hand-editable; until then treat them as output.
+
+## AnTT: how to get a working `antt`
+
+Two supported sources, resolved in this order (`verify.py`):
+
+1. `--antt-home` / `ANTT_HOME` / `PYRATTLE_ANTT_HOME` → dir containing
+   `lib/antt-project.json` (accepts repo root, `lib/`, or `lib/native/`).
+2. Bundled copy at `~/.local/share/pyrattle/` (`lib/` + `bin/antt`) —
+   **this is the default and already works on this machine.**
+
+Binary resolution: `--antt-bin` → `PYRATTLE_ANTT_BIN`/`ANTT_BIN` → `antt`
+on PATH → `<ANTT_HOME>/target/release/antt` → bundled `bin/antt`.
+
+### Building antt from source (own checkout)
+
+```sh
+git clone https://github.com/anthropics/rattle
+cd rattle/antt
+cargo build --release -p antt        # ~15 min first time; workspace root is antt/
+```
+
+- `antt/rust-toolchain.toml` pins **nightly-2026-08-15** — rustup selects
+  it automatically inside that directory; don't override.
+- Output binary: `antt/target/release/antt` (~48 MB).
+- Then either `export ANTT_HOME=/path/to/rattle/antt ANTT_BIN=/path/to/rattle/antt/target/release/antt`
+  or just put `antt` on PATH.
+
+### macOS caveats (aarch64 build is unofficial)
+
+- AnTT has **no cache** on macOS (`/proc/self/exe` doesn't exist), so every
+  `check` re-elaborates std+native (~0.5–1 s overhead per invocation).
+  Verdicts are unaffected; don't chase the warning.
+- If the build ever breaks on macOS, the bundled copy keeps working — it is
+  a self-contained `lib/` (symlinks already dereferenced) + binary.
+
+### Useful `antt check` flags (for Stage-1 manual proofs later)
+
+`--allow-holes` (holed defs admitted by signature), `--goals` (print hole
+goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
+
+## Conventions
+
+- Contract syntax is **AST-interpreted, never evaluated**; `v = pr.var`
+  aliases and `pr.requires(...)`/`pr.ensures(...)` clause calls are the
+  current surface — see `.plans/contract-syntax.md` before touching
+  `contracts.py`/`frontend.py`.
+- `int` → AnTT `ℤ` (unbounded), `bool` → `Bool`. Semantic deltas
+  (`//`/`%` Euclidean vs Python floor, `x//0 == 0`, `**` literal-ℕ
+  exponent) are documented in `docs/subset.md` §3.3 — keep them accurate
+  when adding features.
+- Proofs are a fixed cascade `first_of (omega (linear[, division]),
+  grind (linear[, division]))` — no user lemmas yet (roadmap Stage 1).
+- Tests: prefer a failing unit test in `test_frontend.py` for frontend/IR
+  changes; add an e2e case in `test_e2e.py` only when the property needs a
+  real `antt` verdict.
+- Commits: short imperative subject; the repo has no CI — `uv run pytest`
+  is the gate.
