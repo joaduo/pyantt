@@ -269,6 +269,9 @@ def _extract_function(
 
     calls: set[str] = set()
     _call_names(body, calls)
+    for helper in body_compiler.loop_helpers:
+        for delta in helper.deltas:
+            _call_names(delta, calls)
     return Function(
         name=node.name,
         params=tuple(param_list),
@@ -277,6 +280,7 @@ def _extract_function(
         requires=requires_ir,
         ensures=ensures_ir,
         calls=tuple(sorted(calls)),
+        loops=tuple(body_compiler.loop_helpers),
         loc=loc,
         module=module_name,
     )

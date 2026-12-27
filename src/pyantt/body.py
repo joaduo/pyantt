@@ -6,9 +6,11 @@ Supported subset (everything else is rejected with a source location):
 - ``return <expr>``
 - ``if`` / ``elif`` / ``else`` with full Python assignment semantics:
   branch environments are merged with ``cond`` per variable
+- ``for i in range(…)`` — bounded loops verified by generated recursive
+  helpers (see `loops.py`); no break/continue/else/return/nesting
 - ``pass``
 
-Every path must end in ``return``. There are no loops, recursion,
+Every path must end in ``return``. There is no ``while``, recursion,
 attribute or subscript targets, ``try``, ``with``, walrus, or comprehensions.
 Calls to other same-module ``@pyantt.contract`` functions are supported;
 recursion, cross-module and uncontracted calls are rejected.
@@ -20,7 +22,8 @@ import ast
 
 from .contracts import FLOAT_ARITH_OPS, float_arith, power_expr, promote_pair
 from .errors import Loc, PyanttError
-from .ir import Expr, Signature, Sort, Ty
+from .ir import Expr, LoopHelper, Signature, Sort, Ty
+from .loops import analyze_for
 
 INT_BINOPS = {
     ast.Add: "+",
@@ -68,6 +71,8 @@ class BodyCompiler:
         self.symbols = symbols if symbols is not None else {}
         self.self_name = self_name
         self.possibly_unbound: set[str] = set()
+        self.loop_helpers: list[LoopHelper] = []
+        self.loop_locals: set[str] = set()  # names scoped to a completed loop
 
     # -- entry point ----------------------------------------------------
 
@@ -112,6 +117,15 @@ class BodyCompiler:
                 return _Seq(env, term, True)
             elif isinstance(stmt, ast.If):
                 return self._if(stmt, stmts, i, env)
+            elif isinstance(stmt, ast.For):
+                env = self._for(stmt, env)
+                i += 1
+            elif isinstance(stmt, ast.While):
+                raise PyanttError(
+                    "`while` loops are not supported (needs invariants — "
+                    "Stage 1 manual proofs or a later roadmap stage)",
+                    Loc.from_node(stmt),
+                )
             elif isinstance(stmt, ast.Pass):
                 i += 1
             elif (
@@ -244,11 +258,34 @@ class BodyCompiler:
                 self.possibly_unbound.discard(name)
         return merged
 
+    def _for(self, stmt: ast.For, env: dict[str, Expr]) -> dict[str, Expr]:
+        """Compile a `for i in range(…)` loop to env entries — the loop's
+        effect is projections of a generated helper call plus closed-form
+        `cond`s for recomputed variables (`loops.py` does the analysis)."""
+        outcome = analyze_for(self, stmt, env)
+        if outcome.helper is not None:
+            self.loop_helpers.append(outcome.helper)
+        new_env = env.copy()
+        for name, e in outcome.entries.items():
+            new_env[name] = e
+            self.possibly_unbound.discard(name)
+        for name in outcome.scoped:
+            new_env.pop(name, None)
+            self.loop_locals.add(name)
+        for name in outcome.fresh:
+            self.possibly_unbound.add(name)
+        return new_env
+
     # -- expressions ----------------------------------------------------
 
     def _lookup(self, name: str, env: dict[str, Expr], loc: Loc) -> Expr:
         if name in env:
             return env[name]
+        if name in self.loop_locals:
+            raise PyanttError(
+                f"loop variable `{name}` is scoped to its loop — it cannot be used here",
+                loc,
+            )
         if name in self.possibly_unbound:
             raise PyanttError(f"variable `{name}` may be unbound on some path", loc)
         raise PyanttError(f"undefined name `{name}`", loc)

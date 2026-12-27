@@ -100,6 +100,46 @@ v = pr.var  # optional alias, module level, before the def
 - Comparisons produce propositions; a bare `bool` expression coerces via
   `b ≡ true`. `pr.var.result` is forbidden in `requires`.
 
+### `for i in range(…)` loops
+
+Bounded `for` loops verify *without* user-supplied invariants: each loop
+lowers to a generated recursive helper on native-`ℕ` fuel `up (b - a)`
+(the saturating `ℤ → ℕ` map — a negative/empty range clamps to zero
+iterations), whose spec is a proved affine invariant. Two statement
+shapes inside the body are recognized:
+
+- **Accumulators** — `a += e`, `a -= e`, `a = a ± e` where `e` mentions
+  only variables *not* assigned in the loop (captured as constants;
+  literals, params, calls to contract functions all fine).
+- **Recomputed variables** — `x = E` where `E` is affine in `i`, caps
+  and accumulators (`x = i`, `x = 2 * i + n`, `x = s` after `s += …`).
+  These get the closed form `E(i_last)`, guarded so an empty range keeps
+  the pre-loop value.
+
+Everything else is rejected at the `for` with a named reason:
+`break`/`continue`/`return`/`else`, nested loops, `if`-conditional
+updates, `i`-dependent increments (`s += i` — the closed form is
+quadratic), coupled accumulators (`s += y` where `y` is loop-carried),
+geometric updates (`x *= k`), tuple/subscript targets, non-literal or
+non-positive steps, and any bound that isn't `int`. `while` is not
+supported (it needs invariant syntax — Stage 1 manual proofs or a later
+roadmap stage).
+
+Semantic deltas vs Python:
+
+- The loop variable is **scoped to the loop**: reading `i` after the
+  `for` is an error (Python would leak the last value).
+- A name bound **only** inside the loop does not escape: using it later
+  reports "may be unbound" (Python would leave it bound iff the range
+  was nonempty).
+- `range(a, b, s)` with `s > 1` counts `⌈(b − a)/s⌉` iterations via
+  AnTT's Euclidean `//` — for negative `b - a` this diverges from
+  Python's `range` arithmetic before clamping; only the iteration count
+  is affected, and `⌈(b − a)/s⌉` bounds it correctly on the
+  `b − a ≤ 0` branch that clamps anyway.
+- An `if` statement inside a loop is allowed only when it assigns
+  nothing (a pure `if` is a no-op for the value analysis).
+
 ### Calls: semantics worth knowing
 
 - A callee `requires` is proved **unconditionally** at each call site —
@@ -114,7 +154,7 @@ v = pr.var  # optional alias, module level, before the def
 
 ### Explicitly rejected (with a source location)
 
-Loops (`for`, `while`), recursion and mutual recursion (calls form an
+`while` loops, recursion and mutual recursion (calls form an
 acyclic graph), calls to anything but a same-module contract function —
 builtins (`len`, `abs`), uncontracted `def`s, `obj.m()`, cross-module
 names — keyword or `*args` call arguments, mutation of parameters,
@@ -137,8 +177,8 @@ native code. The contrast is instructive.
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
 | First-class types | `int` (`ℤ`), `bool` | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
-| Control flow | `if`/`elif`/`else` + calls between contracted functions | `for`, `while`, `loop`, `match`, recursion |
-| Termination | N/A (no loops; calls are acyclic) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
+| Control flow | `if`/`elif`/`else` + `for i in range(…)` + calls between contracted functions | `for`, `while`, `loop`, `match`, recursion |
+| Termination | `for` fuel is `up (b - a)` — termination is free | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
 | Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
 | Proofs | `first_of (omega, grind)`, else hand-edited `?` holes via `check --project` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
 | User lemmas | Hand-filled proof terms only; no rule-set extension | First-class: `pub` lemmas join the tactic's rule set |

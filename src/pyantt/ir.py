@@ -24,6 +24,7 @@ class Sort(Enum):
     BOOL = "bool"
     FLOAT = "float"
     PROP = "prop"
+    NAT = "nat"  # native ℕ — loop fuel only (not a first-class Ty)
 
 
 class Ty(Enum):
@@ -52,6 +53,12 @@ class Ty(Enum):
 #   call     value: callee python name, children: arg Exprs,
 #            sort: callee return sort — a call to another same-module
 #            @pyantt.contract function (contracts may not contain calls)
+#   loopcall value: LoopHelper id — a generated loop-helper application;
+#            children: (fuel, *cap args, *acc args) where fuel is `tonat`
+#   proj     value: int index, children: (loopcall,) — `.j` of a tuple
+#            helper result (only emitted for multi-accumulator helpers)
+#   tonat    children: (e,)            ℤ -> ℕ saturating `up` (loop fuel)
+#   ofnat    children: (e,)            ℕ -> ℤ `of_nat` (fuel back to ℤ)
 #   neg      children: (e,)            int unary minus
 #   not      children: (e,)            Bool `not`   (value level)
 #   binop    value: op, children: (l, r)   arith on int, && / || on bool
@@ -153,6 +160,42 @@ class Signature:
     return_ty: Ty
 
 
+# Binder keys used inside LoopHelper.deltas and the generated invariant
+# (`var` node `value`s that cannot collide with Python identifiers).
+LOOP_FUEL = "fuel"
+LOOP_CAP = "cap:"
+LOOP_ACC = "acc:"
+
+
+@dataclasses.dataclass(frozen=True)
+class LoopHelper:
+    """A generated recursive helper for one `for i in range(…)` loop.
+
+    The helper recurses on native-ℕ fuel: `h zero c… a… = a…` and
+    `h (suc f) c… a… = h f c… (a + d…)`. Its spec states the affine
+    invariant `h f … a_j ≡ a_j + of_nat f · d_j` per accumulator `a_j`.
+
+    `caps` are pre-loop variables read by the step residuals (passed as
+    extra params); `accs` are the loop accumulators; `deltas[j]` is the
+    residual increment `d_j` as an Expr over `var` nodes keyed
+    `cap:<name>`/`acc:<name>`/`fuel` — binder keys the backend maps to
+    fresh names and the spec instantiation substitutes for arguments.
+    """
+
+    id: str  # unique per module: "<owner>#loop<index>"
+    owner: str
+    index: int
+    i_name: str  # the induction variable's python name (for messages)
+    a: Expr  # range lower bound (INT)
+    b: Expr  # range upper bound (INT)
+    step: int  # positive literal step
+    q: Expr  # fuel source: `b - a` (step 1) or `(b - a + s - 1) // s`
+    caps: tuple[tuple[str, Sort], ...]  # (name, sort) captured pre-loop vars
+    accs: tuple[str, ...]
+    deltas: tuple[Expr, ...]
+    loc: Loc | None = None
+
+
 @dataclasses.dataclass(frozen=True)
 class Function:
     """A verified function: signature, contract and compiled body term."""
@@ -164,5 +207,6 @@ class Function:
     requires: tuple[Expr, ...] = ()  # PROP clauses; empty = no requires
     ensures: tuple[Expr, ...] = ()  # PROP clauses; empty = Unit goal
     calls: tuple[str, ...] = ()  # python names of callees in `body` (sorted, deduped)
+    loops: tuple[LoopHelper, ...] = ()  # generated helpers for `for` loops
     loc: Loc | None = None
     module: str = ""

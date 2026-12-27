@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .errors import Loc, PyanttError
-from .ir import Expr, Function, Sort, Ty
+from .ir import LOOP_ACC, LOOP_CAP, LOOP_FUEL, Expr, Function, LoopHelper, Sort, Ty
 
 # AnTT keywords a generated name must avoid.
 ANTT_KEYWORDS = frozenset(
@@ -41,6 +41,8 @@ _MODULE_OF = {
     "◌+◌": "native.Int", "◌-◌": "native.Int", "◌*◌": "native.Int",
     "◌/◌": "native.Int", "◌%◌": "native.Int", "◌^◌": "native.Int",
     "◌<◌": "native.Int", "◌≤◌": "native.Int",
+    "up": "native.Int", "one_part": "native.Int",
+    "ℕ": "Prim.Native.Nat", "zero": "Prim.Native.Nat", "suc": "Prim.Native.Nat",
     "Bool": "std.Bool", "true": "std.Bool", "false": "std.Bool",
     "cond": "std.Bool", "not": "std.Bool", "beq": "std.Bool",
     "◌&&◌": "std.Bool", "◌||◌": "std.Bool",
@@ -89,6 +91,9 @@ class _RenderCtx:
     module_fns: dict[str, Function] = field(default_factory=dict)  # python name -> Function
     antt_names: dict[str, str] = field(default_factory=dict)  # python fn name -> antt name
     spec_names: dict[str, str] = field(default_factory=dict)  # python fn name -> its spec's name
+    loop_helpers: dict[str, LoopHelper] = field(default_factory=dict)  # helper id -> LoopHelper
+    loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
+    loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
 
     def use(self, antt_name: str) -> None:
         if antt_name in _IMPORT_ALIAS:
@@ -143,6 +148,19 @@ class _Renderer:
             if not e.children:
                 return name
             return f"{name} {self._app_args(e.children)}"
+        if kind == "loopcall":
+            name = self.ctx.loop_names[str(e.value)]
+            if not e.children:
+                return name
+            return f"{name} {self._app_args(e.children)}"
+        if kind == "proj":
+            return f"({self.render(e.children[0])}).{e.value}"
+        if kind == "tonat":
+            self.ctx.use("up")
+            return f"up ({self.render(e.children[0])})"
+        if kind == "ofnat":
+            self.ctx.use("of_nat")
+            return f"of_nat ({self.render(e.children[0])})"
         if kind == "result":
             args = " ".join(self.ctx.param_names.values())
             return f"{self.ctx.fn_name} {args}".rstrip()
@@ -303,7 +321,10 @@ class _Renderer:
         goal = self._ensures_goal(fn)
         spec_sig = " → ".join([*telescope, goal])
         lines.append(f"{spec_name} : {spec_sig}")
-        lines.append(f"unfolding {antt_name}")
+        unfold_names = [antt_name]
+        for h in fn.loops:
+            unfold_names.append(self.ctx.loop_names[h.id])
+        lines.append(f"unfolding {' '.join(unfold_names)}")
         clause_args = [param_names[p.name] for p in fn.params]
         taken = set(clause_args) | set(self.ctx.antt_names.values())
         for _ in fn.requires:
@@ -312,6 +333,133 @@ class _Renderer:
             clause_args.append(hyp)
         proof = self._proof(fn, spec_name, taken)
         lines.append(f"{spec_name} {' '.join(clause_args)} = {proof}".rstrip())
+        lines.append("")
+        return "\n".join(lines)
+
+    def render_loop_helper(
+        self,
+        h: LoopHelper,
+        antt_name: str,
+        spec_name: str,
+        param_names: dict[str, str],
+    ) -> str:
+        """Render a generated loop helper and its spec — clause-style
+        recursion on native-ℕ fuel (not the telescope style of
+        `render_function`).
+
+        ```antt
+        L : ℕ → capTys… → ℤ… → ℤ            -- or ℤ × ℤ for multi-acc
+        L zero c… a… = a…                   -- or (a, b) tuple
+        L (suc f) c… a… = L f c… (a + d…)
+
+        L_spec : (f : ℕ) → (c : T)… → (a : ℤ)… → L f c a ≡ a + of_nat f * d [× …]
+        unfolding L
+        L_spec zero c… a… = omega (linear)
+        L_spec (suc f) c… a… = omega (linear, L_spec f c… (a + d…))
+        ```
+
+        `param_names` maps binder keys (`fuel`, `cap:<n>`, `acc:<n>`) to
+        antt names — `var` nodes inside `h.deltas` render through it.
+        """
+        assert self.ctx is not None
+        self.ctx.fn_name = antt_name
+        self.ctx.param_names = param_names
+        f_name = param_names[LOOP_FUEL]
+        cap_binders = [param_names[LOOP_CAP + c] for c, _ in h.caps]
+        acc_binders = [param_names[LOOP_ACC + a] for a in h.accs]
+        binders = " ".join(cap_binders + acc_binders)
+        self.ctx.use("zero")
+        self.ctx.use("suc")
+        self.ctx.use("linear")
+
+        # steps `a + d` — shared by the suc clause and the IH call
+        steps = [
+            Expr(
+                "binop", Sort.INT, value="+",
+                children=(Expr("var", Sort.INT, value=LOOP_ACC + a), d),
+            )
+            for a, d in zip(h.accs, h.deltas)
+        ]
+        step_args = " ".join(self.render(s) for s in steps)
+
+        lines: list[str] = []
+        if h.loc:
+            lines.append(
+                f"-- {h.owner} `for {h.i_name} in range` "
+                f"(loop {h.index}, line {h.loc.line})"
+            )
+        self.ctx.use("ℕ")
+        sig_tys = ["ℕ"]
+        for _, sort in h.caps:
+            sig_tys.append(self._ty(_SORT_TY[sort]))
+        sig_tys.extend("ℤ" for _ in h.accs)
+        self.ctx.use("ℤ")
+        ret = "ℤ" if len(h.accs) == 1 else "(" + " × ".join("ℤ" for _ in h.accs) + ")"
+        lines.append(f"{antt_name} : {' → '.join([*sig_tys, ret])}")
+        base_rhs = (
+            acc_binders[0] if len(h.accs) == 1 else f"({', '.join(acc_binders)})"
+        )
+        lines.append(f"{antt_name} zero {binders} = {base_rhs}".rstrip())
+        lines.append(
+            f"{antt_name} (suc {f_name}) {binders} = "
+            f"{antt_name} {f_name} {' '.join([*cap_binders, step_args])}".rstrip()
+        )
+        lines.append("")
+
+        # spec: clause-style recursive proof of the affine invariant
+        telescope = [f"({f_name} : ℕ)"]
+        for (c, sort), name in zip(h.caps, cap_binders):
+            telescope.append(f"({name} : {self._ty(_SORT_TY[sort])})")
+        for a, name in zip(h.accs, acc_binders):
+            telescope.append(f"({name} : ℤ)")
+        fuel_v = Expr("var", Sort.NAT, value=LOOP_FUEL)
+        lhs_call = Expr(
+            "loopcall", Sort.INT, value=h.id,
+            children=(
+                fuel_v,
+                *(Expr("var", s, value=LOOP_CAP + c) for c, s in h.caps),
+                *(Expr("var", Sort.INT, value=LOOP_ACC + a) for a in h.accs),
+            ),
+        )
+        goal_exprs = [
+            Expr(
+                "cmp", Sort.PROP, value="==",
+                children=(
+                    lhs_call
+                    if len(h.accs) == 1
+                    else Expr("proj", Sort.INT, children=(lhs_call,), value=j),
+                    _loop_psi(a, d),
+                ),
+            )
+            for j, (a, d) in enumerate(zip(h.accs, h.deltas))
+        ]
+        goal = (
+            self.render(goal_exprs[0])
+            if len(goal_exprs) == 1
+            else self.render(Expr("all", Sort.PROP, children=tuple(goal_exprs)))
+        )
+        lines.append(f"{spec_name} : {' → '.join([*telescope, goal])}")
+        lines.append(f"unfolding {antt_name}")
+        holes = self.ctx.holes
+        ruleset = (
+            "(linear, division)"
+            if any(self._uses_divmod(d) for d in h.deltas)
+            else "(linear)"
+        )
+        if any(self._uses_divmod(d) for d in h.deltas):
+            self.ctx.use("division")
+        if holes:
+            lines.append(f"{spec_name} zero {binders} = ?{spec_name}_base".rstrip())
+            lines.append(
+                f"{spec_name} (suc {f_name}) {binders} = ?{spec_name}_step".rstrip()
+            )
+        else:
+            lines.append(f"{spec_name} zero {binders} = omega {ruleset}".rstrip())
+            ih = f"{spec_name} {f_name} {' '.join([*cap_binders, step_args])}".rstrip()
+            lines.append(
+                f"{spec_name} (suc {f_name}) {binders} = "
+                f"omega {ruleset[:-1]}, {ih})".rstrip()
+            )
         lines.append("")
         return "\n".join(lines)
 
@@ -363,14 +511,63 @@ class _Renderer:
                 )
             )
 
+        # Loop helpers: for each `loopcall` site an `en` let instantiates
+        # the helper's affine invariant at the actual fuel/cap/acc args:
+        #   let en : (L fuel args).j ≡ acc_j + of_nat fuel · d_j [× …]
+        #         = L_spec fuel args in
+        # Callees inside instantiated Ψs get their own rq/en lets too.
+        loop_lets: list[str] = []
+        loop_goal_exprs: list[Expr] = []
+        for site in _loop_sites(fn.body):
+            h = self.ctx.loop_helpers[str(site.value)]  # type: ignore[union-attr]
+            ncap = len(h.caps)
+            pmap = {LOOP_FUEL: site.children[0]}
+            pmap.update(
+                {LOOP_CAP + c: a for (c, _), a in zip(h.caps, site.children[1:1 + ncap])}
+            )
+            pmap.update(
+                {LOOP_ACC + a: e for a, e in zip(h.accs, site.children[1 + ncap:])}
+            )
+            en_exprs: list[Expr] = []
+            for j, (a, d) in enumerate(zip(h.accs, h.deltas)):
+                lhs = (
+                    site
+                    if len(h.accs) == 1
+                    else Expr("proj", site.sort, children=(site,), value=j)
+                )
+                psi = _subst_contract(_loop_psi(a, d), pmap, site)
+                en_exprs.append(
+                    Expr("cmp", Sort.PROP, value="==", children=(lhs, psi))
+                )
+                for cs in _call_sites(psi):
+                    callee = self.ctx.module_fns[str(cs.value)]  # type: ignore[union-attr]
+                    cpmap = {p.name: a for p, a in zip(callee.params, cs.children)}
+                    instantiated.append(
+                        (
+                            callee,
+                            cs,
+                            [_subst_contract(r, cpmap, cs) for r in callee.requires],
+                            [_subst_contract(e, cpmap, cs) for e in callee.ensures],
+                        )
+                    )
+            loop_goal_exprs.extend(en_exprs)
+            en_type = (
+                en_exprs[0]
+                if len(en_exprs) == 1
+                else Expr("all", Sort.PROP, children=tuple(en_exprs))
+            )
+            en = _fresh("en", taken)
+            app = f"{self.ctx.loop_spec_names[h.id]} {self._app_args(site.children)}"  # type: ignore[union-attr]
+            loop_lets.append(f"let {en} : ({self.render(en_type)}) = {app} in")
+
         trivial = not fn.ensures or all(
             e.kind == "pconst" and e.value for e in fn.ensures
         )
-        if trivial and not instantiated:
+        if trivial and not instantiated and not loop_lets:
             # goal is `Unit` / `Unit {0}` — `tt` proves it
             return f"?{spec_name}" if self.ctx.holes else "tt"  # type: ignore[union-attr]
         sets = ["linear"]
-        trees = list(fn.ensures) + [fn.body] + list(fn.requires)
+        trees = list(fn.ensures) + [fn.body] + list(fn.requires) + loop_goal_exprs
         for _, _, reqs, ens in instantiated:
             trees += reqs + ens
         if any(self._uses_divmod(t) for t in trees):
@@ -379,9 +576,17 @@ class _Renderer:
         self.ctx.use("linear")  # type: ignore[union-attr]
         if self.ctx.holes:  # type: ignore[union-attr]
             return f"?{spec_name}"
+        # `up`-wrapped fuel sources need `one_part` (the ℤ→ℕ parts lemma)
+        # in the tactic ruleset list for omega/grind to case-split.
+        one_parts: list[Expr] = []
+        for t in trees:
+            _tonat_sources(t, one_parts)
+        for q in dict.fromkeys(one_parts):
+            self.ctx.use("one_part")  # type: ignore[union-attr]
+            sets.append(f"one_part ({self.render(q)})")
         lst = f"({', '.join(sets)})"
         final = "tt" if trivial else f"first_of (omega {lst}, grind {lst})"
-        if not instantiated:
+        if not instantiated and not loop_lets:
             return final
 
         lets: list[str] = []
@@ -404,7 +609,7 @@ class _Renderer:
                 if rq_names:
                     app += " " + " ".join(rq_names)
                 lets.append(f"let {en} : ({goal}) = {app} in")
-        return " ".join([*lets, final])
+        return " ".join([*lets, *loop_lets, final])
 
     @staticmethod
     def _uses_divmod(e: Expr) -> bool:
@@ -428,6 +633,53 @@ def _call_sites(body: Expr) -> list[Expr]:
 
     walk(body)
     return out
+
+
+_SORT_TY = {Sort.INT: Ty.INT, Sort.BOOL: Ty.BOOL, Sort.FLOAT: Ty.FLOAT}
+
+
+def _loop_sites(body: Expr) -> list[Expr]:
+    """`loopcall` nodes in post-order (same discipline as `_call_sites`)."""
+    out: list[Expr] = []
+    seen: set[Expr] = set()
+
+    def walk(e: Expr) -> None:
+        for c in e.children:
+            walk(c)
+        if e.kind == "loopcall" and e not in seen:
+            seen.add(e)
+            out.append(e)
+
+    walk(body)
+    return out
+
+
+def _loop_psi(acc_name: str, delta: Expr) -> Expr:
+    """`acc + of_nat fuel * delta` — the helper invariant's per-acc RHS."""
+    return Expr(
+        "binop", Sort.INT, value="+",
+        children=(
+            Expr("var", Sort.INT, value=LOOP_ACC + acc_name),
+            Expr(
+                "binop", Sort.INT, value="*",
+                children=(
+                    Expr(
+                        "ofnat", Sort.INT,
+                        children=(Expr("var", Sort.NAT, value=LOOP_FUEL),),
+                    ),
+                    delta,
+                ),
+            ),
+        ),
+    )
+
+
+def _tonat_sources(e: Expr, out: list[Expr]) -> None:
+    """Collect the ℤ exprs wrapped by `tonat` (they need `one_part` args)."""
+    if e.kind == "tonat":
+        out.append(e.children[0])
+    for c in e.children:
+        _tonat_sources(c, out)
 
 
 def _subst_contract(e: Expr, param_map: dict[str, Expr], call_node: Expr) -> Expr:
@@ -491,6 +743,10 @@ def _project_uses_float(functions: list[Function]) -> bool:
         if fn.return_ty is Ty.FLOAT or any(p.ty is Ty.FLOAT for p in fn.params):
             return True
         trees = [fn.body, *fn.requires, *fn.ensures]
+        for h in fn.loops:
+            trees += h.deltas
+            if any(s is Sort.FLOAT for _, s in h.caps):
+                return True
         if any(_expr_uses_float(t) for t in trees):
             return True
     return False
@@ -545,6 +801,18 @@ def render_project(
         spec_names = {
             fn.name: sanitize(f"{antt_names[fn.name]}_spec", used_names) for fn in fns
         }
+        loop_helpers: dict[str, LoopHelper] = {}
+        loop_names: dict[str, str] = {}
+        loop_spec_names: dict[str, str] = {}
+        for fn in fns:
+            for h in fn.loops:
+                loop_helpers[h.id] = h
+                loop_names[h.id] = sanitize(
+                    f"{antt_names[fn.name]}_loop_{h.index}", used_names
+                )
+                loop_spec_names[h.id] = sanitize(
+                    f"{loop_names[h.id]}_spec", used_names
+                )
         renderer.ctx = _RenderCtx(
             fn_name="",
             param_names={},
@@ -552,10 +820,26 @@ def render_project(
             module_fns=module_fns,
             antt_names=antt_names,
             spec_names=spec_names,
+            loop_helpers=loop_helpers,
+            loop_names=loop_names,
+            loop_spec_names=loop_spec_names,
         )
         chunks: list[str] = []
         for fn in fns:
             antt_fn = antt_names[fn.name]
+            for h in fn.loops:
+                # helper + spec must precede the function that calls them
+                h_used = {loop_names[h.id], loop_spec_names[h.id]}
+                h_params = {LOOP_FUEL: sanitize("f", h_used)}
+                for c, _ in h.caps:
+                    h_params[LOOP_CAP + c] = sanitize(c, h_used)
+                for a in h.accs:
+                    h_params[LOOP_ACC + a] = sanitize(a, h_used)
+                chunks.append(
+                    renderer.render_loop_helper(
+                        h, loop_names[h.id], loop_spec_names[h.id], h_params
+                    )
+                )
             fn_used = {antt_fn}
             param_names = {p.name: sanitize(p.name, fn_used) for p in fn.params}
             chunks.append(

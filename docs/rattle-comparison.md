@@ -78,7 +78,7 @@ only what stands above them); recursion and mutual recursion stay
 rejected (recursion points at Stage 5's `@pr.decreases`), as do
 cross-module/uncontracted calls and calls in contract expressions.
 
-## 3. Loops — ❌ today, 🅷 two very different paths
+## 3. Loops — 🟡 bounded `for` landed; `while`/iterables still 🅷
 
 ```rattle
 // Rattle: the invariant lives in proofs/Invariants.antt,
@@ -96,7 +96,8 @@ fn count_above(readings: &[u32], limit: u32) -> usize
 ```
 
 ```python
-# PyAnTT — "unsupported statement: For" / "While"
+# PyAnTT — `for x in xs` (iterables) and `while` still rejected;
+# `for i in range(…)` verifies today via generated fuel recursion
 def count_above(readings: list[int], limit: int) -> int:
     count = 0
     for x in readings:
@@ -122,23 +123,24 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
 
 **Translation sketch — split by loop kind:**
 
-- **`for i in range(n)` / `for i in range(a, b)`** (bounded, integer
-  step): desugar to *structural recursion on `ℕ`*. AnTT has recursors
-  (`by_recurrence`, `elim` on `ℕ`); `up n : ℕ` gives the fuel. The loop
-  body becomes a recursive helper `loop i acc`, and the *induction is
-  discharged by the recursor* — no user invariant needed if the contract
-  is itself inductive. This covers a large fraction of Python loops.
+- **`for i in range(n)` / `for i in range(a, b[, s])`** — ✅ landed.
+  Desugared to *structural recursion on native `ℕ`* (`Prim.Native.Nat`
+  clauses, not recursors): fuel is `up (b - a)` (or the Euclidean
+  `⌈(b-a)/s⌉` quotient for `s > 1`), each accumulator rides a generated
+  `zero`/`suc` helper whose spec states the affine invariant
+  `L f … a ≡ a + of_nat f · d`, proved by clauses mirroring `L` (the IH
+  is the recursive spec call). Recomputed variables (`x = E` affine in
+  `i`, caps, accs) get the closed form `E(i_last)` under a `cond` — no
+  user invariant needed. Cut scope: no `break`/`continue`/`else`/
+  `return`, no nesting, no `if`-conditional updates, no `i`-dependent or
+  coupled/geometric accumulators.
 - **`for x in xs`**: needs lists first (§6). Once `xs : List ℤ` exists,
   recursion on the list spine works the same way.
-- **`while cond:`**: genuinely needs an invariant + measure. Options:
-  (a) `@pr.invariant(...)` decorator taking a contract-style expression
-  over loop variables, lowered to a `loop-*` record field like Rattle's —
-  but then *someone* must prove it, which loops back to §5 (manual
-  proofs); (b) auto-synthesize candidate invariants (count-style
-  `acc + f(rest) ≡ spec`) — research-grade, not MVP.
+- **`while cond:`**: still rejected — it genuinely needs an invariant +
+  measure, which loops back to §5 (manual proofs) or a later stage.
 
-Honest assessment: bounded `for` is achievable; general `while` is not
-meaningfully verifiable without the manual-proof channel anyway.
+Honest assessment: bounded `for` landed much as sketched; general `while`
+is not meaningfully verifiable without the manual-proof channel anyway.
 
 ## 4. Recursion — ❌ today, 🅷 needs calls + a size metric
 

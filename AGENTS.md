@@ -24,7 +24,9 @@ src/pyantt/
   contracts.py  contract-expression AST -> PROP IR (`pr.var`, `old/all/any`)
   body.py       statement/expression bodies -> value IR (SSA-ish env merge,
                 `call` nodes for same-module contract functions)
-  ir.py         Expr/Sort/Ty/Param/Signature/Function dataclasses
+  loops.py      `for i in range(…)` recognition + affine-form engine —
+                rejects everything the invariant synthesis cannot state
+  ir.py         Expr/Sort/Ty/Param/Signature/Function/LoopHelper dataclasses
   backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)
   verify.py     orchestration: resolve antt, emit project, run `antt check`
   cli.py        typer CLI: check / emit / show
@@ -133,6 +135,12 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   requires> = first_of(…)` subgoals, then `let en : <instantiated
   ensures×goal> = <callee>_spec args rq…` — let-bound facts are in scope
   for tactics automatically, `×`-ensures need no projections.
+- `for i in range(…)` lowers to `LoopHelper`s on `Function.loops` (not
+  `Function`s — no python surface): `loops.py` executes the body over
+  affine forms `c_i·i + Σ cₖ·acc + residual` and classifies accumulators
+  (helper) vs recomputed vars (`cond`-guarded closed form); the backend
+  emits clause-style `zero`/`suc` recursion on `Prim.Native.Nat.ℕ` with
+  fuel `up (b - a)` (plus `one_part <q>` tactic args per `tonat` source).
 - Tests: prefer a failing unit test in `test_frontend.py` for frontend/IR
   changes; add an e2e case in `test_e2e.py` only when the property needs a
   real `antt` verdict.

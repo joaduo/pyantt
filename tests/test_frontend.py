@@ -255,8 +255,7 @@ import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: int) -> int:
-    for i in range(3):
-        pass
+    del x
     return x
 """))
 
@@ -914,3 +913,352 @@ def foo_spec(x: int) -> int:
     assert antt.count("foo_spec : ") == 1  # only the fn decl keeps the name
     assert "foo_spec_1" in antt  # foo's spec renamed out of the way
     assert "foo_spec_spec" in antt  # foo_spec's own spec
+
+
+# -- bounded `for i in range(…)` loops ------------------------------------------
+
+
+def test_for_loop_helper_ir(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+def tally(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 2
+    return s
+"""))
+    fn = fns[0]
+    assert len(fn.loops) == 1
+    h = fn.loops[0]
+    assert h.accs == ("s",)
+    assert h.i_name == "i"
+    # `s`'s post-loop value is the helper applied to `up` fuel
+    assert fn.body.kind == "loopcall"
+    assert fn.body.children[0].kind == "tonat"
+
+
+def test_for_param_delta_is_cap(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == pr.var.n * pr.var.k)
+def f(n: int, k: int) -> int:
+    s = 0
+    for i in range(n):
+        s += k
+    return s
+"""))
+    h = fns[0].loops[0]
+    assert [c for c, _ in h.caps] == ["k"]
+
+
+def test_for_multi_acc_projects(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+def f(n: int) -> int:
+    a = 0
+    b = 0
+    for i in range(n):
+        a += 1
+        b += 1
+    return a + b
+"""))
+    fn = fns[0]
+    assert len(fn.loops) == 1
+    assert fn.loops[0].accs == ("a", "b")
+    kinds = [fn.body.children[0].kind, fn.body.children[1].kind]
+    assert kinds == ["proj", "proj"]
+
+
+def test_for_recompute_gets_cond_no_helper(tmp_path):
+    """`x = i` is recomputed per iteration — a closed form under `cond`
+    guards the empty range; no helper is generated."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= pr.var.n - 1)
+def f(n: int) -> int:
+    x = 0
+    for i in range(n):
+        x = i
+    return x
+"""))
+    fn = fns[0]
+    assert fn.loops == ()
+    assert fn.body.kind == "ite"
+    assert fn.body.children[0].children[0].kind == "ofnat"  # eqb (of_nat (up …))
+
+
+def test_while_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`while`"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+"""))
+
+
+def test_for_iterable_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="range"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for x in [1, 2, 3]:
+        s += 1
+    return s
+"""))
+
+
+def test_for_break_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`break`"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 1
+        if i > 3:
+            break
+    return s
+"""))
+
+
+def test_for_else_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="else"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 1
+    else:
+        s += 10
+    return s
+"""))
+
+
+def test_for_nested_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="nested"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        for j in range(i):
+            s += 1
+    return s
+"""))
+
+
+def test_for_return_inside_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`return` inside `for`"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        return s
+    return s
+"""))
+
+
+def test_for_conditional_update_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="conditional updates"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        if i > 2:
+            s += 1
+    return s
+"""))
+
+
+def test_for_i_dependent_acc_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="induction variable"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += i
+    return s
+"""))
+
+
+def test_for_geometric_acc_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="nonlinear accumulator"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    x = 1
+    for i in range(n):
+        x *= 2
+    return x
+"""))
+
+
+def test_for_coupled_acc_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="loop-carried"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    y = 0
+    for i in range(n):
+        y += 1
+        s += y
+    return s
+"""))
+
+
+def test_for_loop_var_scoped(tmp_path):
+    """`i` cannot be read after the loop (semantic delta vs Python)."""
+    with pytest.raises(PyanttError, match="scoped to its loop"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 1
+    return s + i
+"""))
+
+
+def test_for_fresh_var_unbound_after(tmp_path):
+    """A name bound only inside the loop may not exist afterwards."""
+    with pytest.raises(PyanttError, match="unbound"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    for i in range(n):
+        last = i
+    return last
+"""))
+
+
+def test_for_negative_step_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="step"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n, 0, -1):
+        s += 1
+    return s
+"""))
+
+
+def test_for_nonliteral_step_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="step"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int, s: int) -> int:
+    t = 0
+    for i in range(0, n, s):
+        t += 1
+    return t
+"""))
+
+
+def test_for_loop_renders_helper_and_en_let(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+def tally(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 2
+    return s
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "tally_loop_1 : ℕ → ℤ → ℤ" in antt
+    assert "tally_loop_1 zero s = s" in antt
+    assert "tally_loop_1 (suc f) s = tally_loop_1 f (s + of_nat 2)" in antt
+    assert "unfolding tally_loop_1" in antt
+    assert "tally_loop_1_spec zero s = omega (linear)" in antt
+    assert "let en1 : (" in antt
+    assert "one_part" in antt
+
+
+def test_for_tuple_target_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="plain name"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i, j in range(n):
+        s += 1
+    return s
+"""))
+
+
+def test_for_continue_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`continue`"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        if i > 2:
+            continue
+        s += 1
+    return s
+"""))
+
+
+def test_for_affine_recompute_allowed(tmp_path):
+    """`x = 2 * i + n` is affine in `i` — class-B, no helper."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n > 0, ensures=pr.var.result == 3 * pr.var.n - 2)
+def f(n: int) -> int:
+    x = 0
+    for i in range(n):
+        x = 2 * i + n
+    return x
+"""))
+    assert fns[0].loops == ()
+    assert fns[0].body.kind == "ite"

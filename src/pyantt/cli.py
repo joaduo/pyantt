@@ -207,6 +207,7 @@ def show(
                 typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]} -> {fn.return_ty.value}")
                 typer.echo(f"  requires: {list(fn.requires) or '-'}")
                 typer.echo(f"  ensures:  {list(fn.ensures) or '-'}")
+                typer.echo(f"  loops:    {[h.id for h in fn.loops] or '-'}")
                 typer.echo(f"  body:     {fn.body}")
     except PyanttError as e:
         typer.echo(f"error: {e}", err=True)

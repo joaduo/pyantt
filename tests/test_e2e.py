@@ -435,3 +435,177 @@ def quad_pos(x: int) -> int:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# -- bounded `for i in range(…)` loops ------------------------------------------
+
+
+def test_for_tally_verifies(tmp_path):
+    """The canonical class-A accumulator: `s += k` over `range(n)` gives
+    `s ≡ s₀ + n·k` from the generated helper's spec."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+def tally(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 2
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_countdown_verifies(tmp_path):
+    """Negative delta: `x -= 1` n times from `x = n` gives `x = 0`."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 0)
+def countdown(n: int) -> int:
+    x = n
+    for i in range(n):
+        x -= 1
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_param_delta_verifies(tmp_path):
+    """A captured variable as the residual step (`s += k`)."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == pr.var.n * pr.var.k)
+def f(n: int, k: int) -> int:
+    s = 0
+    for i in range(n):
+        s += k
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_multi_acc_verifies(tmp_path):
+    """Two accumulators share one tuple-valued helper; the caller reads
+    `.0`/`.1` projections of its result."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+def f(n: int) -> int:
+    a = 0
+    b = 0
+    for i in range(n):
+        a += 1
+        b += 1
+    return a + b
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_recompute_verifies(tmp_path):
+    """Class-B: `x = i` lowers to a closed form under a `cond` on the
+    range's emptiness — no helper involved."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= pr.var.n - 1)
+def last_i(n: int) -> int:
+    x = 0
+    for i in range(n):
+        x = i
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_step_range_verifies(tmp_path):
+    """`range(0, n, 2)` runs `⌈n/2⌉` times: fuel is the Euclidean
+    quotient `(n - 0 + 1) // 2` and `division` joins the ruleset."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * ((pr.var.n + 1) // 2))
+def stepped(n: int) -> int:
+    s = 0
+    for i in range(0, n, 2):
+        s += 2
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_negative_range_clamps_verifies(tmp_path):
+    """No sign requirement on `n`: `up (n)` saturates negative fuel at 0,
+    so `s` stays nonneg."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result >= 0)
+def clamped(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 1
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_acc_and_recompute_verifies(tmp_path):
+    """A class-A accumulator and a recomputed variable in one loop."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n > 0, ensures=pr.var.result == 3 * pr.var.n - 1)
+def mixed(n: int) -> int:
+    s = 0
+    j = 0
+    for i in range(n):
+        s += 2
+        j = i
+    return s + j
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_sequential_loops_verify(tmp_path):
+    """Two loops in sequence get two helpers."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 3 * pr.var.n)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 1
+    for j in range(n):
+        s += 2
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_for_false_postcondition_rejected(tmp_path):
+    """`s += 2` n times is `2n`, not `2n + 1` — antt refuses."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n + 1)
+def tally(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += 2
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
