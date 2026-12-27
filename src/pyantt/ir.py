@@ -8,6 +8,7 @@ and AnTT's surface syntax. Expressions are tagged nodes carrying a *sort*:
 - ``Sort.FLOAT`` — ``RattleIeee.Float`` (IEEE-754 binary64)
 - ``Sort.TUPLE`` — AnTT's ``×`` (flat n-ary product)
 - ``Sort.OPTION`` — ``std.Option``
+- ``Sort.LIST``  — ``std.List.List`` (native-ℕ index/length functions)
 - ``Sort.PROP``  — a proposition (a ``Type`` that is a proposition)
 
 The frontend produces well-sorted IR; the backend renders it to AnTT text.
@@ -19,7 +20,7 @@ import dataclasses
 from enum import Enum
 from typing import ClassVar
 
-from .errors import Loc
+from .errors import Loc, PyanttError
 
 
 class Sort(Enum):
@@ -30,6 +31,7 @@ class Sort(Enum):
     NAT = "nat"  # native ℕ — loop fuel only (not a first-class Ty)
     TUPLE = "tuple"
     OPTION = "option"
+    LIST = "list"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -44,7 +46,7 @@ class Ty:
     whose element type is unknown — it never equals a fully-known option).
     """
 
-    kind: str  # "int" | "bool" | "float" | "tuple" | "option"
+    kind: str  # "int" | "bool" | "float" | "tuple" | "option" | "list"
     args: tuple["Ty", ...] = ()
 
     INT: ClassVar["Ty"]
@@ -59,6 +61,7 @@ class Ty:
             "float": Sort.FLOAT,
             "tuple": Sort.TUPLE,
             "option": Sort.OPTION,
+            "list": Sort.LIST,
         }[self.kind]
 
     @property
@@ -69,6 +72,9 @@ class Ty:
         if self.kind == "option":
             inner = self.args[0].value if self.args else "?"
             return f"Optional[{inner}]"
+        if self.kind == "list":
+            inner = self.args[0].value if self.args else "?"
+            return f"list[{inner}]"
         return self.kind
 
     @staticmethod
@@ -78,6 +84,12 @@ class Ty:
     @staticmethod
     def option(inner: "Ty | None" = None) -> "Ty":
         return Ty("option", () if inner is None else (inner,))
+
+    @staticmethod
+    def list(inner: "Ty | None" = None) -> "Ty":
+        """`list[T]`; ``Ty.list()`` is a bare ``[]`` whose element type is
+        unknown (it never equals a fully-known list type)."""
+        return Ty("list", () if inner is None else (inner,))
 
 
 Ty.INT = Ty("int")
@@ -100,12 +112,16 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
     """Whether two (possibly unknown) types may denote the same type.
 
     ``Optional[?]`` — a bare ``none`` whose element type is unknown — is
-    compatible with any ``Optional``; ``None`` (untracked) is compatible
-    with everything.
+    compatible with any ``Optional``; ``list[?]`` likewise with any
+    ``list``; ``None`` (untracked) is compatible with everything.
     """
     if l is None or r is None or l == r:
         return True
-    return l.kind == r.kind == "option" and (not l.args or not r.args)
+    return (
+        l.kind == r.kind
+        and l.kind in ("option", "list")
+        and (not l.args or not r.args)
+    )
 
 
 # IR node kinds (Expr.kind):
@@ -118,11 +134,20 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   call     value: callee python name, children: arg Exprs,
 #            sort: callee return sort — a call to another same-module
 #            @pyantt.contract function (contracts may not contain calls)
-#   loopcall value: LoopHelper id — a generated loop-helper application;
-#            children: (fuel, *cap args, *acc args) where fuel is `tonat`
+#   loopcall value: loop helper id — a generated loop-helper application;
+#            for range loops children: (fuel, *cap args, *acc args) where
+#            fuel is `tonat`; for list loops: (source, *cap args, *acc args)
+#   shadowcall value: (ListLoopHelper id, acc index) — a generated shadow
+#            function application; children: (source, *cap args)
 #   proj     value: int index, children: (tuple-sorted e,) — `.j`
 #            projection (tuple subscripts, unpacking, multi-acc loopcalls)
 #   tuple    children: element exprs — an n-ary `×` literal (n >= 2)
+#   list     children: element exprs — a list literal `[e, …]`; children
+#            empty is `[]`; ty LIST(inner) or LIST() when unknown
+#   append   children: (l, r) — `l ++ r` list concatenation
+#   len      children: (e,) — `of_nat (length e)` (list length as ℤ)
+#   getelem  children: (list e, int i) — `get_elem? e (up i)`; sort
+#            OPTION(elem) — indexing is a proposition in PyAnTT
 #   some     children: (e,) — `Option.some`; ty OPTION(inner)
 #   none     bare `None` — `Option.none`; ty OPTION(inner) or OPTION()
 #            when the element type is unknown
@@ -207,6 +232,12 @@ class Expr:
         return Expr("proj", sort, children=(inner,), value=index, loc=loc, ty=ty)
 
     @staticmethod
+    def list(children: tuple["Expr", ...], ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
+        if ty is None:
+            ty = Ty.list(children[0].ty if children else None)
+        return Expr("list", Sort.LIST, children=children, loc=loc, ty=ty)
+
+    @staticmethod
     def some(inner: "Expr", ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
         return Expr(
             "some", Sort.OPTION, children=(inner,), loc=loc,
@@ -273,9 +304,13 @@ class Signature:
     return_ty: Ty
 
 
-# Binder keys used inside LoopHelper.deltas and the generated invariant
-# (`var` node `value`s that cannot collide with Python identifiers).
+# Binder keys used inside LoopHelper/ListLoopHelper.deltas and the
+# generated invariants (`var` node `value`s that cannot collide with
+# Python identifiers).
 LOOP_FUEL = "fuel"
+LOOP_ELEM = "elem"  # the element binder of a `for x in xs` helper
+LOOP_REST = "rest"  # the tail binder of `for x in xs` clauses
+LOOP_SRC = "src"  # the spec's whole-list binder of a `for x in xs` helper
 LOOP_CAP = "cap:"
 LOOP_ACC = "acc:"
 
@@ -303,10 +338,66 @@ class LoopHelper:
     b: Expr  # range upper bound (INT)
     step: int  # positive literal step
     q: Expr  # fuel source: `b - a` (step 1) or `(b - a + s - 1) // s`
-    caps: tuple[tuple[str, Sort], ...]  # (name, sort) captured pre-loop vars
+    caps: tuple[tuple[str, Ty], ...]  # (name, ty) captured pre-loop vars
     accs: tuple[str, ...]
     deltas: tuple[Expr, ...]
     loc: Loc | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ListLoopHelper:
+    """A generated spine-recursive helper for one `for x in xs` loop.
+
+    The helper recurses on the list itself: `L [] c… a… = a…` and
+    `L (x ∷ rest) c… a… = L rest c… (a ⊕ d…)` — no fuel. `x` is the
+    `elem` binder key in `deltas`.
+
+    Each accumulator `a_j` is int-typed (op ``+``/``-``) or list-typed
+    (op ``++``). Element-dependent deltas ride a *shadow* spec-function
+    `E_j` with `E_j (x ∷ xs) = d_j + E_j xs` (int) resp. `d_j ++ E_j xs`
+    (list) — the ``-`` op only changes the spec to `a_j - E_j xs`; `E_j`
+    itself accumulates `+d_j` in both cases. A `shadows[j]` of ``None``
+    means no `E_j` decl: for int accs the delta is element-free and the
+    spec uses the closed form `a_j ± of_nat (length xs) · d_j`; for a
+    list acc it means the delta was the singleton `[x]` and the spec is
+    `a_j ++ xs` directly.
+
+    `deltas[j]`/`shadows[j]` are Exprs over `var` nodes keyed `elem`
+    (the element) and `cap:<name>` (captured pre-loop vars).
+    """
+
+    id: str  # unique per module: "<owner>#loop<index>"
+    owner: str
+    index: int
+    x_name: str  # the loop variable's python name (for messages)
+    source: Expr  # the iterated list (LIST sort)
+    elem_ty: Ty  # element type
+    caps: tuple[tuple[str, Ty], ...]  # (name, ty) captured pre-loop vars
+    accs: tuple[str, ...]
+    acc_tys: tuple[Ty, ...]  # per-acc type (int | list[U])
+    acc_ops: tuple[str, ...]  # "+" | "-" | "++" per acc
+    deltas: tuple[Expr, ...]  # step residual per acc (elem/cap binders)
+    shadows: tuple[Expr | None, ...]  # signed delta per acc; None = const
+    loc: Loc | None = None
+
+
+def dead_expr(ty: Ty) -> Expr:
+    """A syntactically valid inhabitant of `ty` — the `f_rec zero`
+    clause's replacement for self-calls, and the never-taken default of
+    `get_or xs (length xs - 1)` in list-loop last-element reads."""
+    if ty.kind == "int":
+        return Expr.const(0)
+    if ty.kind == "bool":
+        return Expr.const(False)
+    if ty.kind == "float":
+        return Expr.const(0.0)
+    if ty.kind == "option":
+        return Expr.none(ty)
+    if ty.kind == "tuple":
+        return Expr.tuple(tuple(dead_expr(a) for a in ty.args), ty=ty)
+    if ty.kind == "list":
+        return Expr.list((), ty=ty)
+    raise PyanttError(f"cannot make a dead value of type kind {ty.kind!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -320,7 +411,7 @@ class Function:
     requires: tuple[Expr, ...] = ()  # PROP clauses; empty = no requires
     ensures: tuple[Expr, ...] = ()  # PROP clauses; empty = Unit goal
     calls: tuple[str, ...] = ()  # python names of callees in `body` (sorted, deduped)
-    loops: tuple[LoopHelper, ...] = ()  # generated helpers for `for` loops
+    loops: tuple["LoopHelper | ListLoopHelper", ...] = ()  # generated `for` helpers
     decreases: Expr | None = None  # INT-sorted measure over params (`decreases=`)
     loc: Loc | None = None
     module: str = ""

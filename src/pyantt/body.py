@@ -8,6 +8,7 @@ Supported subset (everything else is rejected with a source location):
   branch environments are merged with ``cond`` per variable
 - ``for i in range(…)`` — bounded loops verified by generated recursive
   helpers (see `loops.py`); no break/continue/else/return/nesting
+- ``for x in xs`` — iteration over ``list[T]`` via spine recursion
 - ``pass``
 
 Every path must end in ``return``. There is no ``while``, attribute or
@@ -31,7 +32,15 @@ from .contracts import (
     tuple_index,
 )
 from .errors import Loc, PyanttError
-from .ir import Expr, LoopHelper, Signature, Sort, Ty, tys_compatible
+from .ir import (
+    Expr,
+    ListLoopHelper,
+    LoopHelper,
+    Signature,
+    Sort,
+    Ty,
+    tys_compatible,
+)
 from .loops import analyze_for
 
 INT_BINOPS = {
@@ -82,7 +91,7 @@ class BodyCompiler:
         self.self_name = self_name
         self.allow_recursion = allow_recursion
         self.possibly_unbound: set[str] = set()
-        self.loop_helpers: list[LoopHelper] = []
+        self.loop_helpers: list[LoopHelper | ListLoopHelper] = []
         self.loop_locals: set[str] = set()  # names scoped to a completed loop
 
     # -- entry point ----------------------------------------------------
@@ -236,6 +245,26 @@ class BodyCompiler:
                 raise PyanttError(f"variable `{name}` may be unbound on some path", Loc.from_node(stmt))
             raise PyanttError(f"augmented assignment to undefined name `{name}`", Loc.from_node(stmt))
         rhs = self._value(stmt.value, env)
+        if current.sort is Sort.LIST:
+            if op != "+":
+                raise PyanttError(
+                    "only `+=` (concatenation) is supported on lists",
+                    Loc.from_node(stmt),
+                )
+            if rhs.sort is not Sort.LIST or not tys_compatible(current.ty, rhs.ty):
+                raise PyanttError(
+                    f"`+=` needs a list of the same element type "
+                    f"(got {rhs.ty.value if rhs.ty else rhs.sort.value})",
+                    Loc.from_node(stmt),
+                )
+            combined = Expr(
+                "append", Sort.LIST, children=(current, rhs),
+                loc=Loc.from_node(stmt), ty=current.ty if current.ty.args else rhs.ty,
+            )
+            new_env = env.copy()
+            new_env[name] = combined
+            self.possibly_unbound.discard(name)
+            return new_env
         if current.sort is Sort.FLOAT or rhs.sort is Sort.FLOAT:
             if op in ("**", "//", "%"):
                 raise PyanttError(f"`{op}` is not supported on floats", Loc.from_node(stmt))
@@ -339,9 +368,10 @@ class BodyCompiler:
         return merged
 
     def _for(self, stmt: ast.For, env: dict[str, Expr]) -> dict[str, Expr]:
-        """Compile a `for i in range(…)` loop to env entries — the loop's
-        effect is projections of a generated helper call plus closed-form
-        `cond`s for recomputed variables (`loops.py` does the analysis)."""
+        """Compile a `for` loop to env entries — the loop's effect is
+        projections of a generated helper call plus closed-form `cond`s
+        for recomputed variables (`loops.py` does the analysis — fuel
+        recursion for `range`, spine recursion for lists)."""
         outcome = analyze_for(self, stmt, env)
         if outcome.helper is not None:
             self.loop_helpers.append(outcome.helper)
@@ -419,6 +449,13 @@ class BodyCompiler:
                 f"{desc}{expected.value}, got {ty.value if ty else term.sort.value}",
                 loc,
             )
+        if expected.kind == "list" and ty is not None and ty.kind == "list":
+            if not ty.args or not expected.args or ty.args[0] == expected.args[0]:
+                if not ty.args and term.kind == "list":
+                    # bare `[]` takes its element type from the context
+                    return Expr.list(term.children, ty=expected, loc=term.loc)
+                return term
+            raise PyanttError(f"{desc}{expected.value}, got {ty.value}", loc)
         if ty is not None:
             raise PyanttError(f"{desc}{expected.value}, got {ty.value}", loc)
         if term.sort is not expected.sort:
@@ -467,8 +504,27 @@ class BodyCompiler:
             )
             return Expr.tuple(children, loc=loc)
 
+        if isinstance(node, ast.List):
+            elem_exp: Ty | None = (
+                expected.args[0]
+                if expected is not None and expected.kind == "list" and expected.args
+                else None
+            )
+            children = tuple(self._value_in(e, env, elem_exp) for e in node.elts)
+            first = children[0] if children else None
+            for c in children[1:]:
+                if not tys_compatible(first.ty, c.ty):
+                    raise PyanttError("list elements must have the same type", loc)
+            return Expr.list(children, loc=loc)
+
         if isinstance(node, ast.Subscript):
             inner = self._value(node.value, env)
+            if inner.ty is not None and inner.ty.kind == "list":
+                raise PyanttError(
+                    "indexing a list is a proposition in PyAnTT — `xs[i]` "
+                    "exists only in contracts; use `for x in xs` to iterate",
+                    Loc.from_node(node.value),
+                )
             if inner.ty is None or inner.ty.kind != "tuple":
                 raise PyanttError(
                     "subscripts are only supported on tuple-typed values",
@@ -484,6 +540,24 @@ class BodyCompiler:
             if op_type in INT_BINOPS or op_type is ast.Div:
                 left = self._value(node.left, env)
                 right = self._value(node.right, env)
+                if left.sort is Sort.LIST or right.sort is Sort.LIST:
+                    if op_type is not ast.Add:
+                        raise PyanttError(
+                            "only `+` (concatenation) is supported on lists "
+                            "(no `*` repetition)",
+                            loc,
+                        )
+                    if (
+                        left.sort is not Sort.LIST
+                        or right.sort is not Sort.LIST
+                        or not tys_compatible(left.ty, right.ty)
+                    ):
+                        raise PyanttError(
+                            "`+` on lists needs two lists of the same element type",
+                            loc,
+                        )
+                    ty = left.ty if left.ty is not None and left.ty.args else right.ty
+                    return Expr("append", Sort.LIST, children=(left, right), loc=loc, ty=ty)
                 if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
                     if op_type is ast.Pow:
                         raise PyanttError(
@@ -621,10 +695,23 @@ class BodyCompiler:
             )
         sig = self.symbols.get(name)
         if sig is None:
+            if name == "len":
+                if len(node.args) != 1 or node.keywords or any(
+                    isinstance(a, ast.Starred) for a in node.args
+                ):
+                    raise PyanttError("`len` takes exactly one argument", loc)
+                inner = self._value(node.args[0], env)
+                if inner.ty is not None and inner.ty.kind == "tuple":
+                    return Expr.const(len(inner.ty.args), loc=loc)
+                if inner.sort is not Sort.LIST:
+                    raise PyanttError(
+                        "`len` requires a list (or tuple) operand", loc
+                    )
+                return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
             if name != "Some":
                 raise PyanttError(
                     f"unknown function `{name}`: only same-module @pyantt.contract "
-                    "functions can be called (plus `Some(v)`)",
+                    "functions can be called (plus `Some(v)` and `len(…)`)",
                     loc,
                 )
             if len(node.args) != 1 or node.keywords or any(
@@ -729,11 +816,11 @@ class BodyCompiler:
                 )
             if left.sort is Sort.BOOL and op in ORDER_OPS:
                 raise PyanttError("ordering comparisons are not supported on bools", loc)
-            if left.sort in (Sort.TUPLE, Sort.OPTION):
+            if left.sort in (Sort.TUPLE, Sort.OPTION, Sort.LIST):
                 raise PyanttError(
-                    "== / != on tuples and Optionals is not supported in bodies "
-                    "(no Bool decider) — `x == None` works via the `is None` "
-                    "test; full equality is available in contracts",
+                    "== / != on tuples, Optionals and lists is not supported in "
+                    "bodies (no Bool decider) — `x == None` works via the "
+                    "`is None` test; full equality is available in contracts",
                     loc,
                 )
             cmps.append(Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc, ty=Ty.BOOL))

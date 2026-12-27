@@ -20,12 +20,17 @@ from .errors import Loc, PyanttError
 from .ir import (
     LOOP_ACC,
     LOOP_CAP,
+    LOOP_ELEM,
     LOOP_FUEL,
+    LOOP_REST,
+    LOOP_SRC,
     Expr,
     Function,
+    ListLoopHelper,
     LoopHelper,
     Sort,
     Ty,
+    dead_expr,
     ty_of_sort,
 )
 
@@ -60,7 +65,13 @@ _MODULE_OF = {
     "◌&&◌": "std.Bool", "◌||◌": "std.Bool",
     "Option": "std.Option", "Option-elim": "std.Option",
     "some": "std.Option", "none": "std.Option", "get_or": "std.Option",
-    "◌≡◌": "std.Path",
+    "List": "std.List", "[]": "std.List", "◌∷◌": "std.List",
+    "◌++◌": "std.List",
+    "append-nil": "std.List", "append_assoc": "std.List",
+    "length": "native.List", "get_elem?": "native.List",
+    "take": "native.List", "drop": "native.List", "set": "native.List",
+    "lengths": "native.List", "elements": "native.List",
+    "◌≡◌": "std.Path", "sym": "std.Path",
     "◌⊎◌": "std.Logic", "◌↔◌": "std.Logic",
     # RattleIeee (vendored IEEE-754 binary64 model)
     "Float": "RattleIeee.Float", "binary64": "RattleIeee.Float",
@@ -74,10 +85,13 @@ _MODULE_OF = {
 # antt name -> (module, real name) for imports that must be renamed:
 # `neg` exists in both native.Int (ℤ) and RattleIeee.Float; float negation
 # is imported as `fneg`. `◌≤◌` on native ℕ (Prim.Native.Nat) comes in as
-# `◌≤ₙ◌` so it can't clash with the ℤ `◌≤◌`.
+# `◌≤ₙ◌` so it can't clash with the ℤ `◌≤◌`. `get_or` exists in both
+# std.Option (used for Option-elim defaulting) and native.List — the
+# list one is imported as `lget_or`.
 _IMPORT_ALIAS = {
     "fneg": ("RattleIeee.Float", "neg"),
     "◌≤ₙ◌": ("Prim.Native.Nat", "◌≤◌"),
+    "lget_or": ("native.List", "get_or"),
 }
 
 _FLOAT_BINOP_FN = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
@@ -109,9 +123,10 @@ class _RenderCtx:
     module_fns: dict[str, Function] = field(default_factory=dict)  # python name -> Function
     antt_names: dict[str, str] = field(default_factory=dict)  # python fn name -> antt name
     spec_names: dict[str, str] = field(default_factory=dict)  # python fn name -> its spec's name
-    loop_helpers: dict[str, LoopHelper] = field(default_factory=dict)  # helper id -> LoopHelper
+    loop_helpers: dict[str, "LoopHelper | ListLoopHelper"] = field(default_factory=dict)
     loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
+    shadow_names: dict[tuple[str, int], str] = field(default_factory=dict)  # (helper id, acc j) -> E name
     # recursion encoding (set while rendering a recursive fn's worker):
     self_pyname: str = ""  # python name of the recursive function
     worker_name: str = ""  # antt name of its fuel-taking worker `f_rec`
@@ -180,6 +195,12 @@ class _Renderer:
             if not e.children:
                 return name
             return f"{name} {self._app_args(e.children)}"
+        if kind == "shadowcall":
+            # a generated list-fold shadow `E_j` — value is (helper id, j)
+            name = self.ctx.shadow_names[(str(e.value[0]), e.value[1])]
+            if not e.children:
+                return name
+            return f"{name} {self._app_args(e.children)}"
         if kind == "proj":
             return f"({self.render(e.children[0])}).{e.value}"
         if kind == "tonat":
@@ -236,6 +257,50 @@ class _Renderer:
         if kind == "none":
             self.ctx.use("none")
             return "none"
+        if kind == "list":
+            self.ctx.use("[]")
+            self.ctx.use("◌∷◌")
+            if not e.children:
+                return "[]"
+            parts = []
+            for c in e.children:
+                s = self.render(c)
+                if " " in s and not s.startswith("("):
+                    s = f"({s})"
+                parts.append(s)
+            # AnTT bracket syntax needs spaces inside: `[ a, b ]`
+            return "[ " + ", ".join(parts) + " ]"
+        if kind == "append":
+            self.ctx.use("◌++◌")
+            return f"({self.render(e.children[0])} ++ {self.render(e.children[1])})"
+        if kind == "len":
+            self.ctx.use("of_nat")
+            self.ctx.use("length")
+            return f"of_nat (length ({self.render(e.children[0])}))"
+        if kind == "getelem":
+            # `xs[i]` in contracts: `get_elem? xs (up i)` — Option-sorted
+            self.ctx.use("get_elem?")
+            self.ctx.use("up")
+            return (
+                f"get_elem? ({self.render(e.children[0])}) "
+                f"(up ({self.render(e.children[1])}))"
+            )
+        if kind == "getor":
+            # last-element read of a recomputed var: `get_or xs (up i) d`
+            self.ctx.use("lget_or")
+            self.ctx.use("up")
+            return (
+                f"lget_or ({self.render(e.children[0])}) "
+                f"(up ({self.render(e.children[1])})) ({self.render(e.children[2])})"
+            )
+        if kind == "take":
+            # penultimate-prefix `take (up i) xs` (native.List takes ℕ first)
+            self.ctx.use("take")
+            self.ctx.use("up")
+            return (
+                f"take (up ({self.render(e.children[1])})) "
+                f"({self.render(e.children[0])})"
+            )
         if kind == "isnone":
             self.ctx.use("Option-elim")
             c = self.render(e.children[0])
@@ -369,6 +434,16 @@ class _Renderer:
             if " " in inner and not inner.startswith("("):
                 inner = f"({inner})"
             return f"Option {inner}"
+        if ty.kind == "list":
+            if not ty.args:
+                raise PyanttError(
+                    "cannot render `list[?]` — the element type is unknown"
+                )
+            self.ctx.use("List")  # type: ignore[union-attr]
+            inner = self._ty(ty.args[0])
+            if " " in inner and not inner.startswith("("):
+                inner = f"({inner})"
+            return f"List {inner}"
         raise PyanttError(f"cannot render type kind {ty.kind!r}")
 
     def render_function(
@@ -481,8 +556,8 @@ class _Renderer:
             )
         self.ctx.use("ℕ")
         sig_tys = ["ℕ"]
-        for _, sort in h.caps:
-            sig_tys.append(self._ty(_scalar_ty(sort)))
+        for _, ty in h.caps:
+            sig_tys.append(self._ty(ty))
         sig_tys.extend("ℤ" for _ in h.accs)
         self.ctx.use("ℤ")
         ret = "ℤ" if len(h.accs) == 1 else "(" + " × ".join("ℤ" for _ in h.accs) + ")"
@@ -499,8 +574,8 @@ class _Renderer:
 
         # spec: clause-style recursive proof of the affine invariant
         telescope = [f"({f_name} : ℕ)"]
-        for (c, sort), name in zip(h.caps, cap_binders):
-            telescope.append(f"({name} : {self._ty(_scalar_ty(sort))})")
+        for (c, ty), name in zip(h.caps, cap_binders):
+            telescope.append(f"({name} : {self._ty(ty)})")
         for a, name in zip(h.accs, acc_binders):
             telescope.append(f"({name} : ℤ)")
         fuel_v = Expr("var", Sort.NAT, value=LOOP_FUEL)
@@ -508,7 +583,7 @@ class _Renderer:
             "loopcall", Sort.INT, value=h.id,
             children=(
                 fuel_v,
-                *(Expr("var", s, value=LOOP_CAP + c) for c, s in h.caps),
+                *(Expr("var", t.sort, value=LOOP_CAP + c, ty=t) for c, t in h.caps),
                 *(Expr("var", Sort.INT, value=LOOP_ACC + a) for a in h.accs),
             ),
         )
@@ -550,6 +625,172 @@ class _Renderer:
             lines.append(
                 f"{spec_name} (suc {f_name}) {binders} = "
                 f"omega {ruleset[:-1]}, {ih})".rstrip()
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    def render_list_loop_helper(
+        self,
+        h: ListLoopHelper,
+        antt_name: str,
+        spec_name: str,
+        shadow_names: dict[int, str],
+        param_names: dict[str, str],
+    ) -> str:
+        """Render a spine-recursive `for x in xs` helper, its shadow
+        functions `E_j`, and the spec — clause-style on `[]`/`∷`.
+
+        ```antt
+        L : List T → capTys… → accTys… → accTys        -- or (t1 × t2)
+        L [] c… a… = a…
+        L (x ∷ rest) c… a… = L rest c… (a ⊕ d…)
+
+        E_j : List T → capTys… → accTy_j               -- shadowed accs only
+        E_j [] c… = 𝟘 | []
+        E_j (x ∷ rest) c… = d_j + E_j rest c…  |  d_j ++ E_j rest c…
+
+        L_spec : (xs : List T) → (c : T)… → (a : T)… → (L xs c a).j ≡ ψ_j [×…]
+        unfolding L E_j…
+        L_spec [] c… a… = omega (linear) | sym (append-nil a) [per-acc tuple]
+        L_spec (x ∷ rest) c… a… = omega (linear, IH) | grind (append_assoc, IH)
+        ```
+
+        `param_names` maps binder keys (`elem`, `rest`, `src`, `cap:<n>`,
+        `acc:<n>`) to antt names; `shadow_names` maps acc index -> E name
+        for the accs whose deltas depend on the element.
+        """
+        assert self.ctx is not None
+        self.ctx.fn_name = antt_name
+        self.ctx.param_names = param_names
+        self.ctx.self_pyname = ""
+        self.ctx.fuel_name = ""
+
+        x = param_names[LOOP_ELEM]
+        rest = param_names[LOOP_REST]
+        src = param_names[LOOP_SRC]
+        cap_binders = [param_names[LOOP_CAP + c] for c, _ in h.caps]
+        acc_binders = [param_names[LOOP_ACC + a] for a in h.accs]
+        binders = " ".join(cap_binders + acc_binders)
+        list_ty = self._ty(Ty.list(h.elem_ty))
+        self.ctx.use("[]")
+        self.ctx.use("◌∷◌")
+        if any(t.kind == "int" for t in h.acc_tys):
+            self.ctx.use("linear")
+        if any(op == "++" for op in h.acc_ops):
+            self.ctx.use("sym")
+            self.ctx.use("append-nil")
+            self.ctx.use("append_assoc")
+
+        def acc_var(j: int) -> Expr:
+            ty = h.acc_tys[j]
+            return Expr("var", ty.sort, value=LOOP_ACC + h.accs[j], ty=ty)
+
+        # steps `a ⊕ d` — shared by the ∷ clause and the spec's IH call
+        steps = []
+        for j, (op, d, ty) in enumerate(zip(h.acc_ops, h.deltas, h.acc_tys)):
+            v = acc_var(j)
+            if op == "++":
+                steps.append(Expr("append", Sort.LIST, children=(v, d), ty=ty))
+            else:
+                steps.append(Expr("binop", Sort.INT, value=op, children=(v, d), ty=ty))
+        step_args = " ".join(self.render(s) for s in steps)
+
+        lines: list[str] = []
+        if h.loc:
+            lines.append(
+                f"-- {h.owner} `for {h.x_name} in <list>` "
+                f"(loop {h.index}, line {h.loc.line})"
+            )
+        acc_tys_s = [self._ty(t) for t in h.acc_tys]
+        ret = acc_tys_s[0] if len(h.accs) == 1 else "(" + " × ".join(acc_tys_s) + ")"
+        lines.append(f"{antt_name} : {' → '.join([list_ty, *(self._ty(t) for _, t in h.caps), *acc_tys_s, ret])}")
+        base_rhs = acc_binders[0] if len(h.accs) == 1 else f"({', '.join(acc_binders)})"
+        lines.append(f"{antt_name} [] {binders} = {base_rhs}".rstrip())
+        lines.append(
+            f"{antt_name} ({x} ∷ {rest}) {binders} = "
+            f"{antt_name} {rest} {' '.join([*cap_binders, step_args])}".rstrip()
+        )
+        lines.append("")
+
+        # shadow spec-functions `E_j` — one per element-dependent delta
+        rest_var = Expr("var", Sort.LIST, value=LOOP_REST, ty=Ty.list(h.elem_ty))
+        cap_vars = [
+            Expr("var", t.sort, value=LOOP_CAP + c, ty=t) for c, t in h.caps
+        ]
+        for j, e_name in shadow_names.items():
+            sh = h.shadows[j]
+            assert sh is not None
+            ty = h.acc_tys[j]
+            sig = " → ".join([list_ty, *(self._ty(t) for _, t in h.caps), self._ty(ty)])
+            lines.append(f"{e_name} : {sig}")
+            zero = Expr.list((), ty=ty) if ty.kind == "list" else Expr.const(0)
+            lines.append(f"{e_name} [] {' '.join(cap_binders)} = {self.render(zero)}".rstrip())
+            e_rec = Expr(
+                "shadowcall", ty.sort, value=(h.id, j),
+                children=(rest_var, *cap_vars), ty=ty,
+            )
+            if ty.kind == "list":
+                e_step = Expr("append", Sort.LIST, children=(sh, e_rec), ty=ty)
+            else:
+                e_step = Expr("binop", Sort.INT, value="+", children=(sh, e_rec), ty=ty)
+            lines.append(
+                f"{e_name} ({x} ∷ {rest}) {' '.join(cap_binders)} = {self.render(e_step)}".rstrip()
+            )
+            lines.append("")
+
+        # spec: clause-style recursive proof of `L xs c a ≡ a ⊕ Ψ_j` per acc
+        telescope = [f"({src} : {list_ty})"]
+        for (c, ty), name in zip(h.caps, cap_binders):
+            telescope.append(f"({name} : {self._ty(ty)})")
+        for name, tys in zip(acc_binders, acc_tys_s):
+            telescope.append(f"({name} : {tys})")
+        ret_ty = h.acc_tys[0] if len(h.accs) == 1 else Ty.tuple(*h.acc_tys)
+        lhs_call = Expr(
+            "loopcall", ret_ty.sort, value=h.id,
+            children=(
+                Expr("var", Sort.LIST, value=LOOP_SRC, ty=Ty.list(h.elem_ty)),
+                *cap_vars,
+                *(Expr("var", t.sort, value=LOOP_ACC + a, ty=t) for a, t in zip(h.accs, h.acc_tys)),
+            ),
+        )
+        goal_exprs = [
+            Expr(
+                "cmp", Sort.PROP, value="==",
+                children=(
+                    lhs_call if len(h.accs) == 1 else Expr.proj(lhs_call, j),
+                    _list_psi(h, j),
+                ),
+            )
+            for j in range(len(h.accs))
+        ]
+        goal = (
+            self.render(goal_exprs[0])
+            if len(goal_exprs) == 1
+            else self.render(Expr("all", Sort.PROP, children=tuple(goal_exprs)))
+        )
+        lines.append(f"{spec_name} : {' → '.join([*telescope, goal])}")
+        lines.append(f"unfolding {' '.join([antt_name, *shadow_names.values()])}")
+        holes = self.ctx.holes
+        if holes:
+            lines.append(f"{spec_name} [] {binders} = ?{spec_name}_base".rstrip())
+            lines.append(
+                f"{spec_name} ({x} ∷ {rest}) {binders} = ?{spec_name}_step".rstrip()
+            )
+        else:
+            ih = f"{spec_name} {rest} {' '.join([*cap_binders, step_args])}".rstrip()
+            base_ps, step_ps = [], []
+            for j in range(len(h.accs)):
+                if h.acc_tys[j].kind == "list":
+                    base_ps.append(f"sym (append-nil {acc_binders[j]})")
+                    step_ps.append(f"grind (append_assoc, {ih})")
+                else:
+                    base_ps.append("omega (linear)")
+                    step_ps.append(f"omega (linear, {ih})")
+            base = base_ps[0] if len(base_ps) == 1 else f"({', '.join(base_ps)})"
+            step = step_ps[0] if len(step_ps) == 1 else f"({', '.join(step_ps)})"
+            lines.append(f"{spec_name} [] {binders} = {base}".rstrip())
+            lines.append(
+                f"{spec_name} ({x} ∷ {rest}) {binders} = {step}".rstrip()
             )
         lines.append("")
         return "\n".join(lines)
@@ -813,12 +1054,18 @@ class _Renderer:
         """Tactic list entries for arithmetic goals: `linear` [+
         `division`], [`mod-lt-abs`/`mod_nonneg`/`abs_of_nonneg` per `a % b`
         in `mod_trees` (default `up_atoms`)], [`one_part q` per `up q`
-        atom]."""
+        atom], [`lengths`/`elements` when list ops appear]."""
         sets = ["linear"]
         self.ctx.use("linear")  # type: ignore[union-attr]
         if any(self._uses_divmod(t) for t in trees):
             sets.append("division")
             self.ctx.use("division")  # type: ignore[union-attr]
+        rs: set[str] = set()
+        for t in trees:
+            _list_rulesets(t, rs)
+        for name in sorted(rs):
+            self.ctx.use(name)  # type: ignore[union-attr]
+            sets.append(name)
         atoms: list[Expr] = []
         for t in (up_atoms if mod_trees is None else mod_trees):
             _mod_atoms(t, atoms)
@@ -886,22 +1133,36 @@ class _Renderer:
         trees = list(fn.ensures) + [fn.body] + list(fn.requires) + loop_goal_exprs
         for _, _, reqs, ens in instantiated:
             trees += reqs + ens
-        if any(self._uses_divmod(t) for t in trees):
-            sets.append("division")
-            self.ctx.use("division")  # type: ignore[union-attr]
-        self.ctx.use("linear")  # type: ignore[union-attr]
         if self.ctx.holes:  # type: ignore[union-attr]
+            if any(self._uses_divmod(t) for t in trees):
+                self.ctx.use("division")  # type: ignore[union-attr]
+            self.ctx.use("linear")  # type: ignore[union-attr]
             return f"?{spec_name}"
-        # `up`-wrapped fuel sources need `one_part` (the ℤ→ℕ parts lemma)
-        # in the tactic ruleset list for omega/grind to case-split.
-        one_parts: list[Expr] = []
-        for t in trees:
-            _tonat_sources(t, one_parts)
-        for q in dict.fromkeys(one_parts):
-            self.ctx.use("one_part")  # type: ignore[union-attr]
-            sets.append(f"one_part ({self.render(q)})")
-        lst = f"({', '.join(sets)})"
-        final = "tt" if trivial else f"first_of (omega {lst}, grind {lst})"
+        if trivial:
+            # `tt` proves a Unit goal — the en-lets still carry facts but
+            # no tactic list is emitted, so no imports are recorded.
+            final = "tt"
+        else:
+            if any(self._uses_divmod(t) for t in trees):
+                sets.append("division")
+                self.ctx.use("division")  # type: ignore[union-attr]
+            self.ctx.use("linear")  # type: ignore[union-attr]
+            rs: set[str] = set()
+            for t in trees:
+                _list_rulesets(t, rs)
+            for name in sorted(rs):
+                self.ctx.use(name)  # type: ignore[union-attr]
+                sets.append(name)
+            # `up`-wrapped fuel sources need `one_part` (the ℤ→ℕ parts
+            # lemma) in the tactic list for omega/grind to case-split.
+            one_parts: list[Expr] = []
+            for t in trees:
+                _tonat_sources(t, one_parts)
+            for q in dict.fromkeys(one_parts):
+                self.ctx.use("one_part")  # type: ignore[union-attr]
+                sets.append(f"one_part ({self.render(q)})")
+            lst = f"({', '.join(sets)})"
+            final = f"first_of (omega {lst}, grind {lst})"
         if not instantiated and not loop_lets:
             return final
         return " ".join(
@@ -936,16 +1197,38 @@ class _Renderer:
             )
 
         # Loop helpers: for each `loopcall` site an `en` let instantiates
-        # the helper's affine invariant at the actual fuel/cap/acc args:
+        # the helper's invariant at the actual args:
         #   let en : (L fuel args).j ≡ acc_j + of_nat fuel · d_j [× …]
-        #         = L_spec fuel args in
+        #         = L_spec fuel args in        (range)
+        #   let en : (L xs args).j ≡ acc_j ⊕ Ψ_j [× …]
+        #         = L_spec xs args in          (list)
         # Callees inside instantiated Ψs get their own rq/en lets too.
+        def instantiate_calls_in(psi: Expr) -> None:
+            for cs in _call_sites(psi):
+                if cs.value == skip_value:
+                    continue
+                callee = self.ctx.module_fns[str(cs.value)]  # type: ignore[union-attr]
+                cpmap = {p.name: a for p, a in zip(callee.params, cs.children)}
+                instantiated.append(
+                    (
+                        callee,
+                        cs,
+                        [_subst_contract(r, cpmap, cs) for r in callee.requires],
+                        [_subst_contract(e, cpmap, cs) for e in callee.ensures],
+                    )
+                )
+
         loop_lets: list[str] = []
         loop_goal_exprs: list[Expr] = []
         for site in _loop_sites(body):
             h = self.ctx.loop_helpers[str(site.value)]  # type: ignore[union-attr]
             ncap = len(h.caps)
-            pmap = {LOOP_FUEL: site.children[0]}
+            if isinstance(h, LoopHelper):
+                pmap = {LOOP_FUEL: site.children[0]}
+                psis = [_loop_psi(a, d) for a, d in zip(h.accs, h.deltas)]
+            else:
+                pmap = {LOOP_SRC: site.children[0]}
+                psis = [_list_psi(h, j) for j in range(len(h.accs))]
             pmap.update(
                 {LOOP_CAP + c: a for (c, _), a in zip(h.caps, site.children[1:1 + ncap])}
             )
@@ -953,29 +1236,17 @@ class _Renderer:
                 {LOOP_ACC + a: e for a, e in zip(h.accs, site.children[1 + ncap:])}
             )
             en_exprs: list[Expr] = []
-            for j, (a, d) in enumerate(zip(h.accs, h.deltas)):
+            for j, psi_t in enumerate(psis):
                 lhs = (
                     site
                     if len(h.accs) == 1
                     else Expr.proj(site, j)
                 )
-                psi = _subst_contract(_loop_psi(a, d), pmap, site)
+                psi = _subst_contract(psi_t, pmap, site)
                 en_exprs.append(
                     Expr("cmp", Sort.PROP, value="==", children=(lhs, psi))
                 )
-                for cs in _call_sites(psi):
-                    if cs.value == skip_value:
-                        continue
-                    callee = self.ctx.module_fns[str(cs.value)]  # type: ignore[union-attr]
-                    cpmap = {p.name: a for p, a in zip(callee.params, cs.children)}
-                    instantiated.append(
-                        (
-                            callee,
-                            cs,
-                            [_subst_contract(r, cpmap, cs) for r in callee.requires],
-                            [_subst_contract(e, cpmap, cs) for e in callee.ensures],
-                        )
-                    )
+                instantiate_calls_in(psi)
             loop_goal_exprs.extend(en_exprs)
             en_type = (
                 en_exprs[0]
@@ -1045,27 +1316,11 @@ def _scalar_ty(sort: Sort) -> Ty:
     return ty
 
 
-def _dead_expr(ty: Ty) -> Expr:
-    """A syntactically valid inhabitant of `ty` — the `f_rec zero` clause's
-    replacement for self-calls that the fuel discipline never reaches."""
-    if ty.kind == "int":
-        return Expr.const(0)
-    if ty.kind == "bool":
-        return Expr.const(False)
-    if ty.kind == "float":
-        return Expr.const(0.0)
-    if ty.kind == "option":
-        return Expr.none(ty)
-    if ty.kind == "tuple":
-        return Expr.tuple(tuple(_dead_expr(a) for a in ty.args), ty=ty)
-    raise PyanttError(f"cannot make a dead value of type kind {ty.kind!r}")
-
-
 def _deadify(e: Expr, self_name: str, ret_ty: Ty) -> Expr:
     """Replace self-`call` nodes with dead constants — the body of the
     `f_rec zero` clause, where no fuel remains for a nested call."""
     if e.kind == "call" and e.value == self_name:
-        return _dead_expr(ret_ty)
+        return dead_expr(ret_ty)
     if e.children:
         children = tuple(_deadify(c, self_name, ret_ty) for c in e.children)
         if e.kind == "proj" and children[0].kind == "tuple":
@@ -1187,6 +1442,51 @@ def _loop_psi(acc_name: str, delta: Expr) -> Expr:
     )
 
 
+def _list_rulesets(e: Expr, out: set[str]) -> None:
+    """native.List rulesets a goal may need as tactic entries — `lengths`
+    rewrites `length`/`take`/append combinations, `elements` covers
+    `get_or`/`get_elem?` indexing facts."""
+    if e.kind in ("append", "len", "take"):
+        out.add("lengths")
+    if e.kind in ("getelem", "getor", "shadowcall"):
+        out.add("elements")
+        out.add("lengths")
+    for c in e.children:
+        _list_rulesets(c, out)
+
+
+def _list_psi(h: ListLoopHelper, j: int) -> Expr:
+    """Per-acc invariant RHS `a_j ⊕ Ψ` for a `for x in xs` helper —
+    `a ± of_nat (length src) · d` (element-free int delta),
+    `a ± E_j src c…` (element-dependent int delta), `a ++ src` for a
+    `[x]`-singleton delta (its shadow is the identity), `a ++ E_j src c…`
+    otherwise."""
+    ty = h.acc_tys[j]
+    acc = Expr("var", ty.sort, value=LOOP_ACC + h.accs[j], ty=ty)
+    src = Expr("var", Sort.LIST, value=LOOP_SRC, ty=Ty.list(h.elem_ty))
+    op, d, shadow = h.acc_ops[j], h.deltas[j], h.shadows[j]
+    if shadow is not None:
+        e_app = Expr(
+            "shadowcall", ty.sort, value=(h.id, j),
+            children=(
+                src,
+                *(Expr("var", t.sort, value=LOOP_CAP + c, ty=t) for c, t in h.caps),
+            ),
+            ty=ty,
+        )
+        if op == "++":
+            return Expr("append", Sort.LIST, children=(acc, e_app), ty=ty)
+        return Expr("binop", Sort.INT, value=op, children=(acc, e_app), ty=ty)
+    if op == "++":
+        return Expr("append", Sort.LIST, children=(acc, src), ty=ty)
+    coef = Expr(
+        "binop", Sort.INT, value="*",
+        children=(Expr("len", Sort.INT, children=(src,), ty=Ty.INT), d),
+        ty=Ty.INT,
+    )
+    return Expr("binop", Sort.INT, value=op, children=(acc, coef), ty=ty)
+
+
 def _tonat_sources(e: Expr, out: list[Expr]) -> None:
     """Collect the ℤ exprs wrapped by `tonat` (they need `one_part` args)."""
     if e.kind == "tonat":
@@ -1258,7 +1558,7 @@ def _project_uses_float(functions: list[Function]) -> bool:
         trees = [fn.body, *fn.requires, *fn.ensures]
         for h in fn.loops:
             trees += h.deltas
-            if any(s is Sort.FLOAT for _, s in h.caps):
+            if any(t is Ty.FLOAT for _, t in h.caps):
                 return True
         if any(_expr_uses_float(t) for t in trees):
             return True
@@ -1314,9 +1614,10 @@ def render_project(
         spec_names = {
             fn.name: sanitize(f"{antt_names[fn.name]}_spec", used_names) for fn in fns
         }
-        loop_helpers: dict[str, LoopHelper] = {}
+        loop_helpers: dict[str, "LoopHelper | ListLoopHelper"] = {}
         loop_names: dict[str, str] = {}
         loop_spec_names: dict[str, str] = {}
+        shadow_names: dict[tuple[str, int], str] = {}
         # recursion encoding: worker `f_rec`, its spec, and one `f_size_i`
         # decl per self-call site
         rec_names: dict[str, tuple[str, str, list[str]]] = {}
@@ -1340,6 +1641,12 @@ def render_project(
                 loop_spec_names[h.id] = sanitize(
                     f"{loop_names[h.id]}_spec", used_names
                 )
+                if isinstance(h, ListLoopHelper):
+                    for j in range(len(h.accs)):
+                        if h.shadows[j] is not None:
+                            shadow_names[(h.id, j)] = sanitize(
+                                f"{loop_names[h.id]}_e{j + 1}", used_names
+                            )
         renderer.ctx = _RenderCtx(
             fn_name="",
             param_names={},
@@ -1350,6 +1657,7 @@ def render_project(
             loop_helpers=loop_helpers,
             loop_names=loop_names,
             loop_spec_names=loop_spec_names,
+            shadow_names=shadow_names,
         )
         chunks: list[str] = []
         for fn in fns:
@@ -1357,6 +1665,30 @@ def render_project(
             for h in fn.loops:
                 # helper + spec must precede the function that calls them
                 h_used = {loop_names[h.id], loop_spec_names[h.id]}
+                if isinstance(h, ListLoopHelper):
+                    h_shadows = {
+                        j: shadow_names[(h.id, j)]
+                        for j in range(len(h.accs))
+                        if h.shadows[j] is not None
+                    }
+                    h_used |= set(h_shadows.values())
+                    elem_base = h.x_name if h.x_name.isidentifier() else "x"
+                    h_params = {
+                        LOOP_ELEM: sanitize(elem_base, h_used),
+                        LOOP_REST: sanitize("rest", h_used),
+                        LOOP_SRC: sanitize("xs", h_used),
+                    }
+                    for c, _ in h.caps:
+                        h_params[LOOP_CAP + c] = sanitize(c, h_used)
+                    for a in h.accs:
+                        h_params[LOOP_ACC + a] = sanitize(a, h_used)
+                    chunks.append(
+                        renderer.render_list_loop_helper(
+                            h, loop_names[h.id], loop_spec_names[h.id],
+                            h_shadows, h_params,
+                        )
+                    )
+                    continue
                 h_params = {LOOP_FUEL: sanitize("f", h_used)}
                 for c, _ in h.caps:
                     h_params[LOOP_CAP + c] = sanitize(c, h_used)

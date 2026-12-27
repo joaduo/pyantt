@@ -31,7 +31,7 @@ INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", 
 FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
 CONTRACT_CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
 
-_ANNOTATION_WHAT = "`int`, `float`, `bool`, `tuple[T, …]` or `Optional[T]`/`T | None`"
+_ANNOTATION_WHAT = "`int`, `float`, `bool`, `tuple[T, …]`, `list[T]` or `Optional[T]`/`T | None`"
 
 
 def is_none_literal(node: ast.expr) -> bool:
@@ -48,9 +48,9 @@ def _union_parts(node: ast.expr) -> list[ast.expr]:
 def annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
     """Parse a parameter/return/variable annotation into a `Ty`.
 
-    Scalar names, `tuple[T1, T2, …]` (arity ≥ 2), `Optional[T]` and
-    `T | None` are supported; `None`, `list[…]` (Stage 6), bare unions and
-    `tuple[…, …]` ellipses are rejected.
+    Scalar names, `tuple[T1, T2, …]` (arity ≥ 2), `list[T]`, `Optional[T]`
+    and `T | None` are supported; `None`, bare unions and `tuple[…, …]`
+    ellipses are rejected.
     """
     if node is None:
         raise PyanttError(
@@ -61,6 +61,11 @@ def annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
         ty = {"int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT}.get(node.id)
         if ty is not None:
             return ty
+        if node.id in ("list", "List"):
+            raise PyanttError(
+                f"bare `list` for {what} needs an element type — write `list[T]`",
+                loc,
+            )
         raise PyanttError(
             f"unsupported type `{node.id}` for {what}: only {_ANNOTATION_WHAT} are supported",
             loc,
@@ -82,11 +87,13 @@ def annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
         raise PyanttError(f"unsupported annotation for {what}: only {_ANNOTATION_WHAT} are supported", loc)
     if isinstance(node, ast.Subscript):
         base = node.value
-        if isinstance(base, ast.Name) and base.id == "list":
-            raise PyanttError(
-                "`list[…]` is not supported yet — lists land in roadmap Stage 6",
-                loc,
+        if isinstance(base, ast.Name) and base.id in ("list", "List"):
+            list_elts = (
+                node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
             )
+            if len(list_elts) != 1:
+                raise PyanttError("`list` takes exactly one type argument", loc)
+            return Ty.list(annotation_ty(list_elts[0], what, loc))
         if not isinstance(base, ast.Name) or base.id not in ("tuple", "Optional", "Tuple"):
             raise PyanttError(
                 f"unsupported annotation for {what}: only {_ANNOTATION_WHAT} are supported",
@@ -215,7 +222,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         children = []
         for elt in node.elts:
             child = _translate(elt, ctx)
-            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION):
+            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST):
                 raise PyanttError(
                     "tuple elements must be values, not propositions",
                     Loc.from_node(elt),
@@ -223,12 +230,47 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
             children.append(child)
         return Expr.tuple(tuple(children), loc=loc)
 
+    if isinstance(node, ast.List):
+        children = []
+        for elt in node.elts:
+            child = _translate(elt, ctx)
+            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST):
+                raise PyanttError(
+                    "list elements must be values, not propositions",
+                    Loc.from_node(elt),
+                )
+            children.append(child)
+        first = children[0] if children else None
+        for c in children[1:]:
+            if not tys_compatible(first.ty, c.ty):
+                raise PyanttError("list elements must have the same type", loc)
+        return Expr.list(tuple(children), loc=loc)
+
     if isinstance(node, ast.Subscript):
         inner = _translate(node.value, ctx)
+        if inner.ty is not None and inner.ty.kind == "list":
+            if isinstance(node.slice, ast.Slice):
+                raise PyanttError("list slicing is not supported", loc)
+            idx = _translate(node.slice, ctx)
+            if idx.sort is not Sort.INT:
+                raise PyanttError(
+                    "list indices in contracts must be int", Loc.from_node(node.slice)
+                )
+            if idx.kind == "const" and isinstance(idx.value, int) and idx.value < 0:
+                raise PyanttError(
+                    "negative list indices are not supported "
+                    "(`xs[i]` is `get_elem? xs (up i)` — `up` clamps at 0)",
+                    Loc.from_node(node.slice),
+                )
+            elem = inner.ty.args[0] if inner.ty.args else None
+            return Expr(
+                "getelem", Sort.OPTION, children=(inner, idx), loc=loc,
+                ty=Ty.option(elem),
+            )
         if inner.ty is None or inner.ty.kind != "tuple":
             raise PyanttError(
-                "subscripts in contracts are only supported on tuple-typed values "
-                "(e.g. `pr.var.result[0]`)",
+                "subscripts in contracts are only supported on tuple-typed and "
+                "list-typed values (e.g. `pr.var.result[0]`, `pr.var.xs[i]`)",
                 Loc.from_node(node.value),
             )
         return Expr.proj(inner, tuple_index(node.slice, inner.ty, loc), loc=loc)
@@ -435,7 +477,7 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
 
 
 def _translate_pr_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
-    if attr in ("old", "all", "any", "some", "is_some", "is_none"):
+    if attr in ("old", "all", "any", "some", "is_some", "is_none", "len"):
         raise PyanttError(f"`pr.{attr}` must be called: `pr.{attr}(...)`", loc)
     if attr in ("requires", "ensures"):
         raise PyanttError(
@@ -449,7 +491,7 @@ def _translate_pr_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
         return Expr.none(loc=loc)
     raise PyanttError(
         f"unknown contract symbol `pr.{attr}`; expected `var`, `old`, `all`, `any`, "
-        "`some`, `is_some`, `is_none`, `none`, `requires` or `ensures` — "
+        "`some`, `is_some`, `is_none`, `none`, `len`, `requires` or `ensures` — "
         "parameters live under `pr.var`",
         loc,
     )
@@ -486,7 +528,8 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
     if not (isinstance(func, ast.Attribute) and _is_pr(func.value, ctx)):
         raise PyanttError(
             "only `pr.old(...)`, `pr.all(...)`, `pr.any(...)`, `pr.some(...)`, "
-            "`pr.is_some(...)` and `pr.is_none(...)` calls are supported in contracts",
+            "`pr.is_some(...)`, `pr.is_none(...)` and `pr.len(...)` calls are "
+            "supported in contracts",
             loc,
         )
     kind = func.attr
@@ -494,6 +537,15 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
         raise PyanttError(
             f"`pr.{kind}(...)` is only valid as a `@pyantt.contract` argument", loc
         )
+    if kind == "len":
+        if len(node.args) != 1 or node.keywords:
+            raise PyanttError("`pr.len` takes exactly one argument", loc)
+        inner = _translate(node.args[0], ctx)
+        if inner.ty is not None and inner.ty.kind == "tuple":
+            return Expr.const(len(inner.ty.args), loc=loc)
+        if inner.sort is not Sort.LIST:
+            raise PyanttError("`pr.len` requires a list (or tuple) operand", loc)
+        return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
     if kind == "some":
         if len(node.args) != 1 or node.keywords:
             raise PyanttError("`pr.some` takes exactly one argument", loc)
@@ -564,6 +616,13 @@ def _translate_compare(node: ast.Compare, ctx: ContractContext) -> Expr:
                 "`None` can only be compared with `is`, `==` or `!=`", loc
             )
         left, right = promote_pair(terms[i], terms[i + 1], loc)
+        # `xs[i] == v`: one Option side, one plain side — wrap the plain
+        # side in `some` so the equation reads `get_elem? xs i ≡ some v`.
+        if op in ("==", "!=") and (left.sort is Sort.OPTION) != (right.sort is Sort.OPTION):
+            if left.sort is Sort.OPTION:
+                right = Expr.some(right, loc=right.loc)
+            else:
+                left = Expr.some(left, loc=left.loc)
         sort = _operand_sort(left, right, loc)
         if not tys_compatible(left.ty, right.ty):
             raise PyanttError(

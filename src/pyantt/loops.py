@@ -30,7 +30,19 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from .errors import Loc, PyanttError
-from .ir import LOOP_ACC, LOOP_CAP, LOOP_FUEL, Expr, LoopHelper, Sort, Ty
+from .ir import (
+    LOOP_ACC,
+    LOOP_CAP,
+    LOOP_ELEM,
+    LOOP_FUEL,
+    Expr,
+    ListLoopHelper,
+    LoopHelper,
+    Sort,
+    Ty,
+    dead_expr,
+    ty_of_sort,
+)
 
 _STAGE1 = "needs a manual proof (Stage 1) or a later roadmap stage"
 
@@ -155,13 +167,13 @@ def _form_mul(f: _Form, g: _Form, loc: Loc | None) -> _Form:
     raise PyanttError(f"nonlinear update inside `for`: the update is not affine — {_STAGE1}", loc)
 
 
-def _cap_var(name: str, sort: Sort) -> Expr:
-    return Expr("var", sort, value=LOOP_CAP + name)
+def _cap_var(name: str, e: Expr) -> Expr:
+    return Expr("var", e.sort, value=LOOP_CAP + name, ty=e.ty or ty_of_sort(e.sort))
 
 
-def _cap_names(e: Expr, out: set[tuple[str, Sort]]) -> None:
+def _cap_names(e: Expr, out: set[tuple[str, Ty]]) -> None:
     if e.kind == "var" and isinstance(e.value, str) and e.value.startswith(LOOP_CAP):
-        out.add((e.value[len(LOOP_CAP):], e.sort))
+        out.add((e.value[len(LOOP_CAP):], e.ty))
     for c in e.children:
         _cap_names(c, out)
 
@@ -238,23 +250,26 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
     rest of the body). `env` is the pre-loop environment (python name → Expr).
     """
     loc = Loc.from_node(stmt)
-    if not isinstance(stmt.target, ast.Name):
-        raise PyanttError(
-            "`for` loop target must be a plain name — tuple/subscript targets are not supported",
-            Loc.from_node(stmt.target),
-        )
-    i_name = stmt.target.id
     if stmt.orelse:
         raise PyanttError(
             "`for … else` is not supported — " + _STAGE1, Loc.from_node(stmt.orelse[0])
         )
     it = stmt.iter
     if not (isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range"):
+        source = compiler._value(it, env)
+        if source.sort is Sort.LIST:
+            return analyze_list_for(compiler, stmt, source, env)
         raise PyanttError(
-            "`for` is only supported over `range(…)` — iterating containers/other "
-            "iterables comes in a later stage",
+            "`for` is only supported over `range(…)` and `list[…]` values "
+            f"(got {source.ty.value if source.ty else source.sort.value})",
             Loc.from_node(it),
         )
+    if not isinstance(stmt.target, ast.Name):
+        raise PyanttError(
+            "`for` loop target must be a plain name — tuple/subscript targets are not supported",
+            Loc.from_node(stmt.target),
+        )
+    i_name = stmt.target.id
     if it.keywords or any(isinstance(a, ast.Starred) for a in it.args):
         raise PyanttError("`range` takes positional arguments only", Loc.from_node(it))
     if not 1 <= len(it.args) <= 3:
@@ -296,7 +311,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
 
     # -- symbolic execution over affine forms ------------------------------
     cap_env = {
-        name: _cap_var(name, e.sort)
+        name: _cap_var(name, e)
         for name, e in env.items()
         if name not in assigned and name != i_name
     }
@@ -465,10 +480,15 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
     if helper_accs:
         accs = tuple(n for n, _ in helper_accs)
         deltas = tuple(d for _, d in helper_accs)
-        cap_set: set[tuple[str, Sort]] = set()
+        cap_set: set[tuple[str, Ty]] = set()
         for d in deltas:
             _cap_names(d, cap_set)
         caps = tuple(sorted(cap_set))
+        for cname, cty in caps:
+            if cty is None:
+                raise PyanttError(
+                    f"cannot determine the type of captured variable `{cname}`", loc
+                )
         helper = LoopHelper(
             id=f"{compiler.self_name}#loop{len(compiler.loop_helpers) + 1}",
             owner=compiler.self_name,
@@ -615,3 +635,401 @@ def _eval(
                 Loc.from_node(sub),
             )
     return _Form(res=compiler._value_in(node, cap_env))
+
+
+# -- `for x in xs` (list spine recursion) ---------------------------------
+
+
+def _binder_names(e: Expr, out: set[str]) -> None:
+    """All `var` values of a residual (`cap:`/`acc:`/`elem` keys)."""
+    if e.kind == "var":
+        out.add(str(e.value))
+    for c in e.children:
+        _binder_names(c, out)
+
+
+def _spine_terms(e: Expr, acc_sort: Sort) -> list[tuple[int, Expr]]:
+    """Flatten `t₁ ⊕ t₂ ⊕ …` into `(sign, term)` pairs — `+`/`-` for ints
+    (sign ±1), `++` for lists (append is non-commutative: sign is +1 and
+    the ORDER of the terms is the concatenation order)."""
+    if acc_sort is Sort.INT:
+        if e.kind == "binop" and e.value == "+":
+            return _spine_terms(e.children[0], acc_sort) + _spine_terms(e.children[1], acc_sort)
+        if e.kind == "binop" and e.value == "-":
+            return _spine_terms(e.children[0], acc_sort) + [
+                (-s, t) for s, t in _spine_terms(e.children[1], acc_sort)
+            ]
+        return [(1, e)]
+    if e.kind == "append":
+        return _spine_terms(e.children[0], acc_sort) + _spine_terms(e.children[1], acc_sort)
+    return [(1, e)]
+
+
+def _fold_terms(terms: list[tuple[int, Expr]], sort: Sort, loc: Loc) -> Expr:
+    """Recombine a signed spine — `pos - neg` for ints, `d₁ ++ d₂ …` for lists."""
+    if sort is Sort.LIST:
+        acc = terms[0][1]
+        for _, t in terms[1:]:
+            acc = Expr("append", Sort.LIST, children=(acc, t), loc=loc, ty=acc.ty)
+        return acc
+    pos = [t for s, t in terms if s > 0]
+    neg = [t for s, t in terms if s < 0]
+    ps = pos[0] if pos else Expr.const(0, loc=loc)
+    for t in pos[1:]:
+        ps = Expr("binop", Sort.INT, value="+", children=(ps, t), loc=loc, ty=Ty.INT)
+    if not neg:
+        return ps
+    ns = neg[0]
+    for t in neg[1:]:
+        ns = Expr("binop", Sort.INT, value="+", children=(ns, t), loc=loc, ty=Ty.INT)
+    return Expr("binop", Sort.INT, value="-", children=(ps, ns), loc=loc, ty=Ty.INT)
+
+
+def _is_elem_singleton(d: Expr) -> bool:
+    """`[x]`-shaped delta: a one-element list literal of the loop var —
+    its shadow is the identity, so the helper spec states `a ++ xs`
+    directly (no `E` decl)."""
+    return (
+        d.kind == "list"
+        and len(d.children) == 1
+        and d.children[0].kind == "var"
+        and d.children[0].value == LOOP_ELEM
+    )
+
+
+def analyze_list_for(
+    compiler, stmt: ast.For, source: Expr, env: dict[str, Expr]
+) -> LoopOutcome:
+    """Analyze `for x in xs` where `source` (xs) is a `list[T]` Expr.
+
+    Accumulators (`a = a ± d`, `a = a ++ d`, with `d` free of loop-carried
+    variables) ride a spine-recursive helper `L : List T → caps → accs →
+    accs` whose spec is `L xs c a ≡ a ⊕ Ψ_j` per acc — `Ψ` is a shadow
+    function `E_j` for element-dependent deltas, the closed form
+    `of_nat (length xs) · d_j` for element-free int deltas, and the
+    source itself for `a += [x]` (the delta is the identity).
+    Recomputed variables (`v = e(x, caps, accs)`, no self-reference) get a
+    `cond`-guarded closed form: `e` at the last element (`get_or xs
+    (length xs - 1)`) and the accumulators' penultimate values
+    (`E_j (take (length xs - 1) xs)` — i.e. summed over `init xs`).
+    """
+    loc = Loc.from_node(stmt)
+    if source.ty is None or source.ty.kind != "list" or not source.ty.args:
+        raise PyanttError(
+            "cannot determine the element type of the iterated list — "
+            "annotate the source (`for x in (xs : list[int])` needs a "
+            "fully-known `list[T]`)",
+            Loc.from_node(stmt.iter),
+        )
+    elem_ty = source.ty.args[0]
+    _scan_body(stmt.body)
+    assigned = _assigned_names(stmt.body)
+
+    # loop target: `x` or `a, b` (tuple unpack of a tuple element)
+    target = stmt.target
+    if isinstance(target, ast.Name):
+        x_names = (target.id,)
+    elif isinstance(target, (ast.Tuple, ast.List)) and all(
+        isinstance(elt, ast.Name) for elt in target.elts
+    ):
+        x_names = tuple(elt.id for elt in target.elts)  # type: ignore[union-attr]
+        if len(set(x_names)) != len(x_names):
+            raise PyanttError("duplicate names in the `for` target", Loc.from_node(target))
+        if elem_ty.kind != "tuple" or len(elem_ty.args) != len(x_names):
+            raise PyanttError(
+                f"cannot unpack `{x_names}` — the element type is {elem_ty.value}",
+                Loc.from_node(target),
+            )
+    else:
+        raise PyanttError(
+            "`for` loop target must be a plain name or a tuple of names "
+            "(matching the element type)",
+            Loc.from_node(target),
+        )
+    x_name = ", ".join(x_names)
+    for n in x_names:
+        if n in assigned:
+            raise PyanttError(
+                f"assignment to the loop variable `{n}` is not supported", loc
+            )
+
+    # residual env: unassigned names -> `cap:` vars, loop var -> `elem`,
+    # each assigned var -> its current residual (init `acc:<name>`).
+    elem_var = Expr("var", elem_ty.sort, value=LOOP_ELEM, ty=elem_ty)
+    iter_env: dict[str, Expr] = {
+        name: _cap_var(name, e)
+        for name, e in env.items()
+        if name not in assigned and name not in x_names
+    }
+    for j, n in enumerate(x_names):
+        iter_env[n] = elem_var if len(x_names) == 1 else Expr.proj(elem_var, j)
+    residuals: dict[str, Expr] = {}
+    for name in sorted(assigned):
+        if name in env:
+            iter_env[name] = Expr(
+                "var", env[name].sort, value=LOOP_ACC + name, ty=env[name].ty
+            )
+
+    for st in stmt.body:
+        if isinstance(st, ast.Assign):
+            if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
+                raise PyanttError(
+                    "only assignment to a plain name is supported inside `for`",
+                    Loc.from_node(st.targets[0] if st.targets else st),
+                )
+            residuals[st.targets[0].id] = compiler._value_in(st.value, iter_env)
+            iter_env[st.targets[0].id] = residuals[st.targets[0].id]
+        elif isinstance(st, ast.AnnAssign):
+            if not isinstance(st.target, ast.Name) or st.value is None:
+                raise PyanttError(
+                    "only assignment to a plain name is supported inside `for`",
+                    Loc.from_node(st),
+                )
+            residuals[st.target.id] = compiler._value_in(st.value, iter_env)
+            iter_env[st.target.id] = residuals[st.target.id]
+        elif isinstance(st, ast.AugAssign):
+            if not isinstance(st.target, ast.Name):
+                raise PyanttError(
+                    "only assignment to a plain name is supported inside `for`",
+                    Loc.from_node(st),
+                )
+            name = st.target.id
+            if name not in residuals and name not in iter_env:
+                raise PyanttError(
+                    f"`{name}` is not bound before the loop's augmented "
+                    "assignment — accumulators must be initialized before `for`",
+                    Loc.from_node(st),
+                )
+            combined = ast.BinOp(
+                left=ast.Name(id=name, ctx=ast.Load()), op=st.op, right=st.value
+            )
+            residuals[name] = compiler._value_in(ast.copy_location(combined, st), iter_env)
+            iter_env[name] = residuals[name]
+        elif isinstance(st, (ast.If, ast.Pass)):
+            continue  # pure `if`s (no assignments — checked by _scan_body) are no-ops
+        elif (
+            isinstance(st, ast.Expr)
+            and isinstance(st.value, ast.Constant)
+            and isinstance(st.value.value, str)
+        ):
+            continue
+        else:
+            raise PyanttError(
+                f"unsupported statement inside `for`: {type(st).__name__}",
+                Loc.from_node(st),
+            )
+
+    # -- classify assigned vars ---------------------------------------------
+    acc_rows: list[tuple[str, str, Expr, Ty]] = []  # (name, op, delta, acc_ty)
+    recomputed: list[str] = []
+    fresh: list[str] = []
+
+    for name in sorted(assigned):
+        if name not in env:
+            fresh.append(name)
+            continue
+        r = residuals[name]
+        if r.kind == "var" and r.value == LOOP_ACC + name:
+            continue  # effectively unchanged (e.g. `x = x`)
+        acc_ty = env[name].ty
+        if acc_ty is None or acc_ty.kind not in ("int", "list"):
+            raise PyanttError(
+                f"loop variable `{name}` must be int or list — {acc_ty.value if acc_ty else '?'} "
+                "accumulators are not supported in `for x in xs`",
+                loc,
+            )
+        terms = _spine_terms(r, acc_ty.sort)
+        acc_key = LOOP_ACC + name
+        hits = [i for i, (s, t) in enumerate(terms) if t.kind == "var" and t.value == acc_key]
+        if not hits:
+            names: set[str] = set()
+            _binder_names(r, names)
+            if acc_key in names:
+                raise PyanttError(
+                    f"loop accumulator `{name}`'s update is not affine — "
+                    f"it must have the shape `{name} = {name} ± <delta>` — {_STAGE1}",
+                    loc,
+                )
+            recomputed.append(name)
+            continue
+        if len(hits) > 1 or terms[hits[0]][0] != 1:
+            raise PyanttError(
+                f"nonlinear accumulator `{name}` (e.g. `{name} *= k`) — {_STAGE1}",
+                loc,
+            )
+        if acc_ty.kind == "list" and hits[0] != 0:
+            raise PyanttError(
+                f"`{name}` accumulates by prepending — only `+=`/`= {name} + …` "
+                "(append) is supported for lists",
+                loc,
+            )
+        delta_terms = [(s, t) for i, (s, t) in enumerate(terms) if i != hits[0]]
+        if acc_ty.kind == "list" and any(s != 1 for s, _ in delta_terms):
+            raise PyanttError(f"nonlinear accumulator `{name}` — {_STAGE1}", loc)
+        d_names: set[str] = set()
+        for _, t in delta_terms:
+            _binder_names(t, d_names)
+        others = [n for n in d_names if n.startswith(LOOP_ACC)]
+        if others:
+            raise PyanttError(
+                f"accumulator `{name}` reads another loop-carried variable "
+                f"(coupled updates are not supported) — {_STAGE1}",
+                loc,
+            )
+        delta = _fold_terms(delta_terms, acc_ty.sort, loc)
+        if acc_ty.kind == "list":
+            op = "++"
+            if not acc_ty.args:
+                # `out = []` left the element type unknown — take it
+                # from the appended delta.
+                if delta.ty is not None and delta.ty.kind == "list" and delta.ty.args:
+                    acc_ty = delta.ty
+                else:
+                    raise PyanttError(
+                        f"cannot infer the element type of list accumulator "
+                        f"`{name}` — annotate it (`{name}: list[T] = []`)",
+                        loc,
+                    )
+        elif any(sg < 0 for sg, _ in delta_terms) and not any(
+            sg > 0 for sg, _ in delta_terms
+        ):
+            op, delta = "-", _fold_terms(
+                [(-s, t) for s, t in delta_terms], acc_ty.sort, loc
+            )
+        else:
+            op = "+"
+        acc_rows.append((name, op, delta, acc_ty))
+
+    entries: dict[str, Expr] = {}
+    cap_set: set[tuple[str, Ty]] = set()
+    for _, _, d, _ in acc_rows:
+        _cap_names(d, cap_set)
+    for name in recomputed:
+        _cap_names(residuals[name], cap_set)
+    caps = tuple(sorted(cap_set))
+    for cname, cty in caps:
+        if cty is None:
+            raise PyanttError(
+                f"cannot determine the type of captured variable `{cname}`", loc
+            )
+
+    helper: ListLoopHelper | None = None
+    if acc_rows:
+        accs = tuple(n for n, _, _, _ in acc_rows)
+        acc_ops = tuple(op for _, op, _, _ in acc_rows)
+        acc_tys = tuple(ty for _, _, _, ty in acc_rows)
+        deltas = tuple(d for _, _, d, _ in acc_rows)
+        shadows: list[Expr | None] = []
+        for n, op, d, _ in acc_rows:
+            d_names: set[str] = set()
+            _binder_names(d, d_names)
+            if op == "++" and _is_elem_singleton(d):
+                shadows.append(None)  # spec uses the source itself (`a ++ xs`)
+            elif op == "++" or LOOP_ELEM in d_names:
+                shadows.append(d)
+            else:
+                shadows.append(None)  # element-free int delta: `of_nat len · d`
+        helper = ListLoopHelper(
+            id=f"{compiler.self_name}#loop{len(compiler.loop_helpers) + 1}",
+            owner=compiler.self_name,
+            index=len(compiler.loop_helpers) + 1,
+            x_name=x_name,
+            source=source,
+            elem_ty=elem_ty,
+            caps=caps,
+            accs=accs,
+            acc_tys=acc_tys,
+            acc_ops=acc_ops,
+            deltas=deltas,
+            shadows=tuple(shadows),
+            loc=loc,
+        )
+        ret_ty = acc_tys[0] if len(accs) == 1 else Ty.tuple(*acc_tys)
+        loopcall = Expr(
+            "loopcall", ret_ty.sort,
+            children=(source, *(env[c] for c, _ in caps), *(env[a] for a in accs)),
+            value=helper.id, loc=loc, ty=ret_ty,
+        )
+        for j, name in enumerate(accs):
+            entries[name] = (
+                loopcall if len(accs) == 1 else Expr.proj(loopcall, j, loc=loc)
+            )
+
+    # recomputed vars: `cond (len xs ≡ 0) v_pre e[elem ↦ last, acc ↦ penult]`
+    if recomputed:
+        len_src = Expr("len", Sort.INT, children=(source,), loc=loc, ty=Ty.INT)
+        last_idx = Expr(
+            "binop", Sort.INT, value="-",
+            children=(len_src, Expr.const(1, loc=loc)), loc=loc, ty=Ty.INT,
+        )
+        last = Expr(
+            "getor", elem_ty.sort,
+            children=(source, last_idx, dead_expr(elem_ty)), loc=loc, ty=elem_ty,
+        )
+        penult_src = Expr(
+            "take", Sort.LIST, children=(source, last_idx), loc=loc, ty=source.ty,
+        )
+        penult: dict[str, Expr] = {}
+        if acc_rows and helper is not None:
+            for j, (name, op, d, _) in enumerate(acc_rows):
+                base = env[name]
+                if helper.shadows[j] is not None:
+                    e_app = Expr(
+                        "shadowcall", helper.acc_tys[j].sort,
+                        value=(helper.id, j),
+                        children=(penult_src, *(env[c] for c, _ in caps)),
+                        loc=loc, ty=helper.acc_tys[j],
+                    )
+                    penult[name] = Expr(
+                        "append" if op == "++" else "binop",
+                        base.sort,
+                        value=None if op == "++" else op,
+                        children=(base, e_app), loc=loc, ty=base.ty,
+                    )
+                elif op == "++":  # `[x]`-singleton delta: penult = a ++ init xs
+                    penult[name] = Expr(
+                        "append", Sort.LIST, children=(base, penult_src),
+                        loc=loc, ty=base.ty,
+                    )
+                else:  # const int delta: a ± (len - 1) · d
+                    coef = Expr(
+                        "binop", Sort.INT, value="*",
+                        children=(last_idx, _subst_caps(d, env)), loc=loc, ty=Ty.INT,
+                    )
+                    penult[name] = Expr(
+                        "binop", Sort.INT, value=op, children=(base, coef),
+                        loc=loc, ty=Ty.INT,
+                    )
+        test = Expr(
+            "cmp", Sort.BOOL, value="==",
+            children=(len_src, Expr.const(0, loc=loc)), loc=loc, ty=Ty.BOOL,
+        )
+
+        def subst_recomputed(e: Expr) -> Expr:
+            if e.kind == "var":
+                v = str(e.value)
+                if v == LOOP_ELEM:
+                    return last
+                if v.startswith(LOOP_CAP):
+                    return env[v[len(LOOP_CAP):]]
+                if v.startswith(LOOP_ACC):
+                    return penult[v[len(LOOP_ACC):]]
+            if e.children:
+                return dataclasses.replace(
+                    e, children=tuple(subst_recomputed(c) for c in e.children)
+                )
+            return e
+
+        for name in recomputed:
+            e_last = subst_recomputed(residuals[name])
+            entries[name] = Expr(
+                "ite", env[name].sort, children=(test, env[name], e_last),
+                loc=loc, ty=env[name].ty,
+            )
+
+    return LoopOutcome(
+        helper=helper,
+        entries=entries,
+        scoped=x_names,
+        fresh=tuple(sorted(fresh)),
+    )

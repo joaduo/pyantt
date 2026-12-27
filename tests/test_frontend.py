@@ -931,7 +931,7 @@ def f(x: int) -> int:
 
 
 def test_call_builtin_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="unknown function `len`"):
+    with pytest.raises(PyanttError, match="`len` requires a list"):
         parse_file(write(tmp_path, """
 import pyantt as pr
 
@@ -1151,7 +1151,7 @@ import pyantt as pr
 @pr.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
-    for x in [1, 2, 3]:
+    for x in n:
         s += 1
     return s
 """))
@@ -1453,7 +1453,7 @@ def f(t: tuple[tuple[int, int], bool]) -> int:
 
 def test_bad_annotations_rejected(tmp_path):
     for ann, msg in [
-        ("list[int]", "Stage 6"),
+        ("list", "bare `list`"),
         ("int | str", "unions other than"),
         ("tuple[int, ...]", "ellipsis"),
         ("Optional", "unsupported type `Optional`"),
@@ -1725,7 +1725,7 @@ def f(x: int) -> int:
 
 
 def test_body_eq_on_tuples_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="== / != on tuples and Optionals"):
+    with pytest.raises(PyanttError, match="== / != on tuples, Optionals and lists"):
         parse_file(write(tmp_path, """
 import pyantt as pr
 
@@ -1738,7 +1738,7 @@ def f(a: tuple[int, int], b: tuple[int, int]) -> int:
 
 
 def test_body_option_eq_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="== / != on tuples and Optionals"):
+    with pytest.raises(PyanttError, match="== / != on tuples, Optionals and lists"):
         parse_file(write(tmp_path, """
 import pyantt as pr
 
