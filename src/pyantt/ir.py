@@ -1,4 +1,4 @@
-"""PyRattle's verification IR.
+"""PyAnTT's verification IR.
 
 An explicit intermediate representation, independent of both Python's `ast`
 and AnTT's surface syntax. Expressions are tagged nodes carrying a *sort*:

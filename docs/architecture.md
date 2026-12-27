@@ -1,4 +1,4 @@
-# PyRattle research report: AnTT integration
+# PyAnTT research report: AnTT integration
 
 Date: 2026-12-23. Researched against `github.com/anthropics/rattle` @ main
 (cloned to a scratch dir; AnTT built from source with `cargo build --release -p antt`).
@@ -26,7 +26,7 @@ Conclusion: the simplest supported end-to-end integration is **generate
 
 ## 2. Rattle's contract-to-proof-obligation pipeline
 
-Rattle is far larger than PyRattle's scope: contracts are AnTT expressions
+Rattle is far larger than PyAnTT's scope: contracts are AnTT expressions
 (`requires`/`ensures`/`partial`/`total`/effect rows) over a dependently-typed
 program logic (`rattle/logic/`: `assertions`, `triples`, `ownership`, `specs`,
 `semantics`, `contracts`, `checker`, ...). Function contracts are lifted into
@@ -35,11 +35,11 @@ separation logic with lifetimes, borrows, invariants, effects and a verified
 compiler backend.
 
 Reusing Rattle's program logic independently of its frontend is **not
-feasible** for PyRattle: it is inseparable from MIR, the borrow checker, the
+feasible** for PyAnTT: it is inseparable from MIR, the borrow checker, the
 semantic trees, and hundreds of thousands of lines of AnTT libraries. There is
 no public "check this contract against this body" API.
 
-**Decision:** PyRattle implements a *small Python-specific* verification
+**Decision:** PyAnTT implements a *small Python-specific* verification
 path: pure functions over `int`/`bool` are compiled to AnTT definitions, and
 each contract becomes one AnTT theorem
 `(params) → requires → ensures[result := f params]`, discharged by AnTT's
@@ -71,7 +71,7 @@ checked by AnTT — without duplicating AnTT's kernel or Rattle's logic.
 - `native-extensions: ["nat"]` is required for `Prim.Native.Nat`, integer
   literals behind `of_nat`, and the `omega`/`grind` tactics.
 
-## 4. Recommended PyRattle architecture
+## 4. Recommended PyAnTT architecture
 
 ```
 foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
@@ -83,8 +83,8 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
 ```
 
 - **frontend** (`ast` only, never imports the module): finds
-  `@pyrattle.contract(...)` (any import alias of `pyrattle`, or
-  `from pyrattle import contract`), extracts signatures (params `int`/`bool`,
+  `@pyantt.contract(...)` (any import alias of `pyantt`, or
+  `from pyantt import contract`), extracts signatures (params `int`/`bool`,
   return type), contract ASTs, and compiles bodies (assignments, `return`,
   `if`/`elif`/`else` with Python-faithful env merging, `pass`) into IR terms.
   Everything else is rejected with source locations.
@@ -95,13 +95,13 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
 - **backend**: renders IR to `.antt` (one module per Python file + `Lib.antt`),
   computes needed `from … use …` lines, emits `omega (linear[, division])`
   proofs where the goal is linear-arithmetic and a `?proof` hole otherwise.
-- **runtime shim** (`pyrattle/__init__.py`): a real `contract` decorator and
-  a `_Symbol` type so `import pyrattle as pr` modules remain importable —
+- **runtime shim** (`pyantt/__init__.py`): a real `contract` decorator and
+  a `_Symbol` type so `import pyantt as pr` modules remain importable —
   contracts are still never evaluated by the checker.
 
 ## 5. Smallest feasible end-to-end implementation
 
-`pyrattle check examples/increment.py` → generates the project → runs
+`pyantt check examples/increment.py` → generates the project → runs
 `antt check` → exit status + AnTT diagnostics. CLI via Typer; packaging via
 `uv` (`uv_build`).
 

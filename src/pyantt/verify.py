@@ -10,14 +10,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import backend
-from .errors import PyrattleError
+from .errors import PyanttError
 from .frontend import parse_file
 from .ir import Function
 
 
 def _bundled_dir() -> Path:
     """Where a bundled antt `lib/` + `bin/antt` may live."""
-    return Path.home() / ".local" / "share" / "pyrattle"
+    return Path.home() / ".local" / "share" / "pyantt"
 
 
 def resolve_antt_home(explicit: str | None = None) -> Path:
@@ -29,7 +29,7 @@ def resolve_antt_home(explicit: str | None = None) -> Path:
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit).expanduser())
-    for var in ("PYRATTLE_ANTT_HOME", "ANTT_HOME"):
+    for var in ("PYANTT_ANTT_HOME", "ANTT_HOME"):
         if os.environ.get(var):
             candidates.append(Path(os.environ[var]).expanduser())
     for cand in candidates:
@@ -42,7 +42,7 @@ def resolve_antt_home(explicit: str | None = None) -> Path:
     bundled = _bundled_dir()
     if (bundled / "lib" / "antt-project.json").is_file():
         return bundled
-    raise PyrattleError(
+    raise PyanttError(
         "cannot locate the AnTT libraries. Pass --antt-home / set ANTT_HOME "
         "to the antt repository root or its lib/ directory "
         "(e.g. a checkout of github.com/anthropics/rattle/antt)."
@@ -54,15 +54,15 @@ def resolve_antt_bin(explicit: str | None = None) -> str:
         p = Path(explicit).expanduser()
         if p.is_file():
             return str(p)
-        raise PyrattleError(f"--antt-bin {explicit} is not a file")
-    for var in ("PYRATTLE_ANTT_BIN", "ANTT_BIN"):
+        raise PyanttError(f"--antt-bin {explicit} is not a file")
+    for var in ("PYANTT_ANTT_BIN", "ANTT_BIN"):
         if os.environ.get(var):
             return os.environ[var]
     found = shutil.which("antt")
     if found:
         return found
     # common case: antt built from a rattle checkout
-    home = os.environ.get("PYRATTLE_ANTT_HOME") or os.environ.get("ANTT_HOME")
+    home = os.environ.get("PYANTT_ANTT_HOME") or os.environ.get("ANTT_HOME")
     if home:
         for cand in (Path(home) / "target" / "release" / "antt", Path(home) / "antt" / "target" / "release" / "antt"):
             if cand.is_file():
@@ -70,7 +70,7 @@ def resolve_antt_bin(explicit: str | None = None) -> str:
     bundled = _bundled_dir() / "bin" / "antt"
     if bundled.is_file():
         return str(bundled)
-    raise PyrattleError(
+    raise PyanttError(
         "cannot find the `antt` binary. Build it (`cargo build --release -p antt` "
         "in the antt crate), put it on PATH, or set ANTT_BIN / --antt-bin."
     )
@@ -135,7 +135,7 @@ def verify(
         result.project_dir = project_dir
         result.kept = True
     else:
-        tmp = tempfile.TemporaryDirectory(prefix="pyrattle-")
+        tmp = tempfile.TemporaryDirectory(prefix="pyantt-")
         project_dir = Path(tmp.name)
         emit_project(functions, project_dir, home)
         result.project_dir = project_dir

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from pyrattle import backend
-from pyrattle.errors import PyrattleError
-from pyrattle.frontend import parse_file
-from pyrattle.ir import Sort
+from pyantt import backend
+from pyantt.errors import PyanttError
+from pyantt.frontend import parse_file
+from pyantt.ir import Sort
 
 
 def write(tmp_path, source: str, name: str = "example.py"):
@@ -18,7 +18,7 @@ def write(tmp_path, source: str, name: str = "example.py"):
 
 def test_simple_contract(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x + 5)
 def increment(x: int) -> int:
@@ -35,8 +35,8 @@ def increment(x: int) -> int:
 
 def test_from_import_contract(tmp_path):
     fns = parse_file(write(tmp_path, """
-from pyrattle import contract
-import pyrattle as pr
+from pyantt import contract
+import pyantt as pr
 
 @contract(ensures=pr.var.result == pr.var.x)
 def ident(x: int) -> int:
@@ -54,9 +54,9 @@ def plain(x: int) -> int:
 
 
 def test_requires_rejects_result(tmp_path):
-    with pytest.raises(PyrattleError, match="result"):
+    with pytest.raises(PyanttError, match="result"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.result >= 0, ensures=True)
 def f(x: int) -> int:
@@ -66,9 +66,9 @@ def f(x: int) -> int:
 
 def test_bare_pr_param_rejected(tmp_path):
     """`pr.x` no longer resolves parameters — they live under `pr.var`."""
-    with pytest.raises(PyrattleError, match="pr.x"):
+    with pytest.raises(PyanttError, match="pr.x"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.x >= 0, ensures=True)
 def f(x: int) -> int:
@@ -77,9 +77,9 @@ def f(x: int) -> int:
 
 
 def test_unknown_pr_symbol(tmp_path):
-    with pytest.raises(PyrattleError, match="pr.bogus"):
+    with pytest.raises(PyanttError, match="pr.bogus"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=pr.bogus > 0)
 def f(x: int) -> int:
@@ -88,9 +88,9 @@ def f(x: int) -> int:
 
 
 def test_unknown_var_symbol(tmp_path):
-    with pytest.raises(PyrattleError, match="bogus"):
+    with pytest.raises(PyanttError, match="bogus"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=pr.var.bogus > 0)
 def f(x: int) -> int:
@@ -99,9 +99,9 @@ def f(x: int) -> int:
 
 
 def test_var_namespace_is_not_a_value(tmp_path):
-    with pytest.raises(PyrattleError, match="namespace"):
+    with pytest.raises(PyanttError, match="namespace"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=pr.var > 0)
 def f(x: int) -> int:
@@ -111,7 +111,7 @@ def f(x: int) -> int:
 
 def test_multiple_clauses(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(
     pr.requires(pr.var.y > 0, pr.var.y < 10),
@@ -130,7 +130,7 @@ def f(x: int, y: int) -> int:
 
 def test_clause_tuple_sugar(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=(pr.var.x >= 0, pr.var.y >= 0), ensures=True)
 def f(x: int, y: int) -> int:
@@ -140,9 +140,9 @@ def f(x: int, y: int) -> int:
 
 
 def test_bare_positional_arg_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="pr.requires"):
+    with pytest.raises(PyanttError, match="pr.requires"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(pr.var.x >= 0, ensures=True)
 def f(x: int) -> int:
@@ -151,9 +151,9 @@ def f(x: int) -> int:
 
 
 def test_empty_clause_call_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="at least one"):
+    with pytest.raises(PyanttError, match="at least one"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(pr.requires(), ensures=True)
 def f(x: int) -> int:
@@ -162,9 +162,9 @@ def f(x: int) -> int:
 
 
 def test_clause_call_inside_expression_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="contract"):
+    with pytest.raises(PyanttError, match="contract"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=pr.ensures(pr.var.result > 0))
 def f(x: int) -> int:
@@ -174,7 +174,7 @@ def f(x: int) -> int:
 
 def test_var_alias(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 v = pr.var
 
@@ -187,9 +187,9 @@ def inc(x: int) -> int:
 
 
 def test_var_alias_must_precede_function(tmp_path):
-    with pytest.raises(PyrattleError, match="v.x"):
+    with pytest.raises(PyanttError, match="v.x"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=v.x >= 0, ensures=True)
 def f(x: int) -> int:
@@ -200,9 +200,9 @@ v = pr.var
 
 
 def test_var_alias_conflicting_name_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="conflicts"):
+    with pytest.raises(PyanttError, match="conflicts"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 pr = pr.var
 
@@ -213,9 +213,9 @@ def f(x: int) -> int:
 
 
 def test_param_named_result_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="result"):
+    with pytest.raises(PyanttError, match="result"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(result: int) -> int:
@@ -226,7 +226,7 @@ def f(result: int) -> int:
 def test_param_named_old_reachable(tmp_path):
     """Combinator names are free for parameters under `pr.var`."""
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.old >= 0, ensures=pr.var.result >= pr.var.old)
 def f(old: int) -> int:
@@ -237,7 +237,7 @@ def f(old: int) -> int:
 
 def test_true_clause_dropped(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(pr.requires(pr.var.x > 0), requires=True, ensures=True)
 def f(x: int) -> int:
@@ -249,9 +249,9 @@ def f(x: int) -> int:
 
 
 def test_unsupported_statement(tmp_path):
-    with pytest.raises(PyrattleError, match="unsupported statement"):
+    with pytest.raises(PyanttError, match="unsupported statement"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: int) -> int:
@@ -262,9 +262,9 @@ def f(x: int) -> int:
 
 
 def test_missing_return(tmp_path):
-    with pytest.raises(PyrattleError, match="missing return"):
+    with pytest.raises(PyanttError, match="missing return"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: int) -> int:
@@ -273,9 +273,9 @@ def f(x: int) -> int:
 
 
 def test_return_type_mismatch(tmp_path):
-    with pytest.raises(PyrattleError, match="return type"):
+    with pytest.raises(PyanttError, match="return type"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: int) -> int:
@@ -285,7 +285,7 @@ def f(x: int) -> int:
 
 def test_bool_contract_and_body(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.x > 0, ensures=pr.var.result)
 def is_pos(x: int) -> bool:
@@ -298,7 +298,7 @@ def is_pos(x: int) -> bool:
 
 def test_if_else_body(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=pr.var.result >= pr.var.x and pr.var.result >= pr.var.y)
 def mx(x: int, y: int) -> int:
@@ -312,7 +312,7 @@ def mx(x: int, y: int) -> int:
 
 def test_pow_literal_exponent(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=pr.var.result == pr.var.x ** 2)
 def sq(x: int) -> int:
@@ -322,9 +322,9 @@ def sq(x: int) -> int:
 
 
 def test_pow_variable_exponent_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="exponent"):
+    with pytest.raises(PyanttError, match="exponent"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: int, y: int) -> int:
@@ -333,9 +333,9 @@ def f(x: int, y: int) -> int:
 
 
 def test_pow_negative_exponent_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="exponent"):
+    with pytest.raises(PyanttError, match="exponent"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: int) -> int:
@@ -344,9 +344,9 @@ def f(x: int) -> int:
 
 
 def test_unsupported_type_annotation(tmp_path):
-    with pytest.raises(PyrattleError, match="only `int` and `bool`"):
+    with pytest.raises(PyanttError, match="only `int` and `bool`"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: str) -> int:
@@ -355,9 +355,9 @@ def f(x: str) -> int:
 
 
 def test_nested_function_rejected(tmp_path):
-    with pytest.raises(PyrattleError, match="module-level"):
+    with pytest.raises(PyanttError, match="module-level"):
         parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 
 def outer(x: int) -> int:
@@ -369,20 +369,20 @@ def outer(x: int) -> int:
 
 
 def test_missing_antt_home_error(monkeypatch, tmp_path):
-    import pyrattle.verify as verify_mod
-    from pyrattle.errors import PyrattleError
+    import pyantt.verify as verify_mod
+    from pyantt.errors import PyanttError
 
     monkeypatch.delenv("ANTT_HOME", raising=False)
-    monkeypatch.delenv("PYRATTLE_ANTT_HOME", raising=False)
+    monkeypatch.delenv("PYANTT_ANTT_HOME", raising=False)
     monkeypatch.setattr(verify_mod, "_bundled_dir", lambda: tmp_path / "nope")
-    with pytest.raises(PyrattleError, match="cannot locate"):
+    with pytest.raises(PyanttError, match="cannot locate"):
         verify_mod.resolve_antt_home()
 
 
 def test_render_smoke(tmp_path):
     """The generated .antt text contains the expected declarations."""
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
 def inc(x: int) -> int:
@@ -399,7 +399,7 @@ def inc(x: int) -> int:
 def test_render_multiple_clauses(tmp_path):
     """Each requires clause gets its own spec binder; ensures conjoin."""
     fns = parse_file(write(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(
     pr.requires(pr.var.x >= 0, pr.var.y >= 0),

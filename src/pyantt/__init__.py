@@ -1,7 +1,7 @@
-"""PyRattle: a small, statically analyzed subset of Python verified through AnTT.
+"""PyAnTT: a small, statically analyzed subset of Python verified through AnTT.
 
 The ``contract`` decorator and the ``pr`` namespace exist so that annotated
-modules remain importable Python. PyRattle itself never executes the analyzed
+modules remain importable Python. PyAnTT itself never executes the analyzed
 module: contracts are read from the AST, and ``pr.x > 0 and ...`` is
 interpreted as a logical formula, not evaluated.
 """
@@ -58,10 +58,10 @@ class _PrModule:
 
 
 def contract(*args: object, **kwargs: object):
-    """Decorator marking a function with a PyRattle contract.
+    """Decorator marking a function with a PyAnTT contract.
 
     At runtime this is a no-op that returns the function unchanged; the real
-    work happens statically in the PyRattle checker, which reads the decorator
+    work happens statically in the PyAnTT checker, which reads the decorator
     arguments from the AST and never calls this function.
     """
     if len(args) == 1 and callable(args[0]) and not kwargs:

@@ -1,4 +1,4 @@
-"""PyRattle error type carrying Python source locations."""
+"""PyAnTT error type carrying Python source locations."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class Loc:
         )
 
 
-class PyrattleError(Exception):
+class PyanttError(Exception):
     """A static error in the analyzed Python source."""
 
     def __init__(self, message: str, loc: Loc | None = None) -> None:

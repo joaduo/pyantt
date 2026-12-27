@@ -1,4 +1,4 @@
-# Rattle features vs. PyRattle: what a translation would take
+# Rattle features vs. PyAnTT: what a translation would take
 
 Companion to [subset.md](subset.md). That document says *what* is
 rejected; this one shows *why*, feature by feature, with real Rattle
@@ -24,7 +24,7 @@ pub fn max(x: u8, y: u8) -> u8
 ```
 
 ```python
-# PyRattle — verifies today
+# PyAnTT — verifies today
 @pr.contract(ensures=pr.var.result >= pr.var.x and pr.var.result >= pr.var.y)
 def max_of(x: int, y: int) -> int:
     if x > y:
@@ -35,7 +35,7 @@ def max_of(x: int, y: int) -> int:
 
 Same shape: pure function, `if`, comparison postcondition. Differences
 already visible: Rattle's `u8` wraps at 255 (specs must reason about
-overflow or use `wrapping_add`); PyRattle's `int` is unbounded `ℤ`, which
+overflow or use `wrapping_add`); PyAnTT's `int` is unbounded `ℤ`, which
 is *closer to Python* and avoids overflow goals entirely.
 
 ## 2. Function calls and composition — ❌ today, 🅷 feasible
@@ -55,7 +55,7 @@ pub fn quad(x: u8) -> u8
 ```
 
 ```python
-# PyRattle — "function calls are not supported"
+# PyAnTT — "function calls are not supported"
 @pr.contract(ensures=pr.var.result == 4 * pr.var.x)
 def quad(x: int) -> int:
     return twice(twice(x))
@@ -103,7 +103,7 @@ fn count_above(readings: &[u32], limit: u32) -> usize
 ```
 
 ```python
-# PyRattle — "unsupported statement: For" / "While"
+# PyAnTT — "unsupported statement: For" / "While"
 def count_above(readings: list[int], limit: int) -> int:
     count = 0
     for x in readings:
@@ -167,7 +167,7 @@ def fact(n: int) -> int:
 ```
 
 Two blockers: calls (§2) and termination. Rattle's answer is `f-size` —
-a separately proved decreasing measure. PyRattle translation:
+a separately proved decreasing measure. PyAnTT translation:
 `@pr.decreases=pr.var.n` could generate a `f-size` obligation
 (`n > 0 → size (n-1) < size n`), discharged by the same tactic for
 linear measures (`n`, `n - k`). Structural recursion on ints is
@@ -184,7 +184,7 @@ one Rattle is *built around*. Rattle never expects full automation:
 fills `proofs/*.antt` until `bazel build` is green.
 
 ```python
-# PyRattle today: true contract, tactic can't close it → hard reject.
+# PyAnTT today: true contract, tactic can't close it → hard reject.
 # There is no way to say "prove this part yourself".
 @pr.contract(
     requires=pr.var.x <= pr.var.y,              # trichotomy case
@@ -195,7 +195,7 @@ def cmp(x: int, y: int) -> int: ...
 
 **Translation sketch — a proof overlay, not holes in generated files:**
 
-1. `pyrattle emit` writes the project as today, but spec declarations
+1. `pyantt emit` writes the project as today, but spec declarations
    whose tactic fails get a *named goal* instead of an anonymous
    rejection:
    ```antt
@@ -203,7 +203,7 @@ def cmp(x: int, y: int) -> int: ...
    ```
    (AnTT's `?name` holes are already a feature — `?proof` was our v0
    fallback.)
-2. `pyrattle check` accepts `--proofs DIR`; files there are *appended*
+2. `pyantt check` accepts `--proofs DIR`; files there are *appended*
    to the generated module namespace (or shadow the hole by name).
    The user writes ordinary AnTT: `cmp_spec x y h = grind (...)` or a
    hand proof.
@@ -212,8 +212,8 @@ def cmp(x: int, y: int) -> int: ...
 
 This single mechanism unblocks loops-with-invariants, recursion
 measures, float lemmas, and every automation gap in §3.2 of subset.md —
-it is the difference between "PyRattle proves what omega+grind can" and
-"PyRattle is a frontend for AnTT with Python syntax". It is also the
+it is the difference between "PyAnTT proves what omega+grind can" and
+"PyAnTT is a frontend for AnTT with Python syntax". It is also the
 most faithful translation of Rattle's own workflow.
 
 ## 6. Floats — ❌ today, 🅷 the hardest gap
@@ -236,7 +236,7 @@ pub fn root(a: f64, b: f64, c: f64) -> Option<f64>
 ```
 
 ```python
-# PyRattle: `float` annotation → "only `int` and `bool` are supported"
+# PyAnTT: `float` annotation → "only `int` and `bool` are supported"
 def root(a: float, b: float, c: float):
     d = b * b - 4.0 * a * c
     if d < 0.0:
@@ -300,13 +300,13 @@ def f(x: int) -> int | None:      # or a dataclass / Enum
 - **Lists `list[int]`**: the big one. Needs `List ℤ`, `length`,
   `get_elem?`, iteration (fold or the §3 recursion), and specs over
   lists — i.e., most of Rattle's `native.List` lemma library. This is
-  what turns PyRattle from a toy into a tool, but it is a multi-stage
+  what turns PyAnTT from a toy into a tool, but it is a multi-stage
   project: types → bodies → contracts → automation.
 
 ## 8. Mutable state — 🅷 mostly N/A by design
 
 Python's `x = e` rebinding is already handled (environments are merged
-through `cond` — SSA-style). What PyRattle cannot express is mutation of
+through `cond` — SSA-style). What PyAnTT cannot express is mutation of
 *shared* structure: `lst.append`, `d[k] = v`, attribute writes. Rattle's
 answer is `&mut` + `now`/`old`/`new` in specs — a heap model. For
 Python that means lists/dicts first (§7); pure-int "mutation" is already
@@ -323,7 +323,7 @@ covered. `nonlocal`/`global` stay rejected.
 | `min`/`max`/`abs` builtins | `native.Int` has `max`/`min`/`abs` | **Cheap win**: map builtins to library names |
 | `range`, `len` | — | `range` only inside the §3 bounded-`for` translation |
 | `print`/IO | `#[unconfined]`, IO contracts | Out of scope — verification-only tool |
-| decorators beyond `contract` | attributes `#[total]` etc. | `#[total]` analogue: every PyRattle fn is already total (no loops ⇒ terminates) |
+| decorators beyond `contract` | attributes `#[total]` etc. | `#[total]` analogue: every PyAnTT fn is already total (no loops ⇒ terminates) |
 
 ## 10. Suggested order of attack
 

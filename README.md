@@ -1,17 +1,17 @@
-# PyRattle
+# PyAnTT
 
 A small, statically analyzed subset of Python whose function contracts are
 translated into proof obligations and checked by
 [AnTT](https://github.com/anthropics/rattle/tree/main/antt), the dependent
 type theory / proof assistant from Anthropic's Rattle project.
 
-PyRattle is an independent frontend: it parses Python with `ast`, never
+PyAnTT is an independent frontend: it parses Python with `ast`, never
 imports or executes the analyzed module, and generates `.antt` files that
 AnTT checks.
 
 ## Status
 
-Research preview. See [`.plans/pyrattle.md`](.plans/pyrattle.md) for the
+Research preview. See [`.plans/pyantt.md`](.plans/pyantt.md) for the
 original plan, [`.plans/roadmap.md`](.plans/roadmap.md) for the feature
 roadmap, and [docs/architecture.md](docs/architecture.md) for the
 research findings.
@@ -22,7 +22,7 @@ research findings.
 - AnTT: either your own checkout of
   [anthropics/rattle](https://github.com/anthropics/rattle) (`antt/` with
   `lib/` and a built `target/release/antt`), or the copy bundled at
-  `~/.local/share/pyrattle/` (`lib/` + `bin/antt`). Point PyRattle at your
+  `~/.local/share/pyantt/` (`lib/` + `bin/antt`). Point PyAnTT at your
   own checkout with `ANTT_HOME` / `ANTT_BIN` (or `--antt-home` /
   `--antt-bin`); without them the bundled copy is used.
 
@@ -30,9 +30,9 @@ research findings.
 
 ```sh
 uv sync
-uv run pyrattle check examples/increment.py
-uv run pyrattle emit examples/increment.py -o /tmp/out   # just generate .antt
-uv run pyrattle check examples/ -o build/pyrattle        # a whole directory
+uv run pyantt check examples/increment.py
+uv run pyantt emit examples/increment.py -o /tmp/out   # just generate .antt
+uv run pyantt check examples/ -o build/pyantt        # a whole directory
 ```
 
 `check` exits 0 when every contract is proved, 1 when AnTT rejects an
@@ -43,7 +43,7 @@ cleaned of stale `.antt` files first).
 ## Syntax
 
 ```python
-import pyrattle as pr
+import pyantt as pr
 
 v = pr.var  # optional alias for the contract variables
 

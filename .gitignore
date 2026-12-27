@@ -32,7 +32,7 @@ dist/
 build/
 
 # Generated AnTT projects
-pyrattle-out/
+pyantt-out/
 .plans-history/
 .blue_agent/
 temp/

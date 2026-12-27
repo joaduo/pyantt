@@ -1,4 +1,4 @@
-# What PyRattle can express, verify — and why some true things still fail
+# What PyAnTT can express, verify — and why some true things still fail
 
 This document describes the accepted Python subset, compares it with the
 [Rattle](https://github.com/anthropics/rattle) language it borrows its
@@ -8,7 +8,7 @@ AnTT integration details see [architecture.md](architecture.md).
 
 ## 1. The accepted subset
 
-PyRattle never executes the analyzed module: it reads the Python AST,
+PyAnTT never executes the analyzed module: it reads the Python AST,
 lowers contract-annotated functions to a small verification IR, renders
 `.antt` files, and runs `antt check`. Two sorts exist:
 
@@ -82,7 +82,7 @@ Rattle is a Rust-like *systems* language: its contracts and proofs are
 also written in AnTT, but it verifies a real compiler pipeline down to
 native code. The contrast is instructive.
 
-| | PyRattle | Rattle |
+| | PyAnTT | Rattle |
 |---|---|---|
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
 | First-class types | `int` (`ℤ`), `bool` | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
@@ -97,13 +97,13 @@ native code. The contrast is instructive.
 
 Two consequences worth stating plainly:
 
-- **PyRattle is a strict subset of what Rattle can even express.** There
+- **PyAnTT is a strict subset of what Rattle can even express.** There
   is no way to state "the output is a permutation of the input", "this
   loop preserves `i ≤ len`", or "`f` terminates" — the IR has no lists,
   no heap, no quantifiers, and no recursion.
-- **Rattle's answer to a hard goal is "prove it yourself"; PyRattle's is
+- **Rattle's answer to a hard goal is "prove it yourself"; PyAnTT's is
   "rejected".** Rattle generates open goals with the facts in scope and
-  expects the user to discharge them with lemmas and tactics. PyRattle
+  expects the user to discharge them with lemmas and tactics. PyAnTT
   emits one fixed tactic call per spec — there is no escape hatch.
 
 ## 3. Why some provable-in-principle things cannot be proved
@@ -155,7 +155,7 @@ Concrete failures this produces:
   for `ℤ`) was *rejected* in testing: it is true, but closing it needs a
   case split on the underlying `ℕ` comparison that the `linear` ruleset
   does not expose to `grind`. In Rattle the user would prove this once
-  as a lemma and add it to the rule set; PyRattle has no such mechanism.
+  as a lemma and add it to the rule set; PyAnTT has no such mechanism.
 - **`Bool` equalities.** `(b₁ ≡ b₂)` goals reduce to `beq`/`eqb` lemmas;
   `grind` finds the simple ones (e.g. `is_positive x ≡ true` from
   `x > 0`) but not compositions.
@@ -183,7 +183,7 @@ Concrete failures this produces:
 
 Rattle's workflow is built around open goals: the checker prints the
 goal, the facts in scope (`known.loop-i.invariant`, `known.push.ensures`),
-and the user writes lemmas until `bazel build` is green. PyRattle
+and the user writes lemmas until `bazel build` is green. PyAnTT
 deliberately automates the whole loop — which means a goal beyond
 `omega`/`grind` is simply **rejected**, with no way to supply a manual
 proof term, add a lemma to the rule set, or weaken the encoding. The

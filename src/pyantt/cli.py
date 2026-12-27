@@ -1,4 +1,4 @@
-"""PyRattle command line interface."""
+"""PyAnTT command line interface."""
 
 from __future__ import annotations
 
@@ -7,11 +7,11 @@ from pathlib import Path
 
 import typer
 
-from .errors import PyrattleError
+from .errors import PyanttError
 from .verify import VerifyResult, emit_project, resolve_antt_bin, resolve_antt_home, verify
 
 app = typer.Typer(
-    name="pyrattle",
+    name="pyantt",
     help="Verify a small subset of Python through Anthropic's AnTT proof assistant.",
     no_args_is_help=True,
 )
@@ -24,14 +24,14 @@ def _report_errors(paths: list[Path]) -> list[Path]:
         if p.is_dir():
             found = sorted(p.rglob("*.py"))
             if not found:
-                raise PyrattleError(f"no .py files under {p}")
+                raise PyanttError(f"no .py files under {p}")
             files.extend(found)
         elif p.is_file() and p.suffix == ".py":
             files.append(p)
         elif p.is_file():
-            raise PyrattleError(f"expected a .py file: {p}")
+            raise PyanttError(f"expected a .py file: {p}")
         else:
-            raise PyrattleError(f"no such file: {p}")
+            raise PyanttError(f"no such file: {p}")
     return files
 
 
@@ -59,7 +59,7 @@ def check(
             antt_bin=antt_bin,
             keep=keep,
         )
-    except PyrattleError as e:
+    except PyanttError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(code=2)
 
@@ -96,7 +96,7 @@ def emit(
         functions = collect_functions([str(f) for f in pyfiles])
         home = resolve_antt_home(antt_home)
         project = emit_project(functions, output, home)
-    except PyrattleError as e:
+    except PyanttError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(code=2)
     typer.echo(f"wrote AnTT project to {project}")
@@ -120,7 +120,7 @@ def show(
                 typer.echo(f"  requires: {list(fn.requires) or '-'}")
                 typer.echo(f"  ensures:  {list(fn.ensures) or '-'}")
                 typer.echo(f"  body:     {fn.body}")
-    except PyrattleError as e:
+    except PyanttError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(code=2)
 

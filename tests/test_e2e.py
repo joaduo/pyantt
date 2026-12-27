@@ -1,7 +1,7 @@
 """End-to-end tests: Python source -> generated AnTT project -> `antt check`.
 
-Skipped unless ANTT_HOME (or PYRATTLE_ANTT_HOME) points at an antt checkout
-and ANTT_BIN (or PYRATTLE_ANTT_BIN, or `antt` on PATH) finds the binary.
+Skipped unless ANTT_HOME (or PYANTT_ANTT_HOME) points at an antt checkout
+and ANTT_BIN (or PYANTT_ANTT_BIN, or `antt` on PATH) finds the binary.
 """
 
 from __future__ import annotations
@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from pyrattle.errors import PyrattleError
-from pyrattle.verify import resolve_antt_bin, resolve_antt_home, verify
+from pyantt.errors import PyanttError
+from pyantt.verify import resolve_antt_bin, resolve_antt_home, verify
 
 
 def _e2e_available() -> bool:
@@ -19,7 +19,7 @@ def _e2e_available() -> bool:
         resolve_antt_home()
         resolve_antt_bin()
         return True
-    except PyrattleError:
+    except PyanttError:
         return False
 
 
@@ -37,7 +37,7 @@ def _src(tmp_path: Path, text: str) -> Path:
 
 def test_increment_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
 def increment(x: int) -> int:
@@ -49,7 +49,7 @@ def increment(x: int) -> int:
 
 def test_false_postcondition_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x + 5)
 def increment(x: int) -> int:
@@ -61,7 +61,7 @@ def increment(x: int) -> int:
 
 def test_max_of_if_else_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(
     requires=pr.var.x >= 0 and pr.var.y >= 0,
@@ -80,7 +80,7 @@ def max_of(x: int, y: int) -> int:
 def test_multiple_clauses_verifies(tmp_path):
     """pr.requires/pr.ensures calls and kwargs mix into separate clauses."""
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 v = pr.var
 
@@ -102,7 +102,7 @@ def max_of(x: int, y: int) -> int:
 
 def test_bool_result_contract(tmp_path):
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.x > 0, ensures=pr.var.result)
 def is_positive(x: int) -> bool:
@@ -114,7 +114,7 @@ def is_positive(x: int) -> bool:
 
 def test_pow_body(tmp_path):
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=pr.var.result == pr.var.x ** 2)
 def square(x: int) -> int:
@@ -127,7 +127,7 @@ def square(x: int) -> int:
 def test_unsatisfiable_requires_still_checks(tmp_path):
     """A contradictory requires makes any ensures vacuously true."""
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(requires=pr.var.x > 0 and pr.var.x < 0, ensures=pr.var.result >= pr.var.x)
 def weird(x: int) -> int:
@@ -139,10 +139,10 @@ def weird(x: int) -> int:
 
 
 def test_emit_project_writes_files(tmp_path):
-    from pyrattle.verify import collect_functions, emit_project
+    from pyantt.verify import collect_functions, emit_project
 
     src = _src(tmp_path, """
-import pyrattle as pr
+import pyantt as pr
 
 @pr.contract(ensures=True)
 def f(x: int) -> int:

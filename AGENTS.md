@@ -1,4 +1,4 @@
-# PyRattle — agent guide
+# PyAnTT — agent guide
 
 Python-subset → AnTT verification pipeline. `@pr.contract` functions are
 parsed from the AST (the module is **never executed or imported**), lowered
@@ -7,7 +7,7 @@ discharged by `antt check` (`verify.py`).
 
 Read first, in order:
 
-- [`.plans/pyrattle.md`](.plans/pyrattle.md) — original MVP plan
+- [`.plans/pyantt.md`](.plans/pyantt.md) — original MVP plan
 - [`.plans/roadmap.md`](.plans/roadmap.md) — feature roadmap (manual proofs →
   calls → bounded `for` → tuples/Optional → recursion → lists → floats)
 - [`.plans/contract-syntax.md`](.plans/contract-syntax.md) — current contract
@@ -18,7 +18,7 @@ Read first, in order:
 ## Layout
 
 ```
-src/pyrattle/
+src/pyantt/
   frontend.py   AST -> IR entry point (parse_file, alias scan, clauses)
   contracts.py  contract-expression AST -> PROP IR (`pr.var`, `old/all/any`)
   body.py       statement/expression bodies -> value IR (SSA-ish env merge)
@@ -40,9 +40,9 @@ docs/                user-facing/reference docs (English)
 uv sync                                  # install (uv-managed venv)
 uv run pytest tests/test_frontend.py -q  # fast loop: AST/IR only
 uv run pytest tests/ -q                  # full suite incl. real antt e2e
-uv run pyrattle show examples/x.py       # dump IR for one file
-uv run pyrattle emit f.py -o /tmp/out    # write the .antt project, inspect it
-uv run pyrattle check f.py               # full pipeline (tempdir, cleaned)
+uv run pyantt show examples/x.py       # dump IR for one file
+uv run pyantt emit f.py -o /tmp/out    # write the .antt project, inspect it
+uv run pyantt check f.py               # full pipeline (tempdir, cleaned)
 ```
 
 - `check` exits 0 verified / 1 rejected / 2 usage-or-parse error.
@@ -55,12 +55,12 @@ uv run pyrattle check f.py               # full pipeline (tempdir, cleaned)
 
 Two supported sources, resolved in this order (`verify.py`):
 
-1. `--antt-home` / `ANTT_HOME` / `PYRATTLE_ANTT_HOME` → dir containing
+1. `--antt-home` / `ANTT_HOME` / `PYANTT_ANTT_HOME` → dir containing
    `lib/antt-project.json` (accepts repo root, `lib/`, or `lib/native/`).
-2. Bundled copy at `~/.local/share/pyrattle/` (`lib/` + `bin/antt`) —
+2. Bundled copy at `~/.local/share/pyantt/` (`lib/` + `bin/antt`) —
    **this is the default and already works on this machine.**
 
-Binary resolution: `--antt-bin` → `PYRATTLE_ANTT_BIN`/`ANTT_BIN` → `antt`
+Binary resolution: `--antt-bin` → `PYANTT_ANTT_BIN`/`ANTT_BIN` → `antt`
 on PATH → `<ANTT_HOME>/target/release/antt` → bundled `bin/antt`.
 
 ### Building antt from source (own checkout)

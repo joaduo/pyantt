@@ -7,7 +7,7 @@ contract namespace is syntactic:
   reachable through a module-level alias ``v = pr.var`` as ``v.<name>``
 - ``pr.old(e)``, ``pr.all(...)``, ``pr.any(...)`` — combinators
 - ``pr.requires(...)`` / ``pr.ensures(...)`` — clause constructors,
-  valid only as ``@pyrattle.contract`` arguments, never in expressions
+  valid only as ``@pyantt.contract`` arguments, never in expressions
 
 Every contract subexpression is assigned a *sort*:
 
@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import ast
 
-from .errors import Loc, PyrattleError
+from .errors import Loc, PyanttError
 from .ir import Expr, Sort, Ty
 
 INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
@@ -64,7 +64,7 @@ def as_prop(expr: Expr, ctx: ContractContext | None = None) -> Expr:
             return Expr.pconst(bool(expr.value), loc=expr.loc)
         return Expr("coerce", Sort.PROP, children=(expr,), loc=expr.loc)
     loc = expr.loc
-    raise PyrattleError(
+    raise PyanttError(
         "expected a proposition (a comparison or logical combination), got an integer",
         loc,
     )
@@ -96,12 +96,12 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
             return Expr.const(node.value, loc=loc)
         if isinstance(node.value, int):
             return Expr.const(node.value, loc=loc)
-        raise PyrattleError(
+        raise PyanttError(
             f"unsupported constant {node.value!r} in contract (only int and bool)", loc
         )
 
     if isinstance(node, ast.Name):
-        raise PyrattleError(
+        raise PyanttError(
             "bare names are not allowed in contracts; use `pr.<parameter>`", loc
         )
 
@@ -110,7 +110,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
             return _translate_var_attr(node.attr, loc, ctx)
         if _is_pr(node.value, ctx):
             return _translate_pr_attr(node.attr, loc, ctx)
-        raise PyrattleError(
+        raise PyanttError(
             f"unsupported attribute access `{ast.unparse(node)}` in contracts", loc
         )
 
@@ -150,18 +150,18 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         if isinstance(node.op, ast.USub):
             operand = _translate(node.operand, ctx)
             if operand.sort is not Sort.INT:
-                raise PyrattleError("unary minus requires an integer operand", loc)
+                raise PyanttError("unary minus requires an integer operand", loc)
             if operand.kind == "const":
                 return Expr.const(-int(operand.value), loc=loc)
             return Expr("neg", Sort.INT, children=(operand,), loc=loc)
         if isinstance(node.op, ast.UAdd):
             return _translate(node.operand, ctx)
-        raise PyrattleError(f"unsupported unary operator in contract: {type(node.op).__name__}", loc)
+        raise PyanttError(f"unsupported unary operator in contract: {type(node.op).__name__}", loc)
 
     if isinstance(node, ast.BinOp):
         op = INT_ARITH_OPS.get(type(node.op))
         if op is None:
-            raise PyrattleError(
+            raise PyanttError(
                 f"unsupported operator in contract: {type(node.op).__name__} "
                 "(only + - * // % ** on integers)",
                 loc,
@@ -170,12 +170,12 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         right = _translate(node.right, ctx)
         for side, e in (("left", left), ("right", right)):
             if e.sort is not Sort.INT:
-                raise PyrattleError(f"operator {op} requires integer operands ({side} is not int)", loc)
+                raise PyanttError(f"operator {op} requires integer operands ({side} is not int)", loc)
         if op == "**":
             return power_expr(left, right, loc)
         return Expr("binop", Sort.INT, value=op, children=(left, right), loc=loc)
 
-    raise PyrattleError(
+    raise PyanttError(
         f"unsupported expression in contract: {type(node).__name__}", loc
     )
 
@@ -193,7 +193,7 @@ def power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
         and isinstance(right.value, int)
         and right.value >= 0
     ):
-        raise PyrattleError(
+        raise PyanttError(
             "the exponent of `**` must be a non-negative integer literal "
             "(AnTT's `^` takes a natural number)",
             right.loc or loc,
@@ -209,11 +209,11 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     """`pr.var.<name>` / `<alias>.<name>`: parameters and `result`."""
     if attr == "result":
         if ctx.in_requires:
-            raise PyrattleError("`pr.var.result` cannot be used in `requires`", loc)
+            raise PyanttError("`pr.var.result` cannot be used in `requires`", loc)
         return Expr.result(ctx.return_ty, loc=loc)
     if attr in ctx.params:
         return Expr.var(attr, ctx.params[attr], loc=loc)
-    raise PyrattleError(
+    raise PyanttError(
         f"unknown contract variable `{attr}`; expected a parameter name or `result`",
         loc,
     )
@@ -221,16 +221,16 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
 
 def _translate_pr_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     if attr in ("old", "all", "any"):
-        raise PyrattleError(f"`pr.{attr}` must be called: `pr.{attr}(...)`", loc)
+        raise PyanttError(f"`pr.{attr}` must be called: `pr.{attr}(...)`", loc)
     if attr in ("requires", "ensures"):
-        raise PyrattleError(
-            f"`pr.{attr}(...)` is only valid as a `@pyrattle.contract` argument", loc
+        raise PyanttError(
+            f"`pr.{attr}(...)` is only valid as a `@pyantt.contract` argument", loc
         )
     if attr == "var":
-        raise PyrattleError(
+        raise PyanttError(
             "`pr.var` is a namespace, not a value; write `pr.var.<name>`", loc
         )
-    raise PyrattleError(
+    raise PyanttError(
         f"unknown contract symbol `pr.{attr}`; expected `var`, `old`, `all`, `any`, "
         "`requires` or `ensures` — parameters live under `pr.var`",
         loc,
@@ -239,7 +239,7 @@ def _translate_pr_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
 
 def _check_no_result(expr: Expr, loc: Loc) -> None:
     if expr.kind == "result":
-        raise PyrattleError("`pr.result` cannot appear inside `pr.old(...)`", loc)
+        raise PyanttError("`pr.result` cannot appear inside `pr.old(...)`", loc)
     for child in expr.children:
         _check_no_result(child, loc)
 
@@ -248,32 +248,32 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
     loc = Loc.from_node(node)
     func = node.func
     if not (isinstance(func, ast.Attribute) and _is_pr(func.value, ctx)):
-        raise PyrattleError("only `pr.old(...)`, `pr.all(...)` and `pr.any(...)` calls are supported in contracts", loc)
+        raise PyanttError("only `pr.old(...)`, `pr.all(...)` and `pr.any(...)` calls are supported in contracts", loc)
     kind = func.attr
     if kind in ("requires", "ensures"):
-        raise PyrattleError(
-            f"`pr.{kind}(...)` is only valid as a `@pyrattle.contract` argument", loc
+        raise PyanttError(
+            f"`pr.{kind}(...)` is only valid as a `@pyantt.contract` argument", loc
         )
     if kind == "old":
         if len(node.args) != 1 or node.keywords:
-            raise PyrattleError("`pr.old` takes exactly one argument", loc)
+            raise PyanttError("`pr.old` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
         _check_no_result(inner, loc)
         if inner.sort is Sort.PROP:
-            raise PyrattleError("`pr.old` applies to values (int or bool), not propositions", loc)
+            raise PyanttError("`pr.old` applies to values (int or bool), not propositions", loc)
         return Expr.old(inner, loc=loc)
     if kind in ("all", "any"):
         if node.keywords:
-            raise PyrattleError(f"`pr.{kind}` takes only positional arguments", loc)
+            raise PyanttError(f"`pr.{kind}` takes only positional arguments", loc)
         args = tuple(as_prop(_translate(a, ctx), ctx) for a in node.args)
         return Expr.all_of(args, loc=loc) if kind == "all" else Expr.any_of(args, loc=loc)
-    raise PyrattleError(f"unsupported contract call `pr.{kind}(...)`", loc)
+    raise PyanttError(f"unsupported contract call `pr.{kind}(...)`", loc)
 
 
 def _operand_sort(left: Expr, right: Expr, loc: Loc) -> Sort:
     if left.sort is right.sort:
         return left.sort
-    raise PyrattleError(
+    raise PyanttError(
         f"cannot compare {left.sort.value} with {right.sort.value} in contract", loc
     )
 
@@ -287,12 +287,12 @@ def _translate_compare(node: ast.Compare, ctx: ContractContext) -> Expr:
     for i, op_type in enumerate(node.ops):
         op = CONTRACT_CMP_OPS.get(type(op_type))
         if op is None:
-            raise PyrattleError(f"unsupported comparison operator in contract: {type(op_type).__name__}", loc)
+            raise PyanttError(f"unsupported comparison operator in contract: {type(op_type).__name__}", loc)
         left, right = terms[i], terms[i + 1]
         sort = _operand_sort(left, right, loc)
         if op in ("<", "<=", ">", ">="):
             if sort is not Sort.INT:
-                raise PyrattleError(f"operator {op} requires integer operands", loc)
+                raise PyanttError(f"operator {op} requires integer operands", loc)
             cmps.append(Expr("cmp", Sort.PROP, value=op, children=(left, right), loc=loc))
         else:  # == / !=
             cmps.append(Expr("cmp", Sort.PROP, value=op, children=(left, right), loc=loc))

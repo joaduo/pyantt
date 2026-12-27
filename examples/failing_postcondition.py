@@ -1,4 +1,4 @@
-import pyrattle as pr
+import pyantt as pr
 
 
 @pr.contract(

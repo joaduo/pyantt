@@ -17,7 +17,7 @@ from __future__ import annotations
 import ast
 
 from .contracts import power_expr
-from .errors import Loc, PyrattleError
+from .errors import Loc, PyanttError
 from .ir import Expr, Sort, Ty
 
 INT_BINOPS = {
@@ -65,7 +65,7 @@ class BodyCompiler:
         seq = self._seq(body, 0, base_env)
         if not seq.noreturn:
             loc = Loc.from_node(body[-1]) if body else None
-            raise PyrattleError(
+            raise PyanttError(
                 "missing return statement: every path through the function must return", loc
             )
         assert seq.term is not None
@@ -87,13 +87,13 @@ class BodyCompiler:
                 i += 1
             elif isinstance(stmt, ast.Return):
                 if stmt.value is None:
-                    raise PyrattleError(
-                        "`return` without a value is not supported (None is not a PyRattle type)",
+                    raise PyanttError(
+                        "`return` without a value is not supported (None is not a PyAnTT type)",
                         Loc.from_node(stmt),
                     )
                 term = self._value(stmt.value, env)
                 if term.sort is not self.return_ty.sort:
-                    raise PyrattleError(
+                    raise PyanttError(
                         f"return type mismatch: expected {self.return_ty.value}, "
                         f"got {term.sort.value}",
                         Loc.from_node(stmt.value),
@@ -110,14 +110,14 @@ class BodyCompiler:
             ):
                 i += 1  # docstring / bare string literal: no-op
             else:
-                raise PyrattleError(
+                raise PyanttError(
                     f"unsupported statement: {type(stmt).__name__}", Loc.from_node(stmt)
                 )
         return _Seq(env, None, False)
 
     def _assign(self, targets: list[ast.expr], value: ast.expr, env: dict[str, Expr]) -> dict[str, Expr]:
         if len(targets) != 1 or not isinstance(targets[0], ast.Name):
-            raise PyrattleError(
+            raise PyanttError(
                 "only assignment to a plain name is supported",
                 Loc.from_node(targets[0] if targets else value),
             )
@@ -129,26 +129,26 @@ class BodyCompiler:
 
     def _ann_assign(self, stmt: ast.AnnAssign, env: dict[str, Expr]) -> dict[str, Expr]:
         if not isinstance(stmt.target, ast.Name):
-            raise PyrattleError("annotated assignment only supports plain names", Loc.from_node(stmt))
+            raise PyanttError("annotated assignment only supports plain names", Loc.from_node(stmt))
         if stmt.value is None:
-            raise PyrattleError("declaration without assignment is not supported", Loc.from_node(stmt))
+            raise PyanttError("declaration without assignment is not supported", Loc.from_node(stmt))
         return self._assign([stmt.target], stmt.value, env)
 
     def _aug_assign(self, stmt: ast.AugAssign, env: dict[str, Expr]) -> dict[str, Expr]:
         if not isinstance(stmt.target, ast.Name):
-            raise PyrattleError("augmented assignment only supports plain names", Loc.from_node(stmt))
+            raise PyanttError("augmented assignment only supports plain names", Loc.from_node(stmt))
         op = AUG_OPS.get(type(stmt.op).__name__)
         if op is None:
-            raise PyrattleError(f"unsupported augmented operator: {type(stmt.op).__name__}", Loc.from_node(stmt))
+            raise PyanttError(f"unsupported augmented operator: {type(stmt.op).__name__}", Loc.from_node(stmt))
         name = stmt.target.id
         current = env.get(name)
         if current is None:
             if name in self.possibly_unbound:
-                raise PyrattleError(f"variable `{name}` may be unbound on some path", Loc.from_node(stmt))
-            raise PyrattleError(f"augmented assignment to undefined name `{name}`", Loc.from_node(stmt))
+                raise PyanttError(f"variable `{name}` may be unbound on some path", Loc.from_node(stmt))
+            raise PyanttError(f"augmented assignment to undefined name `{name}`", Loc.from_node(stmt))
         rhs = self._value(stmt.value, env)
         if current.sort is not Sort.INT or rhs.sort is not Sort.INT:
-            raise PyrattleError("augmented arithmetic assignment requires integers", Loc.from_node(stmt))
+            raise PyanttError("augmented arithmetic assignment requires integers", Loc.from_node(stmt))
         combined = power_expr(current, rhs, Loc.from_node(stmt)) if op == "**" else Expr(
             "binop", Sort.INT, value=op, children=(current, rhs), loc=Loc.from_node(stmt)
         )
@@ -168,7 +168,7 @@ class BodyCompiler:
 
         if nr_t and nr_e:
             if i + 1 < len(stmts):
-                raise PyrattleError(
+                raise PyanttError(
                     "unreachable statement after an `if` whose branches all return",
                     Loc.from_node(stmts[i + 1]),
                 )
@@ -229,8 +229,8 @@ class BodyCompiler:
         if name in env:
             return env[name]
         if name in self.possibly_unbound:
-            raise PyrattleError(f"variable `{name}` may be unbound on some path", loc)
-        raise PyrattleError(f"undefined name `{name}`", loc)
+            raise PyanttError(f"variable `{name}` may be unbound on some path", loc)
+        raise PyanttError(f"undefined name `{name}`", loc)
 
     def _value(self, node: ast.expr, env: dict[str, Expr]) -> Expr:
         return self._value_in(node, env)
@@ -241,7 +241,7 @@ class BodyCompiler:
         if isinstance(node, ast.Constant):
             if isinstance(node.value, (bool, int)):
                 return Expr.const(node.value, loc=loc)
-            raise PyrattleError(
+            raise PyanttError(
                 f"unsupported constant {node.value!r} (only int and bool literals)", loc
             )
 
@@ -249,10 +249,10 @@ class BodyCompiler:
             return self._lookup(node.id, env, loc)
 
         if isinstance(node, ast.Attribute):
-            raise PyrattleError("attribute access is not supported", loc)
+            raise PyanttError("attribute access is not supported", loc)
 
         if isinstance(node, ast.Call):
-            raise PyrattleError("function calls are not supported", loc)
+            raise PyanttError("function calls are not supported", loc)
 
         if isinstance(node, ast.BinOp):
             op = INT_BINOPS.get(type(node.op))
@@ -261,7 +261,7 @@ class BodyCompiler:
                 right = self._value(node.right, env)
                 for e in (left, right):
                     if e.sort is not Sort.INT:
-                        raise PyrattleError(f"operator {op} requires integer operands", loc)
+                        raise PyanttError(f"operator {op} requires integer operands", loc)
                 if op == "**":
                     return power_expr(left, right, loc)
                 return Expr("binop", Sort.INT, value=op, children=(left, right), loc=loc)
@@ -271,14 +271,14 @@ class BodyCompiler:
                 right = self._value(node.right, env)
                 for e in (left, right):
                     if e.sort is not Sort.BOOL:
-                        raise PyrattleError("`and`/`or` require boolean operands", loc)
+                        raise PyanttError("`and`/`or` require boolean operands", loc)
                 return Expr("binop", Sort.BOOL, value=bop, children=(left, right), loc=loc)
             if isinstance(node.op, (ast.BitAnd, ast.BitOr)):
                 left = self._value(node.left, env)
                 right = self._value(node.right, env)
                 for e in (left, right):
                     if e.sort is not Sort.BOOL:
-                        raise PyrattleError("bitwise operators are only supported on bools", loc)
+                        raise PyanttError("bitwise operators are only supported on bools", loc)
                 return Expr(
                     "binop",
                     Sort.BOOL,
@@ -286,7 +286,7 @@ class BodyCompiler:
                     children=(left, right),
                     loc=loc,
                 )
-            raise PyrattleError(f"unsupported operator: {type(node.op).__name__}", loc)
+            raise PyanttError(f"unsupported operator: {type(node.op).__name__}", loc)
 
         if isinstance(node, ast.BoolOp):
             op = BOOL_BINOPS[type(node.op)]
@@ -294,7 +294,7 @@ class BodyCompiler:
             for v in node.values:
                 e = self._value(v, env)
                 if e.sort is not Sort.BOOL:
-                    raise PyrattleError("`and`/`or` require boolean operands", loc)
+                    raise PyanttError("`and`/`or` require boolean operands", loc)
                 terms.append(e)
             acc = terms[-1]
             for t in reversed(terms[:-1]):
@@ -305,7 +305,7 @@ class BodyCompiler:
             if isinstance(node.op, ast.USub):
                 operand = self._value(node.operand, env)
                 if operand.sort is not Sort.INT:
-                    raise PyrattleError("unary minus requires an integer", loc)
+                    raise PyanttError("unary minus requires an integer", loc)
                 if operand.kind == "const":
                     return Expr.const(-int(operand.value), loc=loc)
                 return Expr("neg", Sort.INT, children=(operand,), loc=loc)
@@ -314,9 +314,9 @@ class BodyCompiler:
             if isinstance(node.op, ast.Not):
                 operand = self._value(node.operand, env)
                 if operand.sort is not Sort.BOOL:
-                    raise PyrattleError("`not` requires a boolean operand", loc)
+                    raise PyanttError("`not` requires a boolean operand", loc)
                 return Expr("not", Sort.BOOL, children=(operand,), loc=loc)
-            raise PyrattleError(f"unsupported unary operator: {type(node.op).__name__}", loc)
+            raise PyanttError(f"unsupported unary operator: {type(node.op).__name__}", loc)
 
         if isinstance(node, ast.Compare):
             return self._compare(node, env)
@@ -326,10 +326,10 @@ class BodyCompiler:
             then = self._value(node.body, env)
             otherwise = self._value(node.orelse, env)
             if then.sort is not otherwise.sort:
-                raise PyrattleError("if-expression branches must have the same type", loc)
+                raise PyanttError("if-expression branches must have the same type", loc)
             return Expr("ite", then.sort, children=(test, then, otherwise), loc=loc)
 
-        raise PyrattleError(f"unsupported expression: {type(node).__name__}", loc)
+        raise PyanttError(f"unsupported expression: {type(node).__name__}", loc)
 
     def _compare(self, node: ast.Compare, env: dict[str, Expr]) -> Expr:
         loc = Loc.from_node(node)
@@ -339,12 +339,12 @@ class BodyCompiler:
         for i, op_type in enumerate(node.ops):
             op = CMP_OPS.get(type(op_type))
             if op is None:
-                raise PyrattleError(f"unsupported comparison: {type(op_type).__name__}", loc)
+                raise PyanttError(f"unsupported comparison: {type(op_type).__name__}", loc)
             left, right = terms[i], terms[i + 1]
             if left.sort is not right.sort:
-                raise PyrattleError("comparison operands must have the same type", loc)
+                raise PyanttError("comparison operands must have the same type", loc)
             if left.sort is Sort.BOOL and op in ORDER_OPS:
-                raise PyrattleError("ordering comparisons are not supported on bools", loc)
+                raise PyanttError("ordering comparisons are not supported on bools", loc)
             cmps.append(Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc))
         acc = cmps[-1]
         for c in reversed(cmps[:-1]):
@@ -358,4 +358,4 @@ class BodyCompiler:
             return e
         if e.sort is Sort.INT:
             return Expr("cmp", Sort.BOOL, value="!=", children=(e, Expr.const(0, loc=e.loc)), loc=e.loc)
-        raise PyrattleError("condition must be a bool or int", e.loc)
+        raise PyanttError("condition must be a bool or int", e.loc)

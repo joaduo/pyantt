@@ -1,4 +1,4 @@
-"""Python frontend: parse source, find @pyrattle.contract functions, extract
+"""Python frontend: parse source, find @pyantt.contract functions, extract
 signatures, contracts and bodies — all from the AST. The analyzed module is
 never imported or executed.
 """
@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .body import BodyCompiler
 from .contracts import ContractContext, translate_contract
-from .errors import Loc, PyrattleError
+from .errors import Loc, PyanttError
 from .ir import Expr, Function, Param, Ty
 
 
@@ -21,10 +21,10 @@ def parse_file(path: str | Path) -> list[Function]:
     try:
         tree = ast.parse(source, filename=str(path))
     except SyntaxError as e:
-        raise PyrattleError(f"cannot parse {path.name}: {e}", Loc(e.lineno or 0, e.offset or 0)) from e
+        raise PyanttError(f"cannot parse {path.name}: {e}", Loc(e.lineno or 0, e.offset or 0)) from e
 
     module_name = path.stem
-    pr_aliases, contract_names = _pyrattle_names(tree)
+    pr_aliases, contract_names = _pyantt_names(tree)
 
     top_level_ids = {id(n) for n in tree.body}
     for node in ast.walk(tree):
@@ -33,8 +33,8 @@ def parse_file(path: str | Path) -> list[Function]:
             and id(node) not in top_level_ids
             and _contract_decorator(node, pr_aliases, contract_names) is not None
         ):
-            raise PyrattleError(
-                "@pyrattle.contract is only supported on module-level functions",
+            raise PyanttError(
+                "@pyantt.contract is only supported on module-level functions",
                 Loc.from_node(node),
             )
 
@@ -46,8 +46,8 @@ def parse_file(path: str | Path) -> list[Function]:
         alias = _var_alias(node, pr_aliases)
         if alias is not None:
             if alias in pr_aliases:
-                raise PyrattleError(
-                    f"alias `{alias}` conflicts with the pyrattle module alias",
+                raise PyanttError(
+                    f"alias `{alias}` conflicts with the pyantt module alias",
                     Loc.from_node(node),
                 )
             var_aliases.add(alias)
@@ -85,16 +85,16 @@ def _var_alias(node: ast.stmt, pr_aliases: frozenset[str]) -> str | None:
     return None
 
 
-def _pyrattle_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str]]:
-    """Names that refer to the pyrattle module / its `contract` attribute."""
+def _pyantt_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str]]:
+    """Names that refer to the pyantt module / its `contract` attribute."""
     module_aliases: set[str] = set()
     contract_names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "pyrattle" or alias.name.startswith("pyrattle."):
+                if alias.name == "pyantt" or alias.name.startswith("pyantt."):
                     module_aliases.add(alias.asname or alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module == "pyrattle":
+        elif isinstance(node, ast.ImportFrom) and node.module == "pyantt":
             for alias in node.names:
                 if alias.name == "contract":
                     contract_names.add(alias.asname or "contract")
@@ -121,8 +121,8 @@ def _contract_decorator(
         target = deco.func if isinstance(deco, ast.Call) else deco
         if _is_contract_ref(target, pr_aliases, contract_names):
             if not isinstance(deco, ast.Call):
-                raise PyrattleError(
-                    "@pyrattle.contract must be called, e.g. @pyrattle.contract(requires=..., ensures=...)",
+                raise PyanttError(
+                    "@pyantt.contract must be called, e.g. @pyantt.contract(requires=..., ensures=...)",
                     Loc.from_node(deco),
                 )
             return deco
@@ -131,20 +131,20 @@ def _contract_decorator(
 
 def _annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
     if node is None:
-        raise PyrattleError(f"{what} lacks a type annotation (only `int` and `bool` are supported)", loc)
+        raise PyanttError(f"{what} lacks a type annotation (only `int` and `bool` are supported)", loc)
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         name = node.value
     elif isinstance(node, ast.Name):
         name = node.id
     else:
-        raise PyrattleError(
+        raise PyanttError(
             f"unsupported annotation for {what}: only `int` and `bool` are supported", loc
         )
     if name == "int":
         return Ty.INT
     if name == "bool":
         return Ty.BOOL
-    raise PyrattleError(
+    raise PyanttError(
         f"unsupported type `{name}` for {what}: only `int` and `bool` are supported", loc
     )
 
@@ -158,18 +158,18 @@ def _extract_function(
 ) -> Function:
     loc = Loc.from_node(node)
     if isinstance(node, ast.AsyncFunctionDef):
-        raise PyrattleError("async functions are not supported", loc)
+        raise PyanttError("async functions are not supported", loc)
 
     for d in node.decorator_list:
         if d is not deco:
-            raise PyrattleError(
-                f"unsupported decorator on `{node.name}`: only @pyrattle.contract is allowed",
+            raise PyanttError(
+                f"unsupported decorator on `{node.name}`: only @pyantt.contract is allowed",
                 Loc.from_node(d),
             )
 
     args = node.args
     if args.vararg or args.kwarg or args.kwonlyargs:
-        raise PyrattleError(
+        raise PyanttError(
             "*args, **kwargs and keyword-only parameters are not supported", loc
         )
 
@@ -178,7 +178,7 @@ def _extract_function(
     param_list: list[Param] = []
     for arg in positional:
         if arg.arg == "result":
-            raise PyrattleError(
+            raise PyanttError(
                 "parameter name `result` is reserved (it is `pr.var.result` in contracts)",
                 Loc.from_node(arg),
             )
@@ -248,8 +248,8 @@ def _contract_args(
         (requires_clauses if kind == "requires" else ensures_clauses).extend(exprs)
     for kw in deco.keywords:
         if kw.arg not in ("requires", "ensures"):
-            raise PyrattleError(
-                f"unknown @pyrattle.contract argument `{kw.arg}` (expected requires=/ensures=)",
+            raise PyanttError(
+                f"unknown @pyantt.contract argument `{kw.arg}` (expected requires=/ensures=)",
                 Loc.from_node(kw),
             )
         target = requires_clauses if kw.arg == "requires" else ensures_clauses
@@ -261,7 +261,7 @@ def _clause_exprs(value: ast.expr, loc: Loc) -> list[ast.expr]:
     """A kwarg value: a tuple/list literal yields one clause per element."""
     if isinstance(value, (ast.Tuple, ast.List)):
         if not value.elts:
-            raise PyrattleError("empty clause tuple in @pyrattle.contract", loc)
+            raise PyanttError("empty clause tuple in @pyantt.contract", loc)
         return list(value.elts)
     return [value]
 
@@ -270,11 +270,11 @@ def _clause_call(arg: ast.expr, pr_aliases: frozenset[str]) -> tuple[str, list[a
     """A positional decorator arg: `pr.requires(e1, ...)` / `pr.ensures(e1, ...)`."""
     loc = Loc.from_node(arg)
     msg = (
-        "positional @pyrattle.contract arguments must be "
+        "positional @pyantt.contract arguments must be "
         "`pr.requires(...)` or `pr.ensures(...)` calls"
     )
     if not isinstance(arg, ast.Call):
-        raise PyrattleError(msg, loc)
+        raise PyanttError(msg, loc)
     func = arg.func
     if not (
         isinstance(func, ast.Attribute)
@@ -282,9 +282,9 @@ def _clause_call(arg: ast.expr, pr_aliases: frozenset[str]) -> tuple[str, list[a
         and isinstance(func.value, ast.Name)
         and func.value.id in pr_aliases
     ):
-        raise PyrattleError(msg, loc)
+        raise PyanttError(msg, loc)
     if arg.keywords:
-        raise PyrattleError(f"`pr.{func.attr}` takes only positional arguments", loc)
+        raise PyanttError(f"`pr.{func.attr}` takes only positional arguments", loc)
     if not arg.args:
-        raise PyrattleError(f"`pr.{func.attr}` takes at least one clause", loc)
+        raise PyanttError(f"`pr.{func.attr}` takes at least one clause", loc)
     return func.attr, list(arg.args)
