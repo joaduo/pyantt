@@ -74,9 +74,9 @@ let-bound facts in scope for the tactics, so the final
 `first_of (omega, grind)` needs no explicit hypothesis list, and a
 `×`-shaped ensures is usable conjunct-by-conjunct without projections.
 Callees are emitted before callers (topological order — AnTT names see
-only what stands above them); recursion and mutual recursion stay
-rejected (recursion points at Stage 5's `@pr.decreases`), as do
-cross-module/uncontracted calls and calls in contract expressions.
+only what stands above them); self-recursion verifies via `decreases=`
+(§4), mutual recursion stays rejected, as do cross-module/uncontracted
+calls and calls in contract expressions.
 
 ## 3. Loops — 🟡 bounded `for` landed; `while`/iterables still 🅷
 
@@ -142,7 +142,7 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
 Honest assessment: bounded `for` landed much as sketched; general `while`
 is not meaningfully verifiable without the manual-proof channel anyway.
 
-## 4. Recursion — ❌ today, 🅷 needs calls + a size metric
+## 4. Recursion — ✅ landed via `decreases=` + native-ℕ fuel
 
 ```rattle
 // Rattle: total recursion gives a size in proofs/Invariants.antt
@@ -154,21 +154,28 @@ fn fact(n: u64) -> u64
 ```
 
 ```python
-@pr.contract(ensures=pr.var.result == pr.old(pr.var.x))   # placeholder
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 1)
 def fact(n: int) -> int:
     if n == 0:
         return 1
     return n * fact(n - 1)
 ```
 
-Two blockers: calls (§2) and termination. Rattle's answer is `f-size` —
-a separately proved decreasing measure. PyAnTT translation:
-`@pr.decreases=pr.var.n` could generate a `f-size` obligation
-(`n > 0 → size (n-1) < size n`), discharged by the same tactic for
-linear measures (`n`, `n - k`). Structural recursion on ints is
-well-founded on `ℕ` via `up`/`down`, so `fact`/`fib`/`gcd` are in reach
-*once calls exist*; `ackermann`-style nested recursion needs the manual
-channel.
+Rattle's answer is `f-size` — a separately proved decreasing measure —
+and PyAnTT mirrors it: `decreases=<int expr>` on `@pr.contract`
+(defaulting to the first `int` parameter) gives the measure, and each
+self-call site generates a `f_size` obligation "instantiated measure `<`
+current measure". The encoding is the same native-`ℕ` fuel recursion
+the `for` helpers use (§3), not `WellFounded.fix`: a worker `f_rec`
+takes fuel `k` — `f_rec zero` runs the body with self-calls deadified,
+`f_rec (suc k)` rewires them to `f_rec k` — and `f p` supplies
+`up <measure>` as fuel. The worker's spec carries a `up m ≤ₙ k` premise
+so IHs stay valid implications under dead base-clause calls; `fact`,
+`fib` (two IHs, `one_part` args) and `gcd` (`decreases=b`,
+`a % b` measure via `mod-lt-abs`/`mod_nonneg`) all verify. Mutual
+recursion and self-calls inside `for` bodies stay rejected;
+`ackermann`-style nested self-calls fail `f_size` — the manual
+channel (§5) is the fallback.
 
 ## 5. Manual proofs — ✅ landed (in-place hole editing)
 
@@ -342,7 +349,8 @@ covered. `nonlocal`/`global` stay rejected.
 3. **Bounded `for i in range(n)`** via `ℕ` recursion (§3) — the most
    common Python loop shape.
 4. ~~**Tuples + `Optional`** (§7)~~ — **landed** (Stage 4).
-5. **Recursion + `decreases`** (§4) — after calls exist.
+5. ~~**Recursion + `decreases`** (§4)~~ — **landed** (Stage 5: fuel
+   recursion + per-site `f_size`).
 6. **Lists** (§7) — the real project; revisit after 1–5 prove the
    architecture scales.
 7. **Floats** (§6) — separate project; only with the manual-proof

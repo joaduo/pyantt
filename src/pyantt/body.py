@@ -10,10 +10,11 @@ Supported subset (everything else is rejected with a source location):
   helpers (see `loops.py`); no break/continue/else/return/nesting
 - ``pass``
 
-Every path must end in ``return``. There is no ``while``, recursion,
-attribute or subscript targets, ``try``, ``with``, walrus, or comprehensions.
+Every path must end in ``return``. There is no ``while``, attribute or
+subscript targets, ``try``, ``with``, walrus, or comprehensions.
 Calls to other same-module ``@pyantt.contract`` functions are supported;
-recursion, cross-module and uncontracted calls are rejected.
+cross-module and uncontracted calls are rejected. Self-recursion needs a
+``decreases=`` measure on the contract (see `frontend.py`).
 """
 
 from __future__ import annotations
@@ -73,11 +74,13 @@ class BodyCompiler:
         return_ty: Ty,
         symbols: dict[str, Signature] | None = None,
         self_name: str | None = None,
+        allow_recursion: bool = False,
     ) -> None:
         self.return_ty = return_ty
         self.params = params
         self.symbols = symbols if symbols is not None else {}
         self.self_name = self_name
+        self.allow_recursion = allow_recursion
         self.possibly_unbound: set[str] = set()
         self.loop_helpers: list[LoopHelper] = []
         self.loop_locals: set[str] = set()  # names scoped to a completed loop
@@ -609,9 +612,12 @@ class BodyCompiler:
                 loc,
             )
         name = func.id
-        if name == self.self_name:
+        if name == self.self_name and not self.allow_recursion:
             raise PyanttError(
-                "recursion is not supported yet (roadmap Stage 5: @pr.decreases)", loc
+                "recursion needs a decreasing measure — pass "
+                "`decreases=pr.var.<param>` to @pyantt.contract "
+                "(an int-sorted expression over the parameters)",
+                loc,
             )
         sig = self.symbols.get(name)
         if sig is None:

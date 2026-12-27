@@ -149,12 +149,24 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
 - Bodies may call other same-module `@contract` functions (`call` IR
   node, `value` = callee python name): `parse_file` does a signature
   pass first (forward refs OK), `BodyCompiler` gets `symbols`/`self_name`
-  (self-calls → Stage-5 message; cycles of length ≥ 2 → "mutual
-  recursion"). The backend topologically sorts emission (callees first)
-  and the caller's spec proof is a `let`-script: `let rq : <instantiated
-  requires> = first_of(…)` subgoals, then `let en : <instantiated
-  ensures×goal> = <callee>_spec args rq…` — let-bound facts are in scope
-  for tactics automatically, `×`-ensures need no projections.
+  (cycles of length ≥ 2 → "mutual recursion"). The backend topologically
+  sorts emission (callees first) and the caller's spec proof is a
+  `let`-script: `let rq : <instantiated requires> = first_of(…)`
+  subgoals, then `let en : <instantiated ensures×goal> = <callee>_spec
+  args rq…` — let-bound facts are in scope for tactics automatically,
+  `×`-ensures need no projections.
+- Self-recursion lands via `decreases=<int expr>` on `@contract`
+  (`Function.decreases`; auto-defaults to the first `int` param;
+  `pr.var.result` is out of scope in the measure). The backend emits
+  the native-ℕ fuel encoding — worker `f_rec` (`zero` clause = body
+  with self-calls deadified via `_deadify`/`_dead_expr`, `suc k` =
+  `f_rec k` at each site) + wrapper `f p = f_rec (up m) p` +
+  clause-style `f_rec_spec` (fuel premise `up m ≤ₙ k`; IHs and other
+  callees' specs are unapplied tactic *entries*, not lets — requires
+  live inside the clause goal) + one `f_size_i` decl per self-call site
+  (`_self_call_paths` collects `ite` path conditions, `_bool_prop`
+  turns them into prop binders, goal `m' < m`). Self-calls inside
+  `for` deltas are rejected in the frontend (helpers precede `f`).
 - `for i in range(…)` lowers to `LoopHelper`s on `Function.loops` (not
   `Function`s — no python surface): `loops.py` executes the body over
   affine forms `c_i·i + Σ cₖ·acc + residual` and classifies accumulators

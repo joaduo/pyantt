@@ -696,15 +696,152 @@ def f(x: int) -> int:
 """))
 
 
-def test_self_call_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="recursion.*Stage 5.*decreases"):
+def test_self_call_rejected_without_measure(tmp_path):
+    # no `decreases=` and no int parameter to auto-default to
+    with pytest.raises(PyanttError, match="decreasing measure"):
         parse_file(write(tmp_path, """
 import pyantt as pr
 
 @pr.contract(ensures=True)
+def f(x: bool) -> bool:
+    return f(x)
+"""))
+
+
+def test_self_call_auto_decreases_first_int_param(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
 def f(x: int) -> int:
+    if x <= 0:
+        return 0
     return f(x - 1)
 """))
+    (fn,) = fns
+    assert fn.recursive
+    assert fn.decreases is not None
+    assert fn.decreases.kind == "var" and fn.decreases.value == "x"
+
+
+def test_decreases_kwarg_parsed(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True, decreases=pr.var.b)
+def gcd(a: int, b: int) -> int:
+    if b == 0:
+        return a
+    return gcd(b, a % b)
+"""))
+    (fn,) = fns
+    assert fn.recursive
+    assert fn.decreases is not None
+    assert fn.decreases.kind == "var" and fn.decreases.value == "b"
+
+
+def test_decreases_compound_measure(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True, decreases=pr.var.n - pr.var.m)
+def f(n: int, m: int) -> int:
+    if n <= m:
+        return 0
+    return f(n - 1, m) + 1
+"""))
+    (fn,) = fns
+    assert fn.decreases is not None
+    assert fn.decreases.kind == "binop" and fn.decreases.value == "-"
+    assert fn.decreases.sort is Sort.INT
+
+
+def test_decreases_non_int_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="int-sorted measure"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True, decreases=pr.var.ok)
+def f(n: int, ok: bool) -> int:
+    if n <= 0:
+        return 0
+    return f(n - 1, ok)
+"""))
+
+
+def test_decreases_result_rejected(tmp_path):
+    with pytest.raises(PyanttError):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True, decreases=pr.var.result)
+def f(n: int) -> int:
+    if n <= 0:
+        return 0
+    return f(n - 1)
+"""))
+
+
+def test_decreases_tuple_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="single expression"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True, decreases=(pr.var.n, pr.var.m))
+def f(n: int, m: int) -> int:
+    return f(n, m)
+"""))
+
+
+def test_decreases_on_nonrecursive_function(tmp_path):
+    # stored on the Function but ignored by the backend (no self-calls)
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True, decreases=pr.var.n)
+def f(n: int) -> int:
+    return n + 1
+"""))
+    (fn,) = fns
+    assert not fn.recursive
+    assert fn.decreases is not None
+
+
+def test_recursive_call_in_for_loop_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="recursive calls inside `for`"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += f(0)
+    return s
+"""))
+
+
+def test_recursion_render_smoke(tmp_path):
+    """Recursive functions emit the worker/wrapper/spec/size encoding."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 1)
+def fact(n: int) -> int:
+    if n == 0:
+        return 1
+    return n * fact(n - 1)
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "fact_rec : ℕ → ℤ → ℤ" in antt
+    assert "fact_rec zero n" in antt
+    assert "fact_rec (suc k) n" in antt
+    assert "fact n = fact_rec (up (n)) n" in antt
+    assert "fact_rec_spec : (k : ℕ)" in antt
+    assert "≤ₙ" in antt
+    assert "fact_rec_spec k (n - 𝟙)" in antt
+    assert "fact_size_1" in antt
+    assert "(n - 𝟙) < n" in antt
 
 
 def test_mutual_recursion_rejected(tmp_path):

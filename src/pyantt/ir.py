@@ -321,5 +321,11 @@ class Function:
     ensures: tuple[Expr, ...] = ()  # PROP clauses; empty = Unit goal
     calls: tuple[str, ...] = ()  # python names of callees in `body` (sorted, deduped)
     loops: tuple[LoopHelper, ...] = ()  # generated helpers for `for` loops
+    decreases: Expr | None = None  # INT-sorted measure over params (`decreases=`)
     loc: Loc | None = None
     module: str = ""
+
+    @property
+    def recursive(self) -> bool:
+        """Whether `body` calls the function itself (needs `decreases`)."""
+        return self.name in self.calls

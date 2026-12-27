@@ -9,9 +9,9 @@ import ast
 from pathlib import Path
 
 from .body import BodyCompiler
-from .contracts import ContractContext, annotation_ty, translate_contract
+from .contracts import ContractContext, annotation_ty, translate_contract, _translate
 from .errors import Loc, PyanttError
-from .ir import Expr, Function, Param, Signature, Ty
+from .ir import Expr, Function, Param, Signature, Sort, Ty
 
 
 def parse_file(path: str | Path) -> list[Function]:
@@ -99,8 +99,8 @@ def _call_names(e: Expr, out: set[str]) -> None:
 
 
 def _check_call_cycles(functions: list[Function]) -> None:
-    """Reject call-graph cycles of length >= 2 (self-loops were already
-    rejected as recursion during body compilation)."""
+    """Reject call-graph cycles of length >= 2 (self-loops are the
+    `decreases`-measured recursion this stage supports)."""
     graph = {fn.name: fn.calls for fn in functions}
     locs = {fn.name: fn.loc for fn in functions}
     color: dict[str, int] = {}  # 1 = on stack, 2 = done
@@ -110,6 +110,8 @@ def _check_call_cycles(functions: list[Function]) -> None:
         color[n] = 1
         stack.append(n)
         for m in graph.get(n, ()):
+            if m == n:
+                continue  # self-recursion is allowed (carries `decreases`)
             c = color.get(m, 0)
             if c == 1:
                 i = stack.index(m)
@@ -232,10 +234,29 @@ def _extract_function(
 
     return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
 
-    requires_asts, ensures_asts = _contract_args(deco, pr_aliases, loc)
+    requires_asts, ensures_asts, decreases_ast = _contract_args(deco, pr_aliases, loc)
 
+    decreases_ir: Expr | None = None
+    if decreases_ast is not None:
+        # `decreases` is a *value-level* contract expression (an int-sorted
+        # measure over the parameters), not a clause — `in_requires=True`
+        # rejects `pr.var.result`.
+        ctx = ContractContext(params, return_ty, pr_aliases, var_aliases, True)
+        decreases_ir = _translate(decreases_ast, ctx)
+        if decreases_ir.sort is not Sort.INT:
+            raise PyanttError(
+                f"`decreases` must be an int-sorted measure, got {decreases_ir.sort.value}",
+                Loc.from_node(decreases_ast),
+            )
+
+    # Self-recursion is allowed when a measure is available: explicit
+    # `decreases=`, or the auto-default first `int` parameter.
+    allow_recursion = decreases_ir is not None or any(
+        p.ty is Ty.INT for p in param_list
+    )
     body_compiler = BodyCompiler(
-        params, return_ty, symbols=symbols, self_name=node.name
+        params, return_ty, symbols=symbols, self_name=node.name,
+        allow_recursion=allow_recursion,
     )
     body = body_compiler.compile(node.body)
 
@@ -250,7 +271,19 @@ def _extract_function(
     _call_names(body, calls)
     for helper in body_compiler.loop_helpers:
         for delta in helper.deltas:
-            _call_names(delta, calls)
+            delta_calls: set[str] = set()
+            _call_names(delta, delta_calls)
+            if node.name in delta_calls:
+                raise PyanttError(
+                    "recursive calls inside `for` loop bodies are not supported "
+                    "(the loop helper is emitted before the function)",
+                    helper.loc,
+                )
+            calls |= delta_calls
+    if node.name in calls and decreases_ir is None:
+        # auto-default: the first `int` parameter is the measure
+        first_int = next(p for p in param_list if p.ty is Ty.INT)
+        decreases_ir = Expr.var(first_int.name, Ty.INT, loc=first_int.loc)
     return Function(
         name=node.name,
         params=tuple(param_list),
@@ -260,6 +293,7 @@ def _extract_function(
         ensures=ensures_ir,
         calls=tuple(sorted(calls)),
         loops=tuple(body_compiler.loop_helpers),
+        decreases=decreases_ir,
         loc=loc,
         module=module_name,
     )
@@ -287,27 +321,40 @@ def _translate_clauses(
 
 def _contract_args(
     deco: ast.Call, pr_aliases: frozenset[str], loc: Loc
-) -> tuple[list[ast.expr], list[ast.expr]]:
+) -> tuple[list[ast.expr], list[ast.expr], ast.expr | None]:
     """Collect requires/ensures clause expressions from the decorator call.
 
     Sources: `requires=`/`ensures=` kwargs (a tuple/list literal splits
     into clauses) and positional `pr.requires(...)`/`pr.ensures(...)`
-    calls (each argument is one clause).
+    calls (each argument is one clause). `decreases=` is a single
+    int-sorted measure expression (not a clause) for recursive functions.
     """
     requires_clauses: list[ast.expr] = []
     ensures_clauses: list[ast.expr] = []
+    decreases: ast.expr | None = None
     for arg in deco.args:
         kind, exprs = _clause_call(arg, pr_aliases)
         (requires_clauses if kind == "requires" else ensures_clauses).extend(exprs)
     for kw in deco.keywords:
-        if kw.arg not in ("requires", "ensures"):
+        if kw.arg not in ("requires", "ensures", "decreases"):
             raise PyanttError(
-                f"unknown @pyantt.contract argument `{kw.arg}` (expected requires=/ensures=)",
+                f"unknown @pyantt.contract argument `{kw.arg}` (expected requires=/ensures=/decreases=)",
                 Loc.from_node(kw),
             )
+        if kw.arg == "decreases":
+            if decreases is not None:
+                raise PyanttError("duplicate `decreases=` argument", Loc.from_node(kw))
+            if isinstance(kw.value, (ast.Tuple, ast.List)):
+                raise PyanttError(
+                    "`decreases` takes a single expression (a tuple of measures "
+                    "is not supported yet)",
+                    Loc.from_node(kw),
+                )
+            decreases = kw.value
+            continue
         target = requires_clauses if kw.arg == "requires" else ensures_clauses
         target.extend(_clause_exprs(kw.value, Loc.from_node(kw)))
-    return requires_clauses, ensures_clauses
+    return requires_clauses, ensures_clauses, decreases
 
 
 def _clause_exprs(value: ast.expr, loc: Loc) -> list[ast.expr]:

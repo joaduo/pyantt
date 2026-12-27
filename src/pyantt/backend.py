@@ -52,6 +52,8 @@ _MODULE_OF = {
     "◌/◌": "native.Int", "◌%◌": "native.Int", "◌^◌": "native.Int",
     "◌<◌": "native.Int", "◌≤◌": "native.Int",
     "up": "native.Int", "one_part": "native.Int",
+    "mod-lt-abs": "native.Int", "mod_nonneg": "native.Int",
+    "abs_of_nonneg": "native.Int",
     "ℕ": "Prim.Native.Nat", "zero": "Prim.Native.Nat", "suc": "Prim.Native.Nat",
     "Bool": "std.Bool", "true": "std.Bool", "false": "std.Bool",
     "cond": "std.Bool", "not": "std.Bool", "beq": "std.Bool",
@@ -71,8 +73,12 @@ _MODULE_OF = {
 
 # antt name -> (module, real name) for imports that must be renamed:
 # `neg` exists in both native.Int (ℤ) and RattleIeee.Float; float negation
-# is imported as `fneg`.
-_IMPORT_ALIAS = {"fneg": ("RattleIeee.Float", "neg")}
+# is imported as `fneg`. `◌≤◌` on native ℕ (Prim.Native.Nat) comes in as
+# `◌≤ₙ◌` so it can't clash with the ℤ `◌≤◌`.
+_IMPORT_ALIAS = {
+    "fneg": ("RattleIeee.Float", "neg"),
+    "◌≤ₙ◌": ("Prim.Native.Nat", "◌≤◌"),
+}
 
 _FLOAT_BINOP_FN = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
 _FLOAT_CMP_FN = {"<": "lt", "<=": "le", ">": "lt", ">=": "le", "==": "eq", "!=": "ne"}
@@ -106,6 +112,10 @@ class _RenderCtx:
     loop_helpers: dict[str, LoopHelper] = field(default_factory=dict)  # helper id -> LoopHelper
     loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
+    # recursion encoding (set while rendering a recursive fn's worker):
+    self_pyname: str = ""  # python name of the recursive function
+    worker_name: str = ""  # antt name of its fuel-taking worker `f_rec`
+    fuel_name: str = ""  # antt name of the fuel binder in scope ("" = none)
 
     def use(self, antt_name: str) -> None:
         if antt_name in _IMPORT_ALIAS:
@@ -156,6 +166,11 @@ class _Renderer:
         if kind == "var":
             return self.ctx.param_names[str(e.value)]
         if kind == "call":
+            # Inside a recursive worker a self-call is `f_rec <fuel> args`.
+            if e.value == self.ctx.self_pyname and self.ctx.fuel_name:
+                name = self.ctx.worker_name
+                args = self._app_args(e.children)
+                return f"{name} {self.ctx.fuel_name} {args}".rstrip()
             name = self.ctx.antt_names[str(e.value)]
             if not e.children:
                 return name
@@ -175,6 +190,9 @@ class _Renderer:
             return f"of_nat ({self.render(e.children[0])})"
         if kind == "result":
             args = " ".join(self.ctx.param_names.values())
+            if self.ctx.fuel_name:
+                # worker spec: `result` means `f_rec <fuel> <params>`
+                args = f"{self.ctx.fuel_name} {args}".rstrip()
             return f"{self.ctx.fn_name} {args}".rstrip()
         if kind == "old":
             return self.render(e.children[0])
@@ -359,6 +377,8 @@ class _Renderer:
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
+        self.ctx.self_pyname = ""
+        self.ctx.fuel_name = ""
 
         lines: list[str] = []
         if fn.loc:
@@ -433,6 +453,8 @@ class _Renderer:
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
+        self.ctx.self_pyname = ""
+        self.ctx.fuel_name = ""
         f_name = param_names[LOOP_FUEL]
         cap_binders = [param_names[LOOP_CAP + c] for c, _ in h.caps]
         acc_binders = [param_names[LOOP_ACC + a] for a in h.accs]
@@ -532,6 +554,291 @@ class _Renderer:
         lines.append("")
         return "\n".join(lines)
 
+    def render_rec_function(
+        self,
+        fn: Function,
+        antt_name: str,
+        spec_name: str,
+        worker_name: str,
+        worker_spec_name: str,
+        size_names: list[str],
+        param_names: dict[str, str],
+        fuel_name: str,
+    ) -> str:
+        """Recursive function: fuel recursion on native ℕ (the same
+        pattern `render_loop_helper` uses for bounded loops).
+
+        `f p = <body with f(args')>` becomes — with measure `m = fn.decreases`:
+
+        ```antt
+        f_rec : ℕ → T… → R
+        f_rec zero p     = <body, each self-call ↦ dead const of sort R>
+        f_rec (suc k) p  = <body, each self-call ↦ f_rec k args'>
+
+        f : T… → R
+        f p = f_rec (up m) p
+
+        f_rec_spec : (k : ℕ) → (p : T)… → (up m ≤ₙ k → req… → ens[f_rec k p/result])
+        f_size_i   : (p : T)… → (req…) → (pathcond…) → (m'_i < m)   -- per site
+        f_spec     : (p : T)… → (req…) → ens                         -- public contract
+        ```
+
+        Running the body (with dead calls) at `zero` is what makes fuel
+        `up m` sufficient: `f_rec (up m)` allows `up m` nested calls plus
+        one top-level evaluation, exactly matching a chain that decreases
+        `m` by ≥ 1 per call. Each `f_rec_spec` IH carries the `up m' ≤ₙ k`
+        premise so dead base-clause calls can't fire it.
+        """
+        assert self.ctx is not None
+        m = fn.decreases
+        assert m is not None and m.sort is Sort.INT
+        ctx = self.ctx
+        ctx.fn_name = antt_name
+        ctx.param_names = param_names
+        ctx.self_pyname = fn.name
+        ctx.worker_name = worker_name
+        ctx.fuel_name = ""
+
+        lines: list[str] = []
+        if fn.loc:
+            lines.append(
+                f"-- {fn.module}.py:{fn.loc.line} `{fn.name}` "
+                f"(recursive, decreases {fn.decreases.kind})"
+            )
+        binders = " ".join(param_names[p.name] for p in fn.params)
+        dead = _deadify(fn.body, fn.name, fn.return_ty)
+        sites = _self_call_paths(fn.body, fn.name)
+        ctx.use("ℕ")
+        ctx.use("zero")
+        ctx.use("suc")
+
+        # worker: `f_rec zero p` evaluates the body with dead self-calls;
+        # `f_rec (suc k) p` recurs with `f_rec k` at each site.
+        ctx.fn_name = worker_name
+        sig_tys = ["ℕ", *(self._ty(p.ty) for p in fn.params), self._ty(fn.return_ty)]
+        lines.append(f"{worker_name} : {' → '.join(sig_tys)}")
+        lines.append(f"{worker_name} zero {binders} = {self.render(dead)}".rstrip())
+        ctx.fuel_name = fuel_name
+        lines.append(
+            f"{worker_name} (suc {fuel_name}) {binders} = {self.render(fn.body)}".rstrip()
+        )
+        lines.append("")
+
+        # wrapper: `f p = f_rec (up m) p`
+        ctx.fn_name = antt_name
+        ctx.fuel_name = ""
+        lines.append(f"{antt_name} : {' → '.join(sig_tys[1:])}")
+        fuel_arg = Expr("tonat", Sort.NAT, children=(m,))
+        arg_exprs = (fuel_arg, *(Expr.var(p.name, p.ty) for p in fn.params))
+        lines.append(
+            f"{antt_name} {binders} = {worker_name} {self._app_args(arg_exprs)}".rstrip()
+        )
+        lines.append("")
+
+        # worker spec: clause-style recursive proof. `result` renders as
+        # `f_rec <fuel> <params>` while `ctx.fuel_name` is set.
+        ctx.fn_name = worker_name
+        ctx.fuel_name = fuel_name
+        ctx.use("◌≤ₙ◌")
+        fuel_prem = f"({self.render(Expr('tonat', Sort.NAT, children=(m,)))} ≤ₙ {fuel_name})"
+        spec_goal = " → ".join(
+            [fuel_prem, *(f"({self.render(r)})" for r in fn.requires), f"({self._ensures_goal(fn)})"]
+        )
+        telescope = [
+            f"({fuel_name} : ℕ)",
+            *(f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params),
+        ]
+        lines.append(f"{worker_spec_name} : {' → '.join(telescope)} → {spec_goal}")
+        unfold_names = [worker_name]
+        for h in fn.loops:
+            unfold_names.append(ctx.loop_names[h.id])
+        if any(
+            _expr_has_kind(t, "isnone")
+            for t in (fn.body, *fn.requires, *fn.ensures)
+        ):
+            unfold_names.append("Option-elim")
+            ctx.use("Option-elim")
+        lines.append(f"unfolding {' '.join(unfold_names)}")
+        taken = set(param_names.values()) | {fuel_name} | set(ctx.antt_names.values())
+        zero_proof = self._worker_proof(
+            fn, dead, worker_spec_name, fuel_name, taken, f"{worker_spec_name}_base"
+        )
+        lines.append(f"{worker_spec_name} zero {binders} = {zero_proof}".rstrip())
+        suc_proof = self._worker_proof(
+            fn, fn.body, worker_spec_name, fuel_name, taken, f"{worker_spec_name}_step"
+        )
+        lines.append(
+            f"{worker_spec_name} (suc {fuel_name}) {binders} = {suc_proof}".rstrip()
+        )
+        lines.append("")
+
+        # public spec: the caller-facing contract, discharged by applying
+        # the worker spec at the actual fuel `up m` — `f_rec` stays opaque.
+        ctx.fn_name = antt_name
+        ctx.fuel_name = ""
+        telescope = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
+        for r in fn.requires:
+            telescope.append(f"({self.render(r)})")
+        lines.append(f"{spec_name} : {' → '.join([*telescope, self._ensures_goal(fn)])}")
+        lines.append(f"unfolding {antt_name}")
+        clause_args = [param_names[p.name] for p in fn.params]
+        taken = set(clause_args) | set(ctx.antt_names.values())
+        for _ in fn.requires:
+            hyp = self._hyp_name(taken)
+            taken.add(hyp)
+            clause_args.append(hyp)
+        if ctx.holes:
+            lines.append(f"{spec_name} {' '.join(clause_args)} = ?{spec_name}".rstrip())
+        else:
+            up_m = self.render(Expr("tonat", Sort.NAT, children=(m,)))
+            apply = f"{worker_spec_name} ({up_m}) {binders}".rstrip()
+            trees = [m, *fn.requires, *fn.ensures, fn.body]
+            sets = self._arith_args(trees, [m], [m]) + [apply]
+            lst = f"({', '.join(sets)})"
+            lines.append(
+                f"{spec_name} {' '.join(clause_args)} = "
+                f"first_of (omega {lst}, grind {lst})".rstrip()
+            )
+        lines.append("")
+
+        # size obligations — after `f`/`f_spec` since instantiated measures
+        # and path conditions may mention self-calls, rendered via the
+        # public `f`.
+        for i, (site, path) in enumerate(sites):
+            lines.append(self._size_decl(fn, size_names[i], site, path, param_names))
+        return "\n".join(lines)
+
+    def _size_decl(
+        self,
+        fn: Function,
+        size_name: str,
+        site: Expr,
+        path: tuple[tuple[Expr, bool], ...],
+        param_names: dict[str, str],
+    ) -> str:
+        """One `f_size` decl: under `requires` and the `ite` path
+        conditions leading to `site`, the measure at the call arguments
+        is strictly below the measure at the parameters (`m' < m`)."""
+        assert self.ctx is not None
+        m = fn.decreases
+        assert m is not None
+        pmap = {p.name: a for p, a in zip(fn.params, site.children)}
+        m_inst = _subst_contract(m, pmap, site)
+        goal = Expr("cmp", Sort.PROP, value="<", children=(m_inst, m))
+        props = [_bool_prop(c, pol) for c, pol in path]
+
+        lines: list[str] = []
+        loc = f" at {fn.module}.py:{site.loc.line}" if site.loc else ""
+        lines.append(f"-- decreases check: recursive call{loc}")
+        telescope = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
+        for r in fn.requires:
+            telescope.append(f"({self.render(r)})")
+        for pr in props:
+            telescope.append(f"({self.render(pr)})")
+        lines.append(f"{size_name} : {' → '.join(telescope)} → {self.render(goal)}")
+        clause_args = [param_names[p.name] for p in fn.params]
+        taken = set(clause_args) | set(self.ctx.antt_names.values())
+        for _ in range(len(fn.requires) + len(path)):
+            hyp = self._hyp_name(taken)
+            taken.add(hyp)
+            clause_args.append(hyp)
+        if self.ctx.holes:
+            lines.append(f"{size_name} {' '.join(clause_args)} = ?{size_name}".rstrip())
+        else:
+            sets = self._arith_args(
+                [m_inst, m, *props, *fn.requires], [], [m_inst, m]
+            )
+            lst = f"({', '.join(sets)})"
+            lines.append(
+                f"{size_name} {' '.join(clause_args)} = "
+                f"first_of (omega {lst}, grind {lst})".rstrip()
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    def _worker_proof(
+        self,
+        fn: Function,
+        clause_body: Expr,
+        worker_spec_name: str,
+        fuel_name: str,
+        taken: set[str],
+        hole: str,
+    ) -> str:
+        """Proof term for one `f_rec_spec` clause: one IH entry
+        `f_rec_spec <fuel> <args'>` per self-call site and one unapplied
+        `callee_spec <args'>` entry per other call site — both are
+        implication-shaped hypotheses the goal's tactics fire under the
+        in-goal requires/fuel premises (unlike `render_function`'s spec,
+        a clause proof can't `let rq` — the function's requires aren't
+        binders here). Loop-helper en-lets are unconditional equations and
+        stay lets. The `zero` clause's body is deadified — no self-sites."""
+        assert self.ctx is not None
+        m = fn.decreases
+        assert m is not None
+        self.ctx.fuel_name = fuel_name
+        self_sites = [s for s, _ in _self_call_paths(clause_body, fn.name)]
+        ihs = [
+            f"{worker_spec_name} {fuel_name} {self._app_args(s.children)}".rstrip()
+            for s in self_sites
+        ]
+        measures = [m]
+        for s in self_sites:
+            pmap = {p.name: a for p, a in zip(fn.params, s.children)}
+            measures.append(_subst_contract(m, pmap, s))
+        instantiated, loop_lets, loop_goal_exprs = self._collect_sites(
+            clause_body, fn.name, taken
+        )
+        entries = [
+            f"{self.ctx.spec_names[callee.name]} "
+            f"{self._app_args(site.children)}".rstrip()
+            for callee, site, _, _ in instantiated
+        ]
+        trees = [clause_body, *fn.requires, *fn.ensures, *measures] + loop_goal_exprs
+        for _, _, reqs, ens in instantiated:
+            trees += reqs + ens
+        sets = self._arith_args(trees, measures) + ihs + entries
+        if self.ctx.holes:
+            return f"?{hole}"
+        lst = f"({', '.join(sets)})"
+        final = f"first_of (omega {lst}, grind {lst})"
+        return " ".join([*loop_lets, final])
+
+    def _arith_args(
+        self,
+        trees: list[Expr],
+        up_atoms: list[Expr],
+        mod_trees: list[Expr] | None = None,
+    ) -> list[str]:
+        """Tactic list entries for arithmetic goals: `linear` [+
+        `division`], [`mod-lt-abs`/`mod_nonneg`/`abs_of_nonneg` per `a % b`
+        in `mod_trees` (default `up_atoms`)], [`one_part q` per `up q`
+        atom]."""
+        sets = ["linear"]
+        self.ctx.use("linear")  # type: ignore[union-attr]
+        if any(self._uses_divmod(t) for t in trees):
+            sets.append("division")
+            self.ctx.use("division")  # type: ignore[union-attr]
+        atoms: list[Expr] = []
+        for t in (up_atoms if mod_trees is None else mod_trees):
+            _mod_atoms(t, atoms)
+        if atoms:
+            self.ctx.use("mod-lt-abs")  # type: ignore[union-attr]
+            self.ctx.use("mod_nonneg")  # type: ignore[union-attr]
+            self.ctx.use("abs_of_nonneg")  # type: ignore[union-attr]
+        for a in dict.fromkeys(atoms):
+            sets.append(f"mod-lt-abs ({self.render(a)})")
+            sets.append(f"mod_nonneg ({self.render(a)})")
+        if atoms:
+            sets.append("abs_of_nonneg")
+        one_parts = list(up_atoms)
+        for t in trees:
+            _tonat_sources(t, one_parts)
+        for q in dict.fromkeys(one_parts):
+            self.ctx.use("one_part")  # type: ignore[union-attr]
+            sets.append(f"one_part ({self.render(q)})")
+        return sets
+
     def _ensures_goal(self, fn: Function) -> str:
         """Ensures clauses conjoined with `×`; empty -> `Unit {0}`."""
         if not fn.ensures:
@@ -566,69 +873,9 @@ class _Renderer:
         signature under `antt check --allow-holes`; the cascade's imports
         are still recorded so a hand-filled proof can use them.
         """
-        sites = _call_sites(fn.body)
-        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
-        for site in sites:
-            callee = self.ctx.module_fns[str(site.value)]  # type: ignore[union-attr]
-            pmap = {p.name: a for p, a in zip(callee.params, site.children)}
-            instantiated.append(
-                (
-                    callee,
-                    site,
-                    [_subst_contract(r, pmap, site) for r in callee.requires],
-                    [_subst_contract(e, pmap, site) for e in callee.ensures],
-                )
-            )
-
-        # Loop helpers: for each `loopcall` site an `en` let instantiates
-        # the helper's affine invariant at the actual fuel/cap/acc args:
-        #   let en : (L fuel args).j ≡ acc_j + of_nat fuel · d_j [× …]
-        #         = L_spec fuel args in
-        # Callees inside instantiated Ψs get their own rq/en lets too.
-        loop_lets: list[str] = []
-        loop_goal_exprs: list[Expr] = []
-        for site in _loop_sites(fn.body):
-            h = self.ctx.loop_helpers[str(site.value)]  # type: ignore[union-attr]
-            ncap = len(h.caps)
-            pmap = {LOOP_FUEL: site.children[0]}
-            pmap.update(
-                {LOOP_CAP + c: a for (c, _), a in zip(h.caps, site.children[1:1 + ncap])}
-            )
-            pmap.update(
-                {LOOP_ACC + a: e for a, e in zip(h.accs, site.children[1 + ncap:])}
-            )
-            en_exprs: list[Expr] = []
-            for j, (a, d) in enumerate(zip(h.accs, h.deltas)):
-                lhs = (
-                    site
-                    if len(h.accs) == 1
-                    else Expr.proj(site, j)
-                )
-                psi = _subst_contract(_loop_psi(a, d), pmap, site)
-                en_exprs.append(
-                    Expr("cmp", Sort.PROP, value="==", children=(lhs, psi))
-                )
-                for cs in _call_sites(psi):
-                    callee = self.ctx.module_fns[str(cs.value)]  # type: ignore[union-attr]
-                    cpmap = {p.name: a for p, a in zip(callee.params, cs.children)}
-                    instantiated.append(
-                        (
-                            callee,
-                            cs,
-                            [_subst_contract(r, cpmap, cs) for r in callee.requires],
-                            [_subst_contract(e, cpmap, cs) for e in callee.ensures],
-                        )
-                    )
-            loop_goal_exprs.extend(en_exprs)
-            en_type = (
-                en_exprs[0]
-                if len(en_exprs) == 1
-                else Expr("all", Sort.PROP, children=tuple(en_exprs))
-            )
-            en = _fresh("en", taken)
-            app = f"{self.ctx.loop_spec_names[h.id]} {self._app_args(site.children)}"  # type: ignore[union-attr]
-            loop_lets.append(f"let {en} : ({self.render(en_type)}) = {app} in")
-
+        instantiated, loop_lets, loop_goal_exprs = self._collect_sites(
+            fn.body, None, taken
+        )
         trivial = not fn.ensures or all(
             e.kind == "pconst" and e.value for e in fn.ensures
         )
@@ -657,7 +904,95 @@ class _Renderer:
         final = "tt" if trivial else f"first_of (omega {lst}, grind {lst})"
         if not instantiated and not loop_lets:
             return final
+        return " ".join(
+            [*self._callee_lets(instantiated, taken), *loop_lets, final]
+        )
 
+    def _collect_sites(
+        self, body: Expr, skip_value: str | None, taken: set[str]
+    ) -> tuple[
+        list[tuple[Function, Expr, list[Expr], list[Expr]]],
+        list[str],
+        list[Expr],
+    ]:
+        """Instantiate callee contracts at `call` sites (post-order) and
+        build `en` lets for `loopcall` sites. A site whose `value` is
+        `skip_value` — a self-call being re-encoded as an IH entry by the
+        recursion worker — is excluded. Returns (instantiated sites, loop
+        en-let lines, loop goal exprs for the ruleset scan)."""
+        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
+        for site in _call_sites(body):
+            if site.value == skip_value:
+                continue
+            callee = self.ctx.module_fns[str(site.value)]  # type: ignore[union-attr]
+            pmap = {p.name: a for p, a in zip(callee.params, site.children)}
+            instantiated.append(
+                (
+                    callee,
+                    site,
+                    [_subst_contract(r, pmap, site) for r in callee.requires],
+                    [_subst_contract(e, pmap, site) for e in callee.ensures],
+                )
+            )
+
+        # Loop helpers: for each `loopcall` site an `en` let instantiates
+        # the helper's affine invariant at the actual fuel/cap/acc args:
+        #   let en : (L fuel args).j ≡ acc_j + of_nat fuel · d_j [× …]
+        #         = L_spec fuel args in
+        # Callees inside instantiated Ψs get their own rq/en lets too.
+        loop_lets: list[str] = []
+        loop_goal_exprs: list[Expr] = []
+        for site in _loop_sites(body):
+            h = self.ctx.loop_helpers[str(site.value)]  # type: ignore[union-attr]
+            ncap = len(h.caps)
+            pmap = {LOOP_FUEL: site.children[0]}
+            pmap.update(
+                {LOOP_CAP + c: a for (c, _), a in zip(h.caps, site.children[1:1 + ncap])}
+            )
+            pmap.update(
+                {LOOP_ACC + a: e for a, e in zip(h.accs, site.children[1 + ncap:])}
+            )
+            en_exprs: list[Expr] = []
+            for j, (a, d) in enumerate(zip(h.accs, h.deltas)):
+                lhs = (
+                    site
+                    if len(h.accs) == 1
+                    else Expr.proj(site, j)
+                )
+                psi = _subst_contract(_loop_psi(a, d), pmap, site)
+                en_exprs.append(
+                    Expr("cmp", Sort.PROP, value="==", children=(lhs, psi))
+                )
+                for cs in _call_sites(psi):
+                    if cs.value == skip_value:
+                        continue
+                    callee = self.ctx.module_fns[str(cs.value)]  # type: ignore[union-attr]
+                    cpmap = {p.name: a for p, a in zip(callee.params, cs.children)}
+                    instantiated.append(
+                        (
+                            callee,
+                            cs,
+                            [_subst_contract(r, cpmap, cs) for r in callee.requires],
+                            [_subst_contract(e, cpmap, cs) for e in callee.ensures],
+                        )
+                    )
+            loop_goal_exprs.extend(en_exprs)
+            en_type = (
+                en_exprs[0]
+                if len(en_exprs) == 1
+                else Expr("all", Sort.PROP, children=tuple(en_exprs))
+            )
+            en = _fresh("en", taken)
+            app = f"{self.ctx.loop_spec_names[h.id]} {self._app_args(site.children)}"  # type: ignore[union-attr]
+            loop_lets.append(f"let {en} : ({self.render(en_type)}) = {app} in")
+        return instantiated, loop_lets, loop_goal_exprs
+
+    def _callee_lets(
+        self,
+        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]],
+        taken: set[str],
+    ) -> list[str]:
+        """`let rq/en` lines for instantiated callee contracts."""
         lets: list[str] = []
         for callee, site, reqs, ens in instantiated:
             rq_names: list[str] = []
@@ -678,7 +1013,7 @@ class _Renderer:
                 if rq_names:
                     app += " " + " ".join(rq_names)
                 lets.append(f"let {en} : ({goal}) = {app} in")
-        return " ".join([*lets, *loop_lets, final])
+        return lets
 
     @staticmethod
     def _uses_divmod(e: Expr) -> bool:
@@ -708,6 +1043,108 @@ def _scalar_ty(sort: Sort) -> Ty:
     ty = ty_of_sort(sort)
     assert ty is not None, f"non-scalar sort {sort}"
     return ty
+
+
+def _dead_expr(ty: Ty) -> Expr:
+    """A syntactically valid inhabitant of `ty` — the `f_rec zero` clause's
+    replacement for self-calls that the fuel discipline never reaches."""
+    if ty.kind == "int":
+        return Expr.const(0)
+    if ty.kind == "bool":
+        return Expr.const(False)
+    if ty.kind == "float":
+        return Expr.const(0.0)
+    if ty.kind == "option":
+        return Expr.none(ty)
+    if ty.kind == "tuple":
+        return Expr.tuple(tuple(_dead_expr(a) for a in ty.args), ty=ty)
+    raise PyanttError(f"cannot make a dead value of type kind {ty.kind!r}")
+
+
+def _deadify(e: Expr, self_name: str, ret_ty: Ty) -> Expr:
+    """Replace self-`call` nodes with dead constants — the body of the
+    `f_rec zero` clause, where no fuel remains for a nested call."""
+    if e.kind == "call" and e.value == self_name:
+        return _dead_expr(ret_ty)
+    if e.children:
+        children = tuple(_deadify(c, self_name, ret_ty) for c in e.children)
+        if e.kind == "proj" and children[0].kind == "tuple":
+            # proj on the fresh dead literal — collapse like the frontend does
+            return children[0].children[int(e.value)]
+        return dataclasses.replace(e, children=children)
+    return e
+
+
+def _self_call_paths(
+    body: Expr, self_name: str
+) -> list[tuple[Expr, tuple[tuple[Expr, bool], ...]]]:
+    """Self-`call` nodes in post-order, each with the `ite` path
+    conditions enclosing it — `(Bool test, taken polarity)` pairs. A call
+    inside a test sits at the enclosing path level."""
+    out: list[tuple[Expr, tuple[tuple[Expr, bool], ...]]] = []
+
+    def walk(e: Expr, path: tuple[tuple[Expr, bool], ...]) -> None:
+        if e.kind == "ite":
+            c, t, el = e.children
+            walk(c, path)
+            walk(t, (*path, (c, True)))
+            walk(el, (*path, (c, False)))
+            return
+        for ch in e.children:
+            walk(ch, path)
+        if e.kind == "call" and e.value == self_name:
+            out.append((e, path))
+
+    walk(body, ())
+    # `a, b = f(…)` duplicates the call node — one obligation per *distinct*
+    # site (structural equality keeps same-located duplicates out).
+    return list(dict.fromkeys(out))
+
+
+def _bool_prop(e: Expr, pol: bool) -> Expr:
+    """A Bool test as a proposition (`pol`=True) or its negation — the
+    path-condition binders of `f_size` decls."""
+    if e.kind == "not":
+        return _bool_prop(e.children[0], not pol)
+    if e.kind == "binop" and e.value in ("&&", "||"):
+        # && true → a × b;  || true → a ⊎ b;  && false → ¬a ⊎ ¬b;  || false → ¬a × ¬b
+        kind = "pand" if (e.value == "&&") == pol else "por"
+        return Expr(
+            kind, Sort.PROP,
+            children=tuple(_bool_prop(c, pol) for c in e.children),
+        )
+    if e.kind == "cmp" and e.sort is Sort.BOOL:
+        op = str(e.value)
+        if e.children[0].sort is Sort.INT:
+            # int comparisons translate to prop-level comparisons
+            if not pol:
+                op = {"<": ">=", "<=": ">", ">": "<=", ">=": "<",
+                      "==": "!=", "!=": "=="}[op]
+            return Expr("cmp", Sort.PROP, value=op, children=e.children)
+        # other Bool tests (float/bool cmp, calls, vars): `e ≡ true/false`
+        return Expr(
+            "cmp", Sort.PROP, value="==",
+            children=(e, Expr.const(pol)),
+        )
+    if e.kind == "isnone":
+        x = e.children[0]
+        op = "==" if (e.value == "is_none") == pol else "!="
+        return Expr("cmp", Sort.PROP, value=op, children=(x, Expr.none(x.ty)))
+    if e.kind == "const" and e.sort is Sort.BOOL:
+        return Expr("pconst", Sort.PROP, value=bool(e.value) == pol)
+    return Expr(
+        "cmp", Sort.PROP, value="==",
+        children=(e, Expr.const(pol)),
+    )
+
+
+def _mod_atoms(e: Expr, out: list[Expr]) -> None:
+    """Collect the dividend of every `a % b` binop — each needs
+    `mod-lt-abs`/`mod_nonneg`/`abs_of_nonneg` tactic entries."""
+    if e.kind == "binop" and e.value == "%":
+        out.append(e.children[0])
+    for c in e.children:
+        _mod_atoms(c, out)
 
 
 def _expr_has_kind(e: Expr, kind: str) -> bool:
@@ -880,6 +1317,20 @@ def render_project(
         loop_helpers: dict[str, LoopHelper] = {}
         loop_names: dict[str, str] = {}
         loop_spec_names: dict[str, str] = {}
+        # recursion encoding: worker `f_rec`, its spec, and one `f_size_i`
+        # decl per self-call site
+        rec_names: dict[str, tuple[str, str, list[str]]] = {}
+        for fn in fns:
+            if not fn.recursive:
+                continue
+            worker = sanitize(f"{antt_names[fn.name]}_rec", used_names)
+            worker_spec = sanitize(f"{worker}_spec", used_names)
+            n_sites = len(_self_call_paths(fn.body, fn.name))
+            sizes = [
+                sanitize(f"{antt_names[fn.name]}_size_{i + 1}", used_names)
+                for i in range(n_sites)
+            ]
+            rec_names[fn.name] = (worker, worker_spec, sizes)
         for fn in fns:
             for h in fn.loops:
                 loop_helpers[h.id] = h
@@ -918,9 +1369,23 @@ def render_project(
                 )
             fn_used = {antt_fn}
             param_names = {p.name: sanitize(p.name, fn_used) for p in fn.params}
-            chunks.append(
-                renderer.render_function(fn, antt_fn, spec_names[fn.name], param_names)
-            )
+            if fn.recursive:
+                worker, worker_spec, sizes = rec_names[fn.name]
+                fuel = sanitize(
+                    "k", {*param_names.values(), antt_fn, worker, worker_spec, *sizes}
+                )
+                chunks.append(
+                    renderer.render_rec_function(
+                        fn, antt_fn, spec_names[fn.name], worker, worker_spec,
+                        sizes, param_names, fuel,
+                    )
+                )
+            else:
+                chunks.append(
+                    renderer.render_function(
+                        fn, antt_fn, spec_names[fn.name], param_names
+                    )
+                )
         imports = renderer.ctx.imports
         header = [f"-- Generated by PyAnTT from {module}.py — do not edit by hand."]
         for mod in sorted(imports):

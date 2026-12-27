@@ -176,10 +176,48 @@ Semantic deltas vs Python:
 - Calls in contract expressions stay forbidden — `ensures` cannot
   mention another function.
 
+### Recursion (`decreases=`)
+
+A function may call **itself** when a decreasing measure is known:
+
+- `decreases=<expr>` on `@pr.contract` — a single `int`-sorted
+  expression over the parameters (the same contract-expression language
+  as `requires`, minus `pr.var.result`). Example:
+  `decreases=pr.var.b` for `gcd`, `decreases=pr.var.n - pr.var.m` for a
+  compound measure.
+- If `decreases=` is omitted, it defaults to the **first `int`
+  parameter** — `fact`/`fib`/`sum_to` need no annotation. A function
+  that calls itself with neither `decreases=` nor an `int` parameter is
+  rejected.
+
+The encoding is native-`ℕ` fuel recursion (the same pattern `for`
+helpers use): a worker `f_rec` takes fuel `k` first — `f_rec zero` runs
+the body with self-calls replaced by dead constants, `f_rec (suc k)`
+rewires them to `f_rec k` — and the public `f` supplies `up <measure>`
+as fuel. Each self-call site gets a `f_size` obligation "the
+instantiated measure is strictly below the current measure", so a
+non-decreasing call (`return f(n)`) is rejected by `antt check` on that
+decl. The worker's spec is proved by clauses mirroring `f_rec`; each
+call site's induction hypothesis carries an `up m' ≤ₙ k` premise, and
+requires live *inside* the goal so IHs are usable as implications.
+
+Caveats:
+
+- **Mutual recursion stays rejected** (`f → g → f` reports the cycle).
+- Self-calls inside `for` loop bodies are rejected (the loop helper is
+  emitted before the function exists).
+- The measure only needs to *decrease* at each site — the arguments
+  themselves are free (`gcd(b, a % b)` verifies; `a % b`'s bound comes
+  from `native.Int`'s `mod-lt-abs`/`mod_nonneg` lemmas).
+- Nested self-calls in arguments (`f(f(n-1))`, Ackermann-shaped) fail
+  the size obligation — the manual-proof channel (`?` holes) is the
+  fallback.
+
 ### Explicitly rejected (with a source location)
 
-`while` loops, recursion and mutual recursion (calls form an
-acyclic graph), calls to anything but a same-module contract function —
+`while` loops, mutual recursion (a call cycle of length ≥ 2 —
+self-recursion verifies via `decreases=`), calls to anything but a
+same-module contract function —
 builtins (`len`, `abs`), uncontracted `def`s, `obj.m()`, cross-module
 names — keyword or `*args` call arguments, mutation of parameters,
 attribute access, non-literal or negative or out-of-range tuple
@@ -205,8 +243,8 @@ native code. The contrast is instructive.
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
 | First-class types | `int` (`ℤ`), `bool`, `float`, `tuple[…]` (`×`), `Optional` (`Option`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
-| Control flow | `if`/`elif`/`else` + `for i in range(…)` + calls between contracted functions | `for`, `while`, `loop`, `match`, recursion |
-| Termination | `for` fuel is `up (b - a)` — termination is free | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
+| Control flow | `if`/`elif`/`else` + `for i in range(…)` + calls between contracted functions + self-recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
+| Termination | `for` fuel is `up (b - a)`; recursion fuel is `up <measure>` + a `f_size` obligation per call site | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
 | Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
 | Proofs | `first_of (omega, grind)`, else hand-edited `?` holes via `check --project` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
 | User lemmas | Hand-filled proof terms only; no rule-set extension | First-class: `pub` lemmas join the tactic's rule set |
@@ -217,8 +255,9 @@ Two consequences worth stating plainly:
 
 - **PyAnTT is a strict subset of what Rattle can even express.** There
   is no way to state "the output is a permutation of the input", "this
-  loop preserves `i ≤ len`", or "`f` terminates" — the IR has no lists,
-  no heap, no quantifiers, and no recursion.
+  loop preserves `i ≤ len`", or a `while` variant — the IR has no lists,
+  no heap, no quantifiers, and no unbounded loops (self-recursion does
+  verify, via `decreases=` measures).
 - **Rattle's answer to a hard goal is "prove it yourself".** Rattle
   generates open goals with the facts in scope and expects the user to
   discharge them with lemmas and tactics. PyAnTT emits one fixed tactic

@@ -737,3 +737,132 @@ def f(a: int, b: int) -> tuple[int, int]:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
+
+
+# -- recursion ------------------------------------------------------------
+
+
+def test_recursion_fact_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 1)
+def fact(n: int) -> int:
+    if n == 0:
+        return 1
+    return n * fact(n - 1)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recursion_fib_two_sites_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 0)
+def fib(n: int) -> int:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recursion_gcd_decreases_kwarg_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=(pr.var.a >= 0, pr.var.b >= 0),
+    ensures=pr.var.result >= 0,
+    decreases=pr.var.b,
+)
+def gcd(a: int, b: int) -> int:
+    if b == 0:
+        return a
+    return gcd(b, a % b)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recursion_compound_measure_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=(pr.var.n >= 0, pr.var.m >= 0), ensures=pr.var.result >= 0,
+             decreases=pr.var.n - pr.var.m)
+def countdown(n: int, m: int) -> int:
+    if n <= m:
+        return 0
+    return 1 + countdown(n - 1, m)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recursion_non_decreasing_rejected(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def bad(n: int) -> int:
+    return bad(n) + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_recursion_increases_rejected(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0)
+def bad(n: int) -> int:
+    if n <= 0:
+        return 0
+    return bad(n + 1)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_recursion_calls_other_contract(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= 0)
+def square(x: int) -> int:
+    return x * x
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 0)
+def sumsq(n: int) -> int:
+    if n <= 0:
+        return 0
+    return square(n) + sumsq(n - 1)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_recursion_tuple_and_option_returns(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.n >= 0)
+def probe(n: int) -> int | None:
+    if n <= 0:
+        return None
+    return probe(n - 1)
+
+@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result[0] >= 0)
+def pair(n: int) -> tuple[int, int]:
+    if n <= 0:
+        return (0, 0)
+    a, b = pair(n - 1)
+    return (a + 1, b)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
