@@ -123,6 +123,13 @@ v = pr.var  # optional alias, module level, before the def
   `pr.is_some(v.o)` / `v.o is not None` mean `¬ (o ≡ none)`. `pr.some(e)`
   builds an `Option` for comparisons (`v.result == pr.some(5)`).
   Ordering ops (`<`, `<=`, …) on tuples/options stay rejected.
+- **Lists in contracts**: parameters/results may be `list[T]`.
+  `pr.len(v.xs)` is `of_nat (length xs)` — an `int`. `v.xs[i]` (any
+  `int` index expression) is `get_elem? xs (up i)` — an `Option`, so
+  `v.xs[0] == 5` compares `Option`-wise: the plain side is implicitly
+  `some`-wrapped, matching `pr.some(5)`. List literals in contracts
+  (`v.result == [1, 2]`) work element-type-checked. Ordering ops on
+  lists stay rejected; there is no quantification over elements (§3.1).
 
 ### `for i in range(…)` loops
 
@@ -163,6 +170,48 @@ Semantic deltas vs Python:
   `b − a ≤ 0` branch that clamps anyway.
 - An `if` statement inside a loop is allowed only when it assigns
   nothing (a pure `if` is a no-op for the value analysis).
+
+### `for x in xs` — iteration over lists
+
+`for x in xs` (any `list[T]`-typed expression as the source; tuple
+targets `for a, b in pairs` unpack each element) also verifies without
+invariants: the loop lowers to a generated helper recursing on the list
+spine — `L [] c a = a`, `L (x ∷ rest) c a = L rest c step` — whose
+clause-style spec is a proved per-accumulator invariant. The same two
+statement shapes are recognized:
+
+- **Accumulators** — `a += e` / `a -= e` (`int`) and `a += [e]` /
+  `a = a + ys` (`list`). An element-free `int` delta gets the closed
+  form `a + of_nat (length xs) · d`; an element-dependent delta `d(x)`
+  gets a generated *shadow function* `E` — itself a spine recursion
+  accumulating `d` per element — and the spec says `a_final ≡ a₀ + E xs`
+  (resp. `a₀ ++ E xs` for lists). The special case `a += [x]` (a delta
+  literally equal to the element singleton) needs no shadow: the
+  invariant is `a_final ≡ a₀ ++ xs` directly.
+- **Recomputed variables** — `x = E` where `E` mentions only caps and
+  accumulators, resolved like the `range` case: the value after the
+  last iteration, guarded so an empty list keeps the pre-loop value.
+
+Rejections mirror `range` loops: `break`/`continue`/`return`/`else`,
+nested loops, `if`-conditional updates, coupled accumulators, deltas
+mentioning loop-carried non-acc variables, and non-plain targets
+(`for xs[0]`, `for (x, y)` nested deeper than one tuple level). The
+loop variable and tuple-element binders are scoped to the loop.
+
+Semantic deltas vs Python:
+
+- Lists are **immutable values**: `xs + ys` builds the concatenation;
+  there is no `append`/`extend`/item-assignment method call surface, and
+  `xs[i]` in a *body* is rejected — "indexing a list is a proposition"
+  (out-of-bounds indexing has no answer); use `for x in xs` instead.
+  `xs[i]` in *contracts* is `get_elem?`, an `Option` (see above).
+- `len(xs)` is allowed on `list` arguments (and tuples); `+` on lists
+  is concatenation, on `int`s addition — the sort is fixed by operand
+  types, never mixed.
+- `==`/`!=` on two list values in a *body* is rejected (no Bool
+  decider — same as tuples/Options); contract `==` is `≡`.
+- `bool` elements and nested `list[list[…]]`/`tuple`/`Optional`
+  elements follow the same type rules as their scalar versions.
 
 ### Calls: semantics worth knowing
 
@@ -218,16 +267,19 @@ Caveats:
 `while` loops, mutual recursion (a call cycle of length ≥ 2 —
 self-recursion verifies via `decreases=`), calls to anything but a
 same-module contract function —
-builtins (`len`, `abs`), uncontracted `def`s, `obj.m()`, cross-module
+builtins other than `len` (`abs`, `min`, …), uncontracted `def`s,
+`obj.m()`, cross-module
 names — keyword or `*args` call arguments, mutation of parameters,
 attribute access, non-literal or negative or out-of-range tuple
-subscripts, 1-tuples, `tuple[int, ...]` (ellipsis), bare `Optional`/
-`-> None`, unions other than `| None`, lists, strings, dataclasses,
+subscripts, body-level list subscripts `xs[i]` (a proposition — use
+`for x in xs`), 1-tuples, `tuple[int, ...]` (ellipsis), bare `Optional`/
+`-> None`, bare `list` (no element type), unions other than `| None`,
+strings, dataclasses,
 `try`/`with`/`assert`/walrus, comprehensions, `*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
 ints, shifts, float `**`/`//`/`%`, `math.*`, bare `x = None` (no
 inferable `Option` type), and body-level `==`/`!=` between two
-tuple/Option values — no Bool decider exists for those types, so value
+tuple/Option/list values — no Bool decider exists for those types, so value
 equality stays a contract-level `≡`; in bodies use `is None`.
 Note that `bool` is *not* `int` here: `True + 1` is a sort error, where
 Python would compute `2`.
@@ -241,9 +293,9 @@ native code. The contrast is instructive.
 | | PyAnTT | Rattle |
 |---|---|---|
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
-| First-class types | `int` (`ℤ`), `bool`, `float`, `tuple[…]` (`×`), `Optional` (`Option`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
+| First-class types | `int` (`ℤ`), `bool`, `float`, `tuple[…]` (`×`), `Optional` (`Option`), `list[T]` (`List`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
-| Control flow | `if`/`elif`/`else` + `for i in range(…)` + calls between contracted functions + self-recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
+| Control flow | `if`/`elif`/`else` + `for i in range(…)` + `for x in xs` (list spine) + calls between contracted functions + self-recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
 | Termination | `for` fuel is `up (b - a)`; recursion fuel is `up <measure>` + a `f_size` obligation per call site | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
 | Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
 | Proofs | `first_of (omega, grind)`, else hand-edited `?` holes via `check --project` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
@@ -255,9 +307,9 @@ Two consequences worth stating plainly:
 
 - **PyAnTT is a strict subset of what Rattle can even express.** There
   is no way to state "the output is a permutation of the input", "this
-  loop preserves `i ≤ len`", or a `while` variant — the IR has no lists,
-  no heap, no quantifiers, and no unbounded loops (self-recursion does
-  verify, via `decreases=` measures).
+  loop preserves `i ≤ len`", or a `while` variant — the IR has lists
+  but no heap, no quantifiers, and no unbounded loops (self-recursion
+  does verify, via `decreases=` measures).
 - **Rattle's answer to a hard goal is "prove it yourself".** Rattle
   generates open goals with the facts in scope and expects the user to
   discharge them with lemmas and tactics. PyAnTT emits one fixed tactic
@@ -278,12 +330,19 @@ situations with different fixes.
 The contract language only sees parameters, `result`, `old`, `all`,
 `any`, arithmetic, comparisons and the logical connectives. Consequently:
 
-- No quantification: "for all `i`, `result[i] == x[i]`" cannot be said.
+- No quantification: "for all `i`, `result[i] == x[i]`" cannot be
+  said (list elements are reachable only one literal index at a time).
 - No calling in contracts: a contract cannot mention another function,
   so `ensures` of `f` cannot name `g` (bodies may call `g` — the caller
   then reasons through `g`'s contract, never its body).
-- No recursive data: tuples and `Option` exist, but lists, records and
-  enums do not — nothing with unbounded or user-defined structure.
+- No quantification over list elements: `list[T]` values exist and
+  `pr.len`/literal indexing (`v.xs[i]`, an `Option`) are contract-level,
+  but "for all `i`, `xs[i] ≥ 0`" cannot be said — per-element facts of
+  a loop's shadow `E` (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are
+  real list inductions that the generated specs do not emit (the
+  element-delta spec stops at `a_final ≡ a₀ + E xs`, with `E` opaque to
+  the caller). Records and enums do not exist either — nothing
+  user-defined.
 - No state: nothing like Rattle's `now`/`old`/`new`, so frame and
   mutation properties do not exist here.
 - `pr.old` is a no-op (parameters are immutable), so it cannot express
@@ -352,6 +411,11 @@ Concrete failures this produces:
 - An empty tuple subscript like `t[i]` with a non-literal index is
   rejected rather than treated as out-of-bounds — Python would raise
   `IndexError`/evaluate `i`; here it must be a literal in range.
+- Contract `xs[i]` never raises: it is `get_elem?`, so out-of-range
+  gives `none` and a negative *non-literal* index silently clamps to
+  `xs[0]` via `up` (literal negatives are rejected at parse). Python's
+  `xs[-1]` = last element does **not** translate — there is no
+  negative-indexing surface.
 
 ### 3.4 The escape hatch: manual proofs
 

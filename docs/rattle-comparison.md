@@ -96,8 +96,8 @@ fn count_above(readings: &[u32], limit: u32) -> usize
 ```
 
 ```python
-# PyAnTT — `for x in xs` (iterables) and `while` still rejected;
-# `for i in range(…)` verifies today via generated fuel recursion
+# PyAnTT — `for x in xs` verifies today (list spine recursion);
+# `while` still rejected; `for i in range(…)` uses ℕ fuel recursion
 def count_above(readings: list[int], limit: int) -> int:
     count = 0
     for x in readings:
@@ -134,8 +134,17 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
   user invariant needed. Cut scope: no `break`/`continue`/`else`/
   `return`, no nesting, no `if`-conditional updates, no `i`-dependent or
   coupled/geometric accumulators.
-- **`for x in xs`**: needs lists first (§6). Once `xs : List ℤ` exists,
-  recursion on the list spine works the same way.
+- **`for x in xs` / `for a, b in pairs`** — ✅ landed (Stage 6a).
+  Same shape on the *list spine*: `L [] c a = a`,
+  `L (x ∷ rest) c a = L rest c step`, spec proved by clauses mirroring
+  `L`. Element-free int deltas get the closed form
+  `a + of_nat (length xs) · d`; element-dependent deltas `d(x)` get a
+  generated shadow `E` (itself a spine recursion) with
+  `a_final ≡ a₀ + E xs` / `a₀ ++ E xs`; `[x]`-singleton deltas collapse
+  to `a₀ ++ xs` directly. Recomputed vars get the last-iteration value
+  under a `length xs ≡ 0` guard. Per-element facts about `E` itself
+  (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are not yet generated —
+  the §7 "still open" item.
 - **`while cond:`**: still rejected — it genuinely needs an invariant +
   measure, which loops back to §5 (manual proofs) or a later stage.
 
@@ -279,7 +288,7 @@ Recommendation: floats are in for the literal/shallow fragment; the
 library — same conclusion as before, but the type model is no longer
 the blocker.
 
-## 7. Data: tuples ✅, `Option`/`None` ✅, enums/dataclasses 🅷, lists 🅷
+## 7. Data: tuples ✅, `Option`/`None` ✅, enums/dataclasses 🅷, lists ✅ (6a)
 
 ```rattle
 match root(1.0, -5.0, 6.0) {
@@ -312,11 +321,20 @@ def sign(x: int) -> int | None:                    # → Option ℤ
 - **dataclasses / Enum**: AnTT `record`/`data` exist, but bodies need
   construction and `match` → `elim`; feasible via `if`-chains on a tag
   int, ugly for real enums. Low priority.
-- **Lists `list[int]`**: the big one. Needs `List ℤ`, `length`,
-  `get_elem?`, iteration (fold or the §3 recursion), and specs over
-  lists — i.e., most of Rattle's `native.List` lemma library. This is
-  what turns PyAnTT from a toy into a tool, but it is a multi-stage
-  project: types → bodies → contracts → automation.
+- **Lists `list[T]`**: **landed (Stage 6a)** — `List T` (any PyAnTT
+  element type), literals, `+`/`+=` concatenation, `len()`, and
+  `for x in xs` iteration via generated spine-recursion helpers (the §3
+  "translation sketch" below). Element-dependent deltas become shadow
+  functions `E` — the element-sum/element-map — and the loop spec is a
+  proved clause-style induction per accumulator. Contracts get
+  `pr.len(xs)`, `xs[i]` (`get_elem?`, an `Option`), and list literals.
+  **Still open (6b):** per-element facts of a shadow (`E xs ≥ 0`,
+  `length (E xs) ≡ length xs`) are real list inductions the generated
+  specs don't emit — `E` stays opaque to the caller — and nothing like
+  quantification over elements exists. `native.List`'s `lengths`/
+  `elements` rulesets cover the lemma-library gap for the emitted
+  proofs; richer element-wise specs want user-provable generated
+  lemmas or the manual channel.
 
 ## 8. Mutable state — 🅷 mostly N/A by design
 
@@ -351,7 +369,8 @@ covered. `nonlocal`/`global` stay rejected.
 4. ~~**Tuples + `Optional`** (§7)~~ — **landed** (Stage 4).
 5. ~~**Recursion + `decreases`** (§4)~~ — **landed** (Stage 5: fuel
    recursion + per-site `f_size`).
-6. **Lists** (§7) — the real project; revisit after 1–5 prove the
-   architecture scales.
+6. ~~**Lists** (§7)~~ — **landed** (Stage 6a: types, literals, concat,
+   `len`, spine-recursion `for x in xs`, minimal contracts). Remaining:
+   6b per-element shadow facts / element-wise spec automation.
 7. **Floats** (§6) — separate project; only with the manual-proof
    channel and probably the `RattleIeee` libraries vendored in.

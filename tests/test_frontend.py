@@ -7,7 +7,7 @@ import pytest
 from pyantt import backend
 from pyantt.errors import PyanttError
 from pyantt.frontend import parse_file
-from pyantt.ir import Sort
+from pyantt.ir import ListLoopHelper, Sort
 
 
 def write(tmp_path, source: str, name: str = "example.py"):
@@ -1853,3 +1853,283 @@ def h(o: int | None) -> int:
     assert "Option-elim (o) true (λ _a. false)" in antt
     assert "unfolding h Option-elim" in antt
     assert "(f a b).0" in antt
+
+
+# -- lists (Stage 6) -------------------------------------------------------
+
+
+def test_list_annotation(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    assert fns[0].params[0].ty.value == "list[int]"
+
+
+def test_list_nested_annotation(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[tuple[int, bool]]) -> int:
+    return 0
+"""))
+    assert fns[0].params[0].ty.value == "list[tuple[int, bool]]"
+
+
+def test_list_literal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f() -> list[int]:
+    return [1, 2, 3]
+"""))
+    body = fns[0].body
+    assert body.kind == "list" and len(body.children) == 3
+
+
+def test_list_empty_literal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f() -> list[int]:
+    return []
+"""))
+    body = fns[0].body
+    assert body.kind == "list" and body.ty is not None and body.ty.value == "list[int]"
+
+
+def test_list_concat(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int], ys: list[int]) -> list[int]:
+    return xs + ys
+"""))
+    assert fns[0].body.kind == "append"
+
+
+def test_list_star_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="concatenation"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return xs * 2
+"""))
+
+
+def test_list_body_subscript_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="indexing a list is a proposition"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    return xs[0]
+"""))
+
+
+def test_list_len_call(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    return len(xs)
+"""))
+    body = fns[0].body
+    assert body.kind == "len" and body.sort is Sort.INT
+
+
+def test_for_list_helper(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+"""))
+    assert len(fns[0].loops) == 1
+    h = fns[0].loops[0]
+    assert isinstance(h, ListLoopHelper)
+    assert h.accs == ("s",)
+    assert fns[0].body.kind == "loopcall"
+
+
+def test_for_list_shadow(tmp_path):
+    """An element-dependent delta gets a shadow spec-function."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+"""))
+    h = fns[0].loops[0]
+    assert h.shadows[0] is not None
+
+
+def test_for_list_const_delta_no_shadow(tmp_path):
+    """A const (`+= 1`) delta uses the closed form — no shadow."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    c = 0
+    for x in xs:
+        c += 1
+    return c
+"""))
+    h = fns[0].loops[0]
+    assert h.shadows[0] is None
+
+
+def test_for_list_append_acc(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x * 2]
+    return out
+"""))
+    h = fns[0].loops[0]
+    assert h.acc_ops == ("++",)
+    assert h.acc_tys[0].value == "list[int]"
+
+
+def test_for_list_coupled_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="coupled"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    s = 0
+    t = 0
+    for x in xs:
+        s += x
+        t += s
+    return t
+"""))
+
+
+def test_for_list_nonlinear_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="not affine"):
+        parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    p = 1
+    for x in xs:
+        p *= x
+    return p
+"""))
+
+
+def test_for_list_recomputed_var(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    v = 0
+    for x in xs:
+        v = x
+    return v
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    assert body.children[2].kind == "getor"
+
+
+def test_contract_pr_len(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs))
+def f(xs: list[int]) -> list[int]:
+    return xs
+"""))
+    ens = fns[0].ensures[0]
+    assert ens.kind == "cmp"
+    assert ens.children[0].kind == "len" and ens.children[0].sort is Sort.INT
+
+
+def test_contract_list_subscript(tmp_path):
+    """`v.xs[i] == v` -> `get_elem? xs (up i) ≡ some v`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.xs[0] == pr.var.xs[0])
+def f(xs: list[int]) -> list[int]:
+    return xs
+"""))
+    cmp_node = fns[0].ensures[0]
+    assert cmp_node.kind == "cmp" and cmp_node.value == "=="
+    left, right = cmp_node.children
+    assert left.kind == "getelem" and left.sort is Sort.OPTION
+    assert right.kind == "getelem"
+
+
+def test_contract_list_subscript_wrap(tmp_path):
+    """The plain side of `xs[i] == v` is `some`-wrapped."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.xs[0] == 5)
+def f(xs: list[int]) -> list[int]:
+    return xs
+"""))
+    cmp_node = fns[0].ensures[0]
+    right = cmp_node.children[1]
+    assert right.kind == "some" and right.children[0].value == 5
+
+
+def test_contract_list_literal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == [1, 2])
+def f() -> list[int]:
+    return [1, 2]
+"""))
+    cmp_node = fns[0].ensures[0]
+    assert cmp_node.children[1].kind == "list"
+
+
+def test_list_render_smoke(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.xs[0] == 5)
+def f(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "List ℤ" in antt
+    assert "length" in antt
+    assert "get_elem?" in antt
+    assert "++" in antt or "∷" in antt
+    assert "some" in antt

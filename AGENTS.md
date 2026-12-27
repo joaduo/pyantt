@@ -7,13 +7,14 @@ discharged by `antt check` (`verify.py`).
 
 Read first, in order:
 
-- [`.plans/pyantt.md`](.plans/pyantt.md) — original MVP plan
-- [`.plans/roadmap.md`](.plans/roadmap.md) — feature roadmap (manual proofs →
-  calls → bounded `for` → tuples/Optional → recursion → lists → floats)
-- [`.plans/contract-syntax.md`](.plans/contract-syntax.md) — current contract
-  syntax (`pr.var.*`, multi-clause `pr.requires`/`pr.ensures`)
+- [docs/rattle-comparison.md](docs/rattle-comparison.md) — capability
+  analysis vs Rattle; §10 is the roadmap (manual proofs → calls →
+  bounded `for` → tuples/Optional → recursion → lists → floats)
 - [docs/subset.md](docs/subset.md) — what verifies, what can't, semantic deltas
 - [docs/architecture.md](docs/architecture.md) — AnTT integration research
+- `.plans-history/` — per-stage design plans (recovered by
+  `git branch-close`; the contract surface is documented in
+  `docs/subset.md` §1)
 
 ## Layout
 
@@ -24,9 +25,11 @@ src/pyantt/
   contracts.py  contract-expression AST -> PROP IR (`pr.var`, `old/all/any`)
   body.py       statement/expression bodies -> value IR (SSA-ish env merge,
                 `call` nodes for same-module contract functions)
-  loops.py      `for i in range(…)` recognition + affine-form engine —
+  loops.py      `for i in range(…)` + `for x in xs` recognition —
+                affine-form engine (range) / spine-analysis (lists);
                 rejects everything the invariant synthesis cannot state
-  ir.py         Expr/Sort/Ty/Param/Signature/Function/LoopHelper dataclasses
+  ir.py         Expr/Sort/Ty/Param/Signature/Function/LoopHelper/
+                ListLoopHelper dataclasses
   backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)
   verify.py     orchestration: resolve antt, emit project, run `antt check`
   cli.py        typer CLI: check / emit / show
@@ -117,18 +120,19 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
 
 - Contract syntax is **AST-interpreted, never evaluated**; `v = pr.var`
   aliases and `pr.requires(...)`/`pr.ensures(...)` clause calls are the
-  current surface — see `.plans/contract-syntax.md` before touching
+  current surface — see `docs/subset.md` §1 before touching
   `contracts.py`/`frontend.py`.
 - `int` → AnTT `ℤ` (unbounded), `bool` → `Bool`, `float` →
   `RattleIeee.Float`, `tuple[…]` → flat `×`, `Optional`/`T | None` →
-  `Option`. Semantic deltas (`//`/`%` Euclidean vs Python floor,
+  `Option`, `list[T]` → `List T`. Semantic deltas (`//`/`%` Euclidean vs Python floor,
   `x//0 == 0`, `**` literal-ℕ exponent, implicit `some` wrap in
   `-> T | None`) are documented in `docs/subset.md` §3.3 — keep them
   accurate when adding features.
 - `Ty` is a frozen dataclass `Ty(kind, args)` — scalar singletons
   `Ty.INT`/`Ty.BOOL`/`Ty.FLOAT` survive as `ClassVar`s (so `ty is
-  Ty.INT` still works) and `Ty.tuple(*a)`/`Ty.option(a)` build the
-  parameterized kinds; `Sort` gains `TUPLE`/`OPTION`. `Expr.ty` is the
+  Ty.INT` still works) and `Ty.tuple(*a)`/`Ty.option(a)`/`Ty.list(a)`
+  build the parameterized kinds; `Sort` gains `TUPLE`/`OPTION`/`LIST`.
+  `Expr.ty` is the
   frontend's refined type (PROP nodes leave it `None`) — compare via
   `tys_compatible`, which lets the frontend reject
   `tuple[int] == tuple[bool]` itself instead of surfacing an AnTT type
@@ -173,6 +177,28 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   (helper) vs recomputed vars (`cond`-guarded closed form); the backend
   emits clause-style `zero`/`suc` recursion on `Prim.Native.Nat.ℕ` with
   fuel `up (b - a)` (plus `one_part <q>` tactic args per `tonat` source).
+- `for x in xs` lowers to `ListLoopHelper`s (also on `Function.loops`):
+  `analyze_list_for` symbolically executes the body per iteration and
+  classifies int accs (`+`/`-`) and list accs (`++`); element-free int
+  deltas get the closed form `a + of_nat (length xs) · d`,
+  element-dependent deltas get a generated shadow spec-function `E_j`
+  (`helper.shadows`, signed delta per acc — `None` for closed-form /
+  `[x]`-singleton `++` deltas which use `a ++ xs` directly). The
+  backend emits spine recursion `L [] … = a…` / `L (x ∷ rest) … =
+  L rest … step…` plus the `E_j`s and a clause-style spec proved
+  `omega`/`grind` per acc (`append-nil`/`append_assoc` for `++`); the
+  `lengths`/`elements` rulesets join generated spec tactics when
+  `append`/`len`/`take`/`getelem`/`getor`/`shadowcall` nodes appear
+  (imports deferred until a tactic list is actually emitted — trivial
+  `tt` goals stay import-free). Recomputed vars use
+  `cond (len xs ≡ 0) v_pre e[elem ↦ get_or …, acc ↦ penult]`.
+- List contracts: `pr.len(xs)` → `len` node (`of_nat ∘ length`),
+  `xs[i]` → `getelem` (`get_elem?`, OPTION-sorted; literal negative
+  indices rejected, non-literal negatives clamp via `up`), and
+  `xs[i] == v` auto-wraps the plain side in `Expr.some`. Body `xs[i]`
+  is rejected (a proposition, not a value read — use `for x in xs`);
+  `==`/`!=` on lists joins tuples/Options in the no-Bool-decider
+  rejection.
 - Tests: prefer a failing unit test in `test_frontend.py` for frontend/IR
   changes; add an e2e case in `test_e2e.py` only when the property needs a
   real `antt` verdict.

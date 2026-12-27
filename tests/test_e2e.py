@@ -866,3 +866,179 @@ def pair(n: int) -> tuple[int, int]:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# -- lists (Stage 6) -------------------------------------------------------
+
+
+def test_list_sum_verifies(tmp_path):
+    """`s += x` — element-dependent delta over a shadow `E`. The helper,
+    its spec induction, and the caller en-let all discharge; `E xs`
+    itself stays opaque to the caller in 6a, so the ensures is `True`."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def sum(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_sum_nonneg_rejected(tmp_path):
+    """`sum`'s result can be negative — a genuinely false contract."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result >= 0)
+def sum(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_list_shadow_nonneg_unprovable(tmp_path):
+    """`s += x * x` gives `result == E xs` with `E xs >= 0` true but
+    requiring a per-`E` induction — the 6b boundary; 6a rejects it."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result >= 0)
+def sumsq(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x * x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_list_count_len_verifies(tmp_path):
+    """`c += 1` — the const-delta closed form `c + of_nat (length xs)`."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result == pr.len(pr.var.xs))
+def count(xs: list[int]) -> int:
+    c = 0
+    for x in xs:
+        c += 1
+    return c
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_identity_len_verifies(tmp_path):
+    """`out += [x]` — the `[x]`-singleton delta, spec `out ++ xs`."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs))
+def ident(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x]
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_map_len_verifies(tmp_path):
+    """A shadowed list accumulator `out ++ E xs`: `length (E xs)` is an
+    opaque Nat to the caller, so `>= 0` is the provable 6a spec
+    (`== pr.len(xs)` needs a `length E` lemma — 6b)."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.len(pr.var.result) >= 0)
+def double(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x * 2]
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_concat_len_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs) + pr.len(pr.var.ys))
+def cat(xs: list[int], ys: list[int]) -> list[int]:
+    return xs + ys
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_sub_and_recomputed_verifies(tmp_path):
+    """`-=` and the cond-guarded last-element read."""
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.var.result <= 0)
+def negpenult(xs: list[int]) -> int:
+    s = 0
+    v = 0
+    for x in xs:
+        s -= 1
+        v = s
+    return v
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_tuple_elem_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=True)
+def sumsquares(pairs: list[tuple[int, int]]) -> int:
+    s = 0
+    for a, b in pairs:
+        s += (a - b) * (a - b)
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_false_contract_rejected(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs) + 1)
+def ident(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x]
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_list_false_elem_contract_rejected(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.len(pr.var.xs) >= 1, ensures=pr.var.xs[0] == 5)
+def f(xs: list[int]) -> int:
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
