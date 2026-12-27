@@ -48,8 +48,13 @@ uv run pyantt check f.py               # full pipeline (tempdir, cleaned)
 - `check` exits 0 verified / 1 rejected / 2 usage-or-parse error.
 - `examples/failing_postcondition.py` is **intentionally false** — it must
   keep failing. Check the other examples, or pass files individually.
-- The generated `.antt` says "do not edit" but Stage 1 of the roadmap will
-  make spec declarations hand-editable; until then treat them as output.
+- The generated `.antt` says "do not edit" but spec declarations *are* the
+  manual-proof surface: hand-edit them in an emitted `-o` dir and re-check
+  with `check --project DIR` (re-emitting wipes `src/*.antt`, which is why
+  `--project` exists). `check` forwards `--allow-holes` (admit `?holes` by
+  signature), `--goals` (print open goals), `--step-limit N`, `-j N`; the
+  `--holes` emit mode writes every spec as `?spec`. Strict `check` is
+  still the gate — `--allow-holes` green means "checkable, goals open".
 
 ## AnTT: how to get a working `antt`
 
@@ -115,7 +120,8 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   exponent) are documented in `docs/subset.md` §3.3 — keep them accurate
   when adding features.
 - Proofs are a fixed cascade `first_of (omega (linear[, division]),
-  grind (linear[, division]))` — no user lemmas yet (roadmap Stage 1).
+  grind (linear[, division]))` — hand-fillable via `?` holes since the
+  Stage-1 manual-proofs overlay; still no rule-set extension.
 - Tests: prefer a failing unit test in `test_frontend.py` for frontend/IR
   changes; add an e2e case in `test_e2e.py` only when the property needs a
   real `antt` verdict.

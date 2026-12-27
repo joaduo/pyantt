@@ -83,6 +83,7 @@ def sanitize(name: str, used: set[str]) -> str:
 class _RenderCtx:
     fn_name: str
     param_names: dict[str, str]  # python name -> antt name
+    holes: bool = False  # emit `?<spec>` holes instead of tactic proofs
     imports: dict[str, set[str]] = field(default_factory=dict)
 
     def use(self, antt_name: str) -> None:
@@ -284,7 +285,7 @@ class _Renderer:
             hyp = self._hyp_name(taken)
             taken.add(hyp)
             clause_args.append(hyp)
-        proof = self._proof(fn)
+        proof = self._proof(fn, spec_name)
         lines.append(f"{spec_name} {' '.join(clause_args)} = {proof}".rstrip())
         lines.append("")
         return "\n".join(lines)
@@ -304,23 +305,28 @@ class _Renderer:
             i += 1
         return f"h{i}"
 
-    def _proof(self, fn: Function) -> str:
+    def _proof(self, fn: Function, spec_name: str) -> str:
         """Proof term: `tt` for empty ensures, else `first_of (omega, grind)`.
 
         `omega` is the fast path for linear arithmetic; `grind` adds case
         splits (needed for `cond`/if bodies and Bool tests). Both share the
         `linear` ruleset for ℤ, plus `division` when `/` or `%` appear.
+
+        In holes mode the proof is a named hole `?<spec>` admitted by
+        signature under `antt check --allow-holes`; the cascade's imports
+        are still recorded so a hand-filled proof can use them.
         """
-        if not fn.ensures:
-            return "tt"
-        if all(e.kind == "pconst" and e.value for e in fn.ensures):
-            return "tt"  # goal is `Unit`
+        if not fn.ensures or all(e.kind == "pconst" and e.value for e in fn.ensures):
+            # goal is `Unit` / `Unit {0}` — `tt` proves it
+            return f"?{spec_name}" if self.ctx.holes else "tt"  # type: ignore[union-attr]
         sets = ["linear"]
         trees = list(fn.ensures) + [fn.body] + list(fn.requires)
         if any(self._uses_divmod(t) for t in trees):
             sets.append("division")
             self.ctx.use("division")  # type: ignore[union-attr]
         self.ctx.use("linear")  # type: ignore[union-attr]
+        if self.ctx.holes:  # type: ignore[union-attr]
+            return f"?{spec_name}"
         lst = f"({', '.join(sets)})"
         return f"first_of (omega {lst}, grind {lst})"
 
@@ -367,8 +373,16 @@ def _find_ieee(antt_home: str) -> Path:
     )
 
 
-def render_project(functions: list[Function], antt_home: str) -> dict[str, str]:
-    """Render all functions to {relative_path: text} for the AnTT project."""
+def render_project(
+    functions: list[Function],
+    antt_home: str,
+    holes: bool = False,
+) -> dict[str, str]:
+    """Render all functions to {relative_path: text} for the AnTT project.
+
+    With `holes`, every `*_spec` proof is `?<spec>` — checkable only under
+    `antt check --allow-holes` or by hand-filling the holes.
+    """
     by_module: dict[str, list[Function]] = {}
     for fn in functions:
         by_module.setdefault(fn.module, []).append(fn)
@@ -379,7 +393,7 @@ def render_project(functions: list[Function], antt_home: str) -> dict[str, str]:
         antt_mod = sanitize(module, set())
         lib_mods.append(antt_mod)
         renderer = _Renderer()
-        renderer.ctx = _RenderCtx(fn_name="", param_names={})
+        renderer.ctx = _RenderCtx(fn_name="", param_names={}, holes=holes)
         chunks: list[str] = []
         used_names: set[str] = set()
         for fn in fns:

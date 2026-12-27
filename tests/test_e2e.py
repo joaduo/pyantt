@@ -242,3 +242,99 @@ def ident(x: float) -> float:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
+
+
+# -- manual proofs: holes + verify_project ---------------------------------
+
+
+def _trichotomy(tmp_path: Path) -> Path:
+    """True but beyond omega/grind: x <= y -> (x < y) | (x == y)."""
+    return _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(
+    requires=pr.var.x <= pr.var.y,
+    ensures=pr.var.x < pr.var.y or pr.var.x == pr.var.y,
+)
+def cmp(x: int, y: int) -> int:
+    return x
+""")
+
+
+def test_trichotomy_rejected_strict(tmp_path):
+    src = _trichotomy(tmp_path)
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_hand_hole_admitted_by_allow_holes(tmp_path):
+    """Emit, replace the failing tactic proof with `?cmp_spec`, recheck."""
+    from pyantt.verify import collect_functions, emit_project, verify_project
+
+    src = _trichotomy(tmp_path)
+    out = tmp_path / "build"
+    emit_project(collect_functions([src]), out, resolve_antt_home())
+    antt_file = out / "src" / "prog.antt"
+    text = antt_file.read_text()
+    assert "first_of (omega (linear), grind (linear))" in text
+    antt_file.write_text(
+        text.replace("first_of (omega (linear), grind (linear))", "?cmp_spec")
+    )
+
+    home, binary = resolve_antt_home(), resolve_antt_bin()
+    r = verify_project(out, antt_home=home, antt_bin=binary, antt_args=["--allow-holes"])
+    assert r.returncode == 0, r.stdout + r.stderr
+
+    r = verify_project(out, antt_home=home, antt_bin=binary)
+    assert r.returncode == 1
+
+    r = verify_project(out, antt_home=home, antt_bin=binary, antt_args=["--goals"])
+    assert r.returncode == 1
+    assert "goal ?cmp_spec" in r.stdout
+    assert "⊢" in r.stdout
+
+
+def test_holes_emit_all_specs(tmp_path):
+    """--holes mode: every spec proof is `?<spec>`; --allow-holes admits it."""
+    from pyantt.verify import collect_functions, emit_project, verify_project
+
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+def inc(x: int) -> int:
+    return x + 1
+""")
+    out = tmp_path / "out"
+    emit_project(collect_functions([src]), out, resolve_antt_home(), holes=True)
+    text = (out / "src" / "prog.antt").read_text()
+    assert "inc_spec x h = ?inc_spec" in text
+    assert "first_of" not in text
+
+    r = verify_project(
+        out,
+        antt_home=resolve_antt_home(),
+        antt_bin=resolve_antt_bin(),
+        antt_args=["--allow-holes"],
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_manual_proof_fillin(tmp_path):
+    """Fill the hole with a real proof term: strict check then passes."""
+    from pyantt.verify import collect_functions, emit_project, verify_project
+
+    src = _src(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+def inc(x: int) -> int:
+    return x + 1
+""")
+    out = tmp_path / "out"
+    emit_project(collect_functions([src]), out, resolve_antt_home(), holes=True)
+    antt_file = out / "src" / "prog.antt"
+    antt_file.write_text(antt_file.read_text().replace("?inc_spec", "omega (linear)"))
+
+    r = verify_project(out, antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert r.returncode == 0, r.stdout + r.stderr

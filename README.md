@@ -38,7 +38,30 @@ uv run pyantt check examples/ -o build/pyantt        # a whole directory
 `check` exits 0 when every contract is proved, 1 when AnTT rejects an
 obligation, 2 on usage/parse errors. `--keep` preserves the temporary AnTT
 project for inspection; `-o/--output` writes it to a directory (which is
-cleaned of stale `.antt` files first).
+cleaned of stale `.antt` files first). `check` also forwards
+`--allow-holes`, `--goals`, `--step-limit N` and `-j N` to `antt check`.
+
+### Manual proofs
+
+When a true contract is beyond `omega`/`grind`, the emitted `.antt` files
+can be finished by hand — the Rattle open-goal workflow:
+
+```sh
+uv run pyantt emit prog.py -o build/          # or: check prog.py --holes -o build/
+$EDITOR build/src/prog.antt                   # replace `first_of (...)` with
+                                              # `?<fn>_spec` or a proof term
+uv run pyantt check --project build --allow-holes --goals
+```
+
+`check --project DIR` re-checks an already-emitted project without
+regenerating it (re-emitting would wipe the edits). Under `--allow-holes`
+a `?name` hole is **admitted by signature** — it says "checkable, with
+this open goal", not "verified"; strict `check` (no flags) still rejects
+holes and remains the gate. `--goals` prints each hole's context and
+`⊢ goal`; fill a hole with any AnTT proof term (`omega (linear)`,
+`grind (linear)`, `tt`, a `let` script) and strict check accepts it.
+`--holes` on `check`/`emit` writes every spec as `?<spec>` up front —
+the all-manual mode.
 
 ## Syntax
 
@@ -86,7 +109,7 @@ Each function gets a `*_spec` declaration in the generated AnTT:
 `first_of (omega (linear[, division]), grind (linear[, division]))`.
 `omega` handles linear integer arithmetic; `grind` adds the case splits
 needed for `if`/`cond` bodies and `Bool` tests. Goals beyond that are
-rejected loudly — there are no proof holes.
+rejected — or discharged by hand through `?` holes (see Manual proofs).
 
 ## Limitations
 

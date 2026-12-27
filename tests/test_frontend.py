@@ -567,3 +567,66 @@ def inc(x: int) -> int:
     import json
     mounts = json.loads(backend.render_project(fns, antt_home="/tmp/antt")["antt-project.json"])["mounts"]
     assert not any(k.startswith("RattleI") for k in mounts)
+
+
+# -- manual proofs (holes) -------------------------------------------------
+
+
+def test_render_holes(tmp_path):
+    """holes=True emits `?name` proof holes instead of the tactic cascade."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pr
+
+@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+def inc(x: int) -> int:
+    return x + 1
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt", holes=True)
+    antt = files["src/example.antt"]
+    assert "inc_spec x h = ?inc_spec" in antt
+    assert "first_of" not in antt
+    # the cascade's imports stay: a hand-filled proof can use them
+    assert "from native.Int use linear" in antt
+
+
+def test_verify_project_missing_dir(tmp_path):
+    from pyantt.verify import verify_project
+
+    with pytest.raises(PyanttError, match="no such project directory"):
+        verify_project(tmp_path / "nope")
+
+
+def test_verify_project_not_a_project(tmp_path):
+    from pyantt.verify import verify_project
+
+    with pytest.raises(PyanttError, match="not an AnTT project"):
+        verify_project(tmp_path)
+
+
+def test_cli_project_rejects_file_args(tmp_path):
+    from typer.testing import CliRunner
+
+    from pyantt.cli import app
+
+    result = CliRunner().invoke(app, ["check", "x.py", "--project", str(tmp_path)])
+    assert result.exit_code == 2
+
+
+def test_cli_project_rejects_output(tmp_path):
+    from typer.testing import CliRunner
+
+    from pyantt.cli import app
+
+    result = CliRunner().invoke(
+        app, ["check", "--project", str(tmp_path), "-o", str(tmp_path / "o")]
+    )
+    assert result.exit_code == 2
+
+
+def test_cli_check_no_inputs(tmp_path):
+    from typer.testing import CliRunner
+
+    from pyantt.cli import app
+
+    result = CliRunner().invoke(app, ["check"])
+    assert result.exit_code == 2

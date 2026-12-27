@@ -8,7 +8,14 @@ from pathlib import Path
 import typer
 
 from .errors import PyanttError
-from .verify import VerifyResult, emit_project, resolve_antt_bin, resolve_antt_home, verify
+from .verify import (
+    VerifyResult,
+    emit_project,
+    resolve_antt_bin,
+    resolve_antt_home,
+    verify,
+    verify_project,
+)
 
 app = typer.Typer(
     name="pyantt",
@@ -35,11 +42,61 @@ def _report_errors(paths: list[Path]) -> list[Path]:
     return files
 
 
+def _fail(msg: str) -> None:
+    typer.echo(f"error: {msg}", err=True)
+    raise typer.Exit(code=2)
+
+
+def _antt_args(
+    allow_holes: bool,
+    goals: bool,
+    step_limit: int | None,
+    jobs: int | None,
+) -> list[str]:
+    """Flags forwarded verbatim to `antt check`."""
+    args: list[str] = []
+    if allow_holes:
+        args.append("--allow-holes")
+    if goals:
+        args.append("--goals")
+    if step_limit is not None:
+        args += ["--step-limit", str(step_limit)]
+    if jobs is not None:
+        args += ["-j", str(jobs)]
+    return args
+
+
+def _report(result: VerifyResult, project_mode: bool) -> None:
+    if result.project_dir is not None:
+        label = "AnTT project" if project_mode else "generated AnTT project"
+        typer.echo(f"{label}: {result.project_dir}", err=True)
+    if result.stdout:
+        typer.echo(result.stdout)
+    if result.stderr:
+        typer.echo(result.stderr, err=True)
+    if not project_mode and not result.functions:
+        typer.echo("no contract-annotated functions found")
+        raise typer.Exit(code=0)
+    if result.returncode == 0:
+        typer.echo("check passed" if project_mode else f"verified {len(result.functions)} function(s)")
+        raise typer.Exit(code=0)
+    typer.echo(f"verification failed (antt exit {result.returncode})", err=True)
+    raise typer.Exit(code=result.returncode or 1)
+
+
 @app.command()
 def check(
-    files: list[Path] = typer.Argument(..., help="Python files or directories to verify"),
+    files: list[Path] | None = typer.Argument(
+        None, help="Python files or directories to verify"
+    ),
     output: Path | None = typer.Option(
         None, "--output", "-o", help="Keep the generated AnTT project in this directory"
+    ),
+    project: Path | None = typer.Option(
+        None,
+        "--project",
+        help="Check an already-emitted (possibly hand-edited) AnTT project dir "
+        "instead of Python files; no regeneration, so edits survive",
     ),
     antt_home: str | None = typer.Option(
         None, "--antt-home", help="Path to the antt repo root or its lib/ dir (or ANTT_HOME)"
@@ -48,9 +105,48 @@ def check(
         None, "--antt-bin", help="Path to the antt binary (or ANTT_BIN / PATH)"
     ),
     keep: bool = typer.Option(False, "--keep", help="Keep the temporary project dir and print its path"),
+    holes: bool = typer.Option(
+        False,
+        "--holes",
+        help="Emit every spec proof as a named hole ?<spec> (all-manual mode; "
+        "check with --allow-holes or fill them in)",
+    ),
+    allow_holes: bool = typer.Option(
+        False,
+        "--allow-holes",
+        help="Forward --allow-holes: admit declarations containing ?holes by signature",
+    ),
+    goals: bool = typer.Option(
+        False, "--goals", help="Forward --goals: print each hole's goal and context"
+    ),
+    step_limit: int | None = typer.Option(
+        None, "--step-limit", help="Forward --step-limit N to antt check"
+    ),
+    jobs: int | None = typer.Option(
+        None, "-j", "--jobs", help="Forward -j N (parallel checking) to antt check"
+    ),
 ) -> None:
     """Parse, translate and check contracts with AnTT."""
-    pyfiles = _report_errors(files)
+    antt_args = _antt_args(allow_holes, goals, step_limit, jobs)
+    if project is not None:
+        if files:
+            _fail("--project cannot be combined with file arguments")
+        if output is not None:
+            _fail("--project cannot be combined with --output")
+        if holes:
+            _fail("--holes only affects emission; with --project nothing is emitted")
+        try:
+            result = verify_project(
+                project, antt_home=antt_home, antt_bin=antt_bin, antt_args=antt_args
+            )
+        except PyanttError as e:
+            _fail(str(e))
+        _report(result, project_mode=True)
+        return
+
+    if not files:
+        _fail("no input files (or check an emitted project with --project DIR)")
+    pyfiles = _report_errors(files or [])
     try:
         result = verify(
             [str(f) for f in pyfiles],
@@ -58,25 +154,12 @@ def check(
             antt_home=antt_home,
             antt_bin=antt_bin,
             keep=keep,
+            holes=holes,
+            antt_args=antt_args,
         )
     except PyanttError as e:
-        typer.echo(f"error: {e}", err=True)
-        raise typer.Exit(code=2)
-
-    if result.project_dir is not None:
-        typer.echo(f"generated AnTT project: {result.project_dir}", err=True)
-    if result.stdout:
-        typer.echo(result.stdout)
-    if result.stderr:
-        typer.echo(result.stderr, err=True)
-    if not result.functions:
-        typer.echo("no contract-annotated functions found")
-        raise typer.Exit(code=0)
-    if result.returncode == 0:
-        typer.echo(f"verified {len(result.functions)} function(s)")
-        raise typer.Exit(code=0)
-    typer.echo(f"verification failed (antt exit {result.returncode})", err=True)
-    raise typer.Exit(code=result.returncode or 1)
+        _fail(str(e))
+    _report(result, project_mode=False)
 
 
 @app.command()
@@ -85,6 +168,11 @@ def emit(
     output: Path = typer.Option(..., "--output", "-o", help="Directory for the AnTT project"),
     antt_home: str | None = typer.Option(
         None, "--antt-home", help="Path to the antt repo root or its lib/ dir (or ANTT_HOME)"
+    ),
+    holes: bool = typer.Option(
+        False,
+        "--holes",
+        help="Emit every spec proof as a named hole ?<spec> (all-manual mode)",
     ),
 ) -> None:
     """Generate the AnTT project without running the checker."""
@@ -95,7 +183,7 @@ def emit(
 
         functions = collect_functions([str(f) for f in pyfiles])
         home = resolve_antt_home(antt_home)
-        project = emit_project(functions, output, home)
+        project = emit_project(functions, output, home, holes=holes)
     except PyanttError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(code=2)

@@ -119,8 +119,8 @@ native code. The contrast is instructive.
 | Control flow | `if`/`elif`/`else` only | `for`, `while`, `loop`, `match`, recursion |
 | Termination | N/A (no loops/recursion) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
 | Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
-| Proofs | Fully automatic: `first_of (omega, grind)` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
-| User lemmas | Impossible | First-class: `pub` lemmas join the tactic's rule set |
+| Proofs | `first_of (omega, grind)`, else hand-edited `?` holes via `check --project` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
+| User lemmas | Hand-filled proof terms only; no rule-set extension | First-class: `pub` lemmas join the tactic's rule set |
 | Output | Verdict only (`antt check` pass/fail) | Verified native code (x86_64-linux target) |
 | Automation | `omega` + `grind` over `native.Int` | `auto`, `omega`, `grind`, `grw`, `simp`, `rw`, `search`, induction by hand |
 
@@ -130,10 +130,13 @@ Two consequences worth stating plainly:
   is no way to state "the output is a permutation of the input", "this
   loop preserves `i ≤ len`", or "`f` terminates" — the IR has no lists,
   no heap, no quantifiers, and no recursion.
-- **Rattle's answer to a hard goal is "prove it yourself"; PyAnTT's is
-  "rejected".** Rattle generates open goals with the facts in scope and
-  expects the user to discharge them with lemmas and tactics. PyAnTT
-  emits one fixed tactic call per spec — there is no escape hatch.
+- **Rattle's answer to a hard goal is "prove it yourself".** Rattle
+  generates open goals with the facts in scope and expects the user to
+  discharge them with lemmas and tactics. PyAnTT emits one fixed tactic
+  call per spec, and the manual channel (§3.4) is the equivalent
+  fallback — coarser than Rattle's (no rule-set extension, no named
+  open-goal reports inside Python source), but the same admit-or-prove
+  model.
 
 ## 3. Why some provable-in-principle things cannot be proved
 
@@ -184,7 +187,8 @@ Concrete failures this produces:
   for `ℤ`) was *rejected* in testing: it is true, but closing it needs a
   case split on the underlying `ℕ` comparison that the `linear` ruleset
   does not expose to `grind`. In Rattle the user would prove this once
-  as a lemma and add it to the rule set; PyAnTT has no such mechanism.
+  as a lemma and add it to the rule set; PyAnTT's answer is the manual
+  channel (§3.4) — admit the spec by signature or prove it by hand.
 - **`Bool` equalities.** `(b₁ ≡ b₂)` goals reduce to `beq`/`eqb` lemmas;
   `grind` finds the simple ones (e.g. `is_positive x ≡ true` from
   `x > 0`) but not compositions.
@@ -210,16 +214,38 @@ Concrete failures this produces:
   float results mostly need `grind`'s case-splitting or manual proofs
   (roadmap Stage 1). Literal/closed computations do verify.
 
-### 3.4 No escape hatch
+### 3.4 The escape hatch: manual proofs
 
 Rattle's workflow is built around open goals: the checker prints the
 goal, the facts in scope (`known.loop-i.invariant`, `known.push.ensures`),
-and the user writes lemmas until `bazel build` is green. PyAnTT
-deliberately automates the whole loop — which means a goal beyond
-`omega`/`grind` is simply **rejected**, with no way to supply a manual
-proof term, add a lemma to the rule set, or weaken the encoding. The
-`.antt` files are marked "do not edit" because editing them would break
-the correspondence with the Python source.
+and the user writes lemmas until `bazel build` is green. PyAnTT now
+exposes the same channel for goals beyond `omega`/`grind`:
+
+```sh
+uv run pyantt emit prog.py -o build/        # or: check prog.py --holes -o build/
+$EDITOR build/src/prog.antt                 # replace `first_of (...)` with
+                                            # `?<fn>_spec` or a proof term
+uv run pyantt check --project build --allow-holes --goals
+```
+
+- `check --project DIR` re-checks an emitted project **in place** —
+  needed because `emit`/`check` wipe `src/*.antt` before regenerating,
+  which would erase the edits.
+- A `?name` hole makes the declaration *admitted by signature*: with
+  `--allow-holes` the check passes and dependents still typecheck;
+  `--goals` prints each hole's context and `⊢ goal`. Strict `antt check`
+  (no flags) still rejects holes — it remains the gate.
+- Holes can be filled with any AnTT proof term (`omega (linear)`,
+  `grind (linear)`, a `let`-scripted proof, a lemma application) — the
+  generated imports keep the rulesets in scope.
+- `check --holes` / `emit --holes` emits every `*_spec` as `?spec` up
+  front (all-manual mode; also the escape hatch when a future stage
+  generates specs that always need a hand invariant).
+
+The honest caveat: `--allow-holes` admits **any** unfinished hole by
+signature, so a green `--allow-holes` run means "checkable, with these
+open goals" — not "verified". Trust strict `check` (or a hole-free
+`--allow-holes` run, which `--goals` can confirm).
 
 ## 4. Practical guidance
 
@@ -232,5 +258,7 @@ the correspondence with the Python source.
   `ltb 𝟘 x ≡ true`).
 - If a contract fails, first check whether it is *false* (AnTT prints
   counterexample-style values for arithmetic goals). If it is true but
-  rejected, it is almost certainly in §3.2 — there is no user-side
-  workaround today beyond restating the goal in a more linear form.
+  rejected, it is in §3.2 — either restate the goal in a more linear
+  form, or take it through the manual channel (§3.4): `emit`, replace
+  the spec's `first_of (...)` with `?<spec>` or a hand proof, and
+  `check --project`.

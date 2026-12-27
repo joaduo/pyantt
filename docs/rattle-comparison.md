@@ -175,17 +175,15 @@ well-founded on `ℕ` via `up`/`down`, so `fact`/`fib`/`gcd` are in reach
 *once calls exist*; `ackermann`-style nested recursion needs the manual
 channel.
 
-## 5. Manual proofs — ❌ today, 🅷 the highest-leverage gap
+## 5. Manual proofs — ✅ landed (in-place hole editing)
 
-This is the feature the user's instinct points at, and it is also the
-one Rattle is *built around*. Rattle never expects full automation:
-`bazel run //NAME.dev` prints open goals with the facts in scope
-(`known.loop-x.invariant`, `known.callee.ensures.value`), and the user
-fills `proofs/*.antt` until `bazel build` is green.
+This is the feature Rattle is *built around*: it never expects full
+automation — `bazel run //NAME.dev` prints open goals with the facts in
+scope (`known.loop-x.invariant`, `known.callee.ensures.value`), and the
+user fills `proofs/*.antt` until `bazel build` is green.
 
 ```python
-# PyAnTT today: true contract, tactic can't close it → hard reject.
-# There is no way to say "prove this part yourself".
+# True contract the tactic can't close — no longer a hard reject.
 @pr.contract(
     requires=pr.var.x <= pr.var.y,              # trichotomy case
     ensures=pr.var.x < pr.var.y or pr.var.x == pr.var.y,
@@ -193,28 +191,37 @@ fills `proofs/*.antt` until `bazel build` is green.
 def cmp(x: int, y: int) -> int: ...
 ```
 
-**Translation sketch — a proof overlay, not holes in generated files:**
+**What landed** (see `.plans/stage1-manual-proofs.md`): in-place editing
+of the emitted project — zero new machinery.
 
-1. `pyantt emit` writes the project as today, but spec declarations
-   whose tactic fails get a *named goal* instead of an anonymous
-   rejection:
+1. `pyantt emit prog.py -o build/` writes the project as before; the
+   user replaces a failing spec's `first_of (...)` with a named hole or
+   a real proof term:
    ```antt
    cmp_spec x y h = ?cmp_spec        -- hole named after the goal
    ```
-   (AnTT's `?name` holes are already a feature — `?proof` was our v0
-   fallback.)
-2. `pyantt check` accepts `--proofs DIR`; files there are *appended*
-   to the generated module namespace (or shadow the hole by name).
-   The user writes ordinary AnTT: `cmp_spec x y h = grind (...)` or a
-   hand proof.
-3. Exit status stays honest: unchecked holes → exit 1 with the goal
-   printed, exactly like Rattle's open-goal report.
+2. `pyantt check --project build` re-checks the directory *in place* —
+   needed because `emit`/`check` wipe `src/*.antt` before regenerating.
+   `--allow-holes` admits every `?name` by signature (dependents still
+   checked), `--goals` prints each hole's context and `⊢ goal`, and
+   `--step-limit`/`-j` forward to `antt check`.
+3. `check --holes` / `emit --holes` writes every spec as `?spec` up
+   front — the all-manual mode.
+4. Exit status stays honest: strict `check` (no `--allow-holes`) still
+   rejects holes — unchecked holes → exit 1 with the goal printed,
+   exactly like Rattle's open-goal report.
 
-This single mechanism unblocks loops-with-invariants, recursion
-measures, float lemmas, and every automation gap in §3.2 of subset.md —
-it is the difference between "PyAnTT proves what omega+grind can" and
-"PyAnTT is a frontend for AnTT with Python syntax". It is also the
-most faithful translation of Rattle's own workflow.
+What this does *not* do vs Rattle: no rule-set extension (`pub` lemmas
+that `grind` consults), no separate `proofs/` overlay — the manual edit
+lives inside the generated file and is lost on re-emit. Both are
+deliberate deferrals; automatic hole injection for just the failing
+specs was considered and punted (mapping antt diagnostics back to
+declarations is fragile).
+
+This mechanism unblocks loops-with-invariants, recursion measures,
+float lemmas, and every automation gap in §3.2 of subset.md — it is the
+difference between "PyAnTT proves what omega+grind can" and "PyAnTT is a
+frontend for AnTT with Python syntax".
 
 ## 6. Floats — 🟡 partially landed (exact IEEE model, weak automation)
 

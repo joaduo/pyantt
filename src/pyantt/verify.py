@@ -93,18 +93,25 @@ def collect_functions(paths: list[str | Path]) -> list[Function]:
     return functions
 
 
-def emit_project(functions: list[Function], outdir: str | Path, antt_home: str | Path) -> Path:
+def emit_project(
+    functions: list[Function],
+    outdir: str | Path,
+    antt_home: str | Path,
+    holes: bool = False,
+) -> Path:
     """Write the AnTT project for `functions` into `outdir`.
 
     `outdir` is managed: stale `.antt` files under `src/` are removed first,
-    because `antt check` reads every `.antt` it finds there.
+    because `antt check` reads every `.antt` it finds there. With `holes`,
+    every `*_spec` proof is emitted as a named hole `?<spec>` instead of
+    the tactic cascade (all-manual mode; check with `--allow-holes`).
     """
     outdir = Path(outdir)
     src = outdir / "src"
     if src.is_dir():
         for stale in src.glob("*.antt"):
             stale.unlink()
-    files = backend.render_project(functions, str(antt_home))
+    files = backend.render_project(functions, str(antt_home), holes=holes)
     for rel, text in files.items():
         dest = outdir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -118,8 +125,14 @@ def verify(
     antt_home: str | None = None,
     antt_bin: str | None = None,
     keep: bool = False,
+    holes: bool = False,
+    antt_args: list[str] | tuple[str, ...] = (),
 ) -> VerifyResult:
-    """Parse, emit and check. `outdir=None` uses a temporary directory."""
+    """Parse, emit and check. `outdir=None` uses a temporary directory.
+
+    `antt_args` are extra flags forwarded verbatim to `antt check`
+    (e.g. `--allow-holes`, `--goals`, `--step-limit N`, `-j N`).
+    """
     functions = collect_functions(paths)
     result = VerifyResult(functions=functions)
     if not functions:
@@ -131,19 +144,19 @@ def verify(
     tmp: tempfile.TemporaryDirectory[str] | None = None
     if outdir is not None:
         project_dir = Path(outdir)
-        emit_project(functions, project_dir, home)
+        emit_project(functions, project_dir, home, holes=holes)
         result.project_dir = project_dir
         result.kept = True
     else:
         tmp = tempfile.TemporaryDirectory(prefix="pyantt-")
         project_dir = Path(tmp.name)
-        emit_project(functions, project_dir, home)
+        emit_project(functions, project_dir, home, holes=holes)
         result.project_dir = project_dir
         result.kept = keep
 
     try:
         proc = subprocess.run(
-            [binary, "check", str(project_dir)],
+            [binary, "check", *antt_args, str(project_dir)],
             capture_output=True,
             text=True,
         )
@@ -156,3 +169,36 @@ def verify(
     result.stdout = proc.stdout
     result.stderr = proc.stderr
     return result
+
+
+def verify_project(
+    project_dir: str | Path,
+    antt_home: str | None = None,
+    antt_bin: str | None = None,
+    antt_args: list[str] | tuple[str, ...] = (),
+) -> VerifyResult:
+    """Run `antt check` on an already-emitted (possibly hand-edited) project.
+
+    No frontend runs: this is the manual-proof channel. Emit with
+    `emit_project`/`pyantt emit`, edit `src/*.antt` in place, then check
+    the directory again — re-emitting would wipe the edits.
+    """
+    project_dir = Path(project_dir)
+    if not project_dir.is_dir():
+        raise PyanttError(f"no such project directory: {project_dir}")
+    if not (project_dir / "antt-project.json").is_file():
+        raise PyanttError(f"not an AnTT project (no antt-project.json): {project_dir}")
+    resolve_antt_home(antt_home)
+    binary = resolve_antt_bin(antt_bin)
+    proc = subprocess.run(
+        [binary, "check", *antt_args, str(project_dir)],
+        capture_output=True,
+        text=True,
+    )
+    return VerifyResult(
+        project_dir=project_dir,
+        returncode=proc.returncode,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+        kept=True,
+    )
