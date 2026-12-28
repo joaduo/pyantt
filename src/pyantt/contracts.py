@@ -442,6 +442,61 @@ def float_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
     return Expr("binop", Sort.FLOAT, value=op, children=(left, right), loc=loc, ty=Ty.FLOAT)
 
 
+def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
+    """`abs`/`min`/`max` (bare in bodies, `pa.` in contracts) -> `cond`.
+
+    `min(a, b)` lowers to `b if b < a else a` and `max(a, b)` to
+    `b if a < b else a` — Python's strict-comparison semantics, which
+    also reproduces its NaN asymmetry on floats (`min(nan, 1)` is `nan`
+    but `min(1, nan)` is `1`); on ints this is the usual
+    `cond (leb a b) a b`. `abs(x)` is `x if 0 <= x else -x`. `min`/`max`
+    fold n-ary calls left-to-right (`min(a, b, c)` is `min(min(a,b),c)`,
+    matching Python's sequential scan). Literal arguments fold.
+    """
+    if name == "abs":
+        if len(args) != 1:
+            raise PyanttError(f"`{name}` takes exactly one argument", loc)
+        e = args[0]
+        if e.sort not in (Sort.INT, Sort.FLOAT):
+            raise PyanttError(
+                f"`{name}` requires an int or float operand "
+                f"(got {e.ty.value if e.ty else e.sort.value})",
+                loc,
+            )
+        if e.kind == "const":
+            return Expr.const(abs(e.value), loc=loc)
+        zero = Expr.const(0.0 if e.sort is Sort.FLOAT else 0, loc=e.loc)
+        test = Expr("cmp", Sort.BOOL, value="<=", children=(zero, e), loc=loc, ty=Ty.BOOL)
+        neg = Expr("neg", e.sort, children=(e,), loc=loc, ty=e.ty)
+        return Expr("ite", e.sort, children=(test, e, neg), loc=loc, ty=e.ty)
+    if len(args) < 2:
+        raise PyanttError(f"`{name}` takes at least two arguments", loc)
+    acc = args[0]
+    for arg in args[1:]:
+        left, right = promote_pair(acc, arg, loc)
+        if left.sort is not right.sort or left.sort not in (Sort.INT, Sort.FLOAT):
+            raise PyanttError(
+                f"`{name}` requires int or float operands "
+                f"(got {left.ty.value if left.ty else left.sort.value}"
+                f"{' vs ' + (right.ty.value if right.ty else right.sort.value) if left.sort is not right.sort else ''})",
+                loc,
+            )
+        if left.kind == "const" and right.kind == "const":
+            pick = min if name == "min" else max
+            acc = Expr.const(pick(left.value, right.value), loc=loc)
+            continue
+        # `b < a ? b : a` for min, `a < b ? b : a` for max
+        first, second = (right, left) if name == "min" else (left, right)
+        test = Expr(
+            "cmp", Sort.BOOL, value="<", children=(first, second), loc=loc, ty=Ty.BOOL
+        )
+        acc = Expr(
+            "ite", left.sort, children=(test, right, left), loc=loc,
+            ty=left.ty if left.ty == right.ty else None,
+        )
+    return acc
+
+
 def promote_pair(left: Expr, right: Expr, loc: Loc) -> tuple[Expr, Expr]:
     """Promote an int literal when the other comparison side is FLOAT."""
     if left.sort is Sort.FLOAT and right.sort is Sort.INT:
@@ -480,7 +535,10 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
 
 
 def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
-    if attr in ("old", "all", "any", "some", "is_some", "is_none", "len"):
+    if attr in (
+        "old", "all", "any", "some", "is_some", "is_none", "len",
+        "abs", "min", "max",
+    ):
         raise PyanttError(f"`pa.{attr}` must be called: `pa.{attr}(...)`", loc)
     if attr == "antt":
         raise PyanttError(
@@ -498,8 +556,8 @@ def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
         return Expr.none(loc=loc)
     raise PyanttError(
         f"unknown contract symbol `pa.{attr}`; expected `var`, `old`, `all`, `any`, "
-        "`some`, `is_some`, `is_none`, `none`, `len`, `antt`, `requires` or `ensures` — "
-        "parameters live under `pa.var`",
+        "`some`, `is_some`, `is_none`, `none`, `len`, `abs`, `min`, `max`, `antt`, "
+        "`requires` or `ensures` — parameters live under `pa.var`",
         loc,
     )
 
@@ -531,7 +589,8 @@ def _check_no_result(expr: Expr, loc: Loc) -> None:
 
 _CALLABLE = (
     "only `pa.old(...)`, `pa.all(...)`, `pa.any(...)`, `pa.some(...)`, "
-    "`pa.is_some(...)`, `pa.is_none(...)`, `pa.len(...)` and "
+    "`pa.is_some(...)`, `pa.is_none(...)`, `pa.len(...)`, "
+    "`pa.abs(...)`/`pa.min(...)`/`pa.max(...)` and "
     "`pa.antt(path, decl)(...)` calls are supported in contracts"
 )
 
@@ -642,6 +701,17 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
         if inner.sort is Sort.PROP:
             raise PyanttError("`pa.some` wraps a value, not a proposition", loc)
         return Expr.some(inner, loc=loc)
+    if kind in ("abs", "min", "max"):
+        if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
+            raise PyanttError(f"`pa.{kind}` takes positional arguments only", loc)
+        args = [_translate(a, ctx) for a in node.args]
+        for a, n in zip(args, node.args):
+            if a.sort is Sort.PROP:
+                raise PyanttError(
+                    f"`pa.{kind}` applies to values, not propositions",
+                    Loc.from_node(n),
+                )
+        return num_builtin(kind, args, loc)
     if kind in ("is_some", "is_none"):
         if len(node.args) != 1 or node.keywords:
             raise PyanttError(f"`pa.{kind}` takes exactly one argument", loc)

@@ -38,6 +38,18 @@ def parse_file(path: str | Path) -> list[Function]:
                 Loc.from_node(node),
             )
 
+    # `assert` only means something inside a contract body — reject it
+    # anywhere else at module level.
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Assert):
+                raise PyanttError(
+                    "`assert` is only supported inside @pyantt.contract functions",
+                    Loc.from_node(sub),
+                )
+
     # Signature pass: name + param/return types of every @pyantt.contract
     # function, so calls can be compiled regardless of definition order.
     sigs: dict[str, Signature] = {}
@@ -273,6 +285,10 @@ def _extract_function(
 
     calls: set[str] = set()
     _call_names(body, calls)
+    for cond, path in body_compiler.asserts:
+        _call_names(cond, calls)
+        for test, _ in path:
+            _call_names(test, calls)
     for helper in body_compiler.loop_helpers:
         for delta in helper.deltas:
             delta_calls: set[str] = set()
@@ -298,6 +314,7 @@ def _extract_function(
         calls=tuple(sorted(calls)),
         loops=tuple(body_compiler.loop_helpers),
         decreases=decreases_ir,
+        asserts=tuple(body_compiler.asserts),
         loc=loc,
         module=module_name,
     )

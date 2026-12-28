@@ -317,6 +317,11 @@ class _Renderer:
                 f"take (up ({self.render(e.children[1])})) "
                 f"({self.render(e.children[0])})"
             )
+        if kind == "oget":
+            # `get_or o d` — Option payload extraction for the body-level
+            # `==` decider; `d` is a dead value read only under `some`.
+            self.ctx.use("get_or")
+            return f"get_or ({self.render(e.children[0])}) ({self.render(e.children[1])})"
         if kind == "isnone":
             self.ctx.use("Option-elim")
             c = self.render(e.children[0])
@@ -1029,6 +1034,86 @@ class _Renderer:
             lines.append(
                 f"{size_name} {' '.join(clause_args)} = "
                 f"first_of (omega {lst}, grind {lst})".rstrip()
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    def _assert_decl(
+        self,
+        fn: Function,
+        name: str,
+        cond: Expr,
+        path: tuple[tuple[Expr, bool], ...],
+        param_names: dict[str, str],
+    ) -> str:
+        """One `f_assert_i` decl: under `requires` and the `ite` path
+        conditions leading to the `assert`, its Bool condition holds —
+        the runtime check is a proof obligation here (Python-faithful:
+        a program that passes all asserts is the only one the ensures
+        talks about).
+        """
+        ctx = self.ctx
+        assert ctx is not None
+        ctx.fn_name = name
+        ctx.param_names = param_names
+        ctx.self_pyname = ""
+        ctx.fuel_name = ""
+        goal = _bool_prop(cond, True)
+        props = [_bool_prop(c, pol) for c, pol in path]
+
+        lines: list[str] = []
+        loc = f" at {fn.module}.py:{cond.loc.line}" if cond.loc else ""
+        lines.append(f"-- assertion{loc}")
+        telescope = [
+            f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params
+        ]
+        for r in fn.requires:
+            telescope.append(f"({self.render(r)})")
+        for prop in props:
+            telescope.append(f"({self.render(prop)})")
+        lines.append(f"{name} : {' → '.join(telescope)} → {self.render(goal)}")
+
+        clause_args = [param_names[p.name] for p in fn.params]
+        taken = set(clause_args) | set(ctx.antt_names.values())
+        # the condition and the path tests may call contracted functions —
+        # instantiate their contracts as tactic entries / en-lets so the
+        # obligation discharges against callee specs (self-calls included:
+        # they instantiate the public spec, like `f_size` decls do).
+        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
+        loop_lets: list[str] = []
+        loop_goal_exprs: list[Expr] = []
+        for t in (cond, *(c for c, _ in path)):
+            inst, llets, lgexprs = self._collect_sites(t, None, taken)
+            instantiated += inst
+            loop_lets += llets
+            loop_goal_exprs += lgexprs
+        unfolds = _ext_decls(
+            *fn.requires,
+            *(r for _, _, reqs, ens in instantiated for r in (*reqs, *ens)),
+        )
+        if unfolds:
+            lines.append(f"unfolding {' '.join(unfolds)}")
+        for _ in range(len(fn.requires) + len(path)):
+            hyp = self._hyp_name(taken)
+            taken.add(hyp)
+            clause_args.append(hyp)
+        if ctx.holes:
+            lines.append(f"{name} {' '.join(clause_args)} = ?{name}".rstrip())
+        else:
+            entries = [
+                f"{ctx.spec_names[callee.name]} "
+                f"{self._app_args(site.children)}".rstrip()
+                for callee, site, _, _ in instantiated
+            ]
+            trees = [goal, *props, *fn.requires] + loop_goal_exprs
+            for _, _, reqs, ens in instantiated:
+                trees += reqs + ens
+            sets = self._arith_args(trees, [], [goal, *props]) + entries
+            lst = f"({', '.join(sets)})"
+            final = f"first_of (omega {lst}, grind {lst})"
+            lines.append(
+                f"{name} {' '.join(clause_args)} = "
+                f"{' '.join([*loop_lets, final])}".rstrip()
             )
         lines.append("")
         return "\n".join(lines)
@@ -1789,6 +1874,14 @@ def render_project(
                             shadow_names[(h.id, j)] = sanitize(
                                 f"{loop_names[h.id]}_e{j + 1}", used_names
                             )
+        # `assert` obligations: one `f_assert_i` decl per site
+        assert_names: dict[str, list[str]] = {}
+        for fn in fns:
+            if fn.asserts:
+                assert_names[fn.name] = [
+                    sanitize(f"{antt_names[fn.name]}_assert_{i + 1}", used_names)
+                    for i in range(len(fn.asserts))
+                ]
         renderer.ctx = _RenderCtx(
             fn_name="",
             param_names={},
@@ -1859,6 +1952,12 @@ def render_project(
                 chunks.append(
                     renderer.render_function(
                         fn, antt_fn, spec_names[fn.name], param_names
+                    )
+                )
+            for i, (cond, path) in enumerate(fn.asserts):
+                chunks.append(
+                    renderer._assert_decl(
+                        fn, assert_names[fn.name][i], cond, path, param_names
                     )
                 )
         imports = renderer.ctx.imports

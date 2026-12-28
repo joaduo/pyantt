@@ -1724,9 +1724,10 @@ def f(x: int) -> int:
 """))
 
 
-def test_body_eq_on_tuples_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="== / != on tuples, Optionals and lists"):
-        parse_file(write(tmp_path, """
+def test_body_eq_on_tuples_decider(tmp_path):
+    """`a == b` on tuples generates a structural decider: `&&` over the
+    component `eqb`s (here through `ite` since it's an `if` test)."""
+    fns = parse_file(write(tmp_path, """
 import pyantt as pa
 
 @pa.contract(ensures=True)
@@ -1735,16 +1736,75 @@ def f(a: tuple[int, int], b: tuple[int, int]) -> int:
         return 1
     return 0
 """))
+    test = fns[0].body.children[0]  # the ite's condition
+    assert test.kind == "binop" and test.value == "&&"
+    l, r = test.children
+    for side, j in ((l, 0), (r, 1)):
+        assert side.kind == "cmp" and side.value == "=="
+        assert side.children[0].kind == "proj" and side.children[0].value == j
+        assert side.children[1].kind == "proj" and side.children[1].value == j
 
 
-def test_body_option_eq_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="== / != on tuples, Optionals and lists"):
-        parse_file(write(tmp_path, """
+def test_body_ne_on_tuples_decider(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return a != b
+"""))
+    assert fns[0].body.kind == "not"
+    assert fns[0].body.children[0].kind == "binop"
+
+
+def test_body_option_eq_decider(tmp_path):
+    """`a == b` on Optionals: `(none a && none b) || (some a && some b &&
+    eq (get_or a d) (get_or b d))` — the dead default is only read under
+    `some` guards."""
+    fns = parse_file(write(tmp_path, """
 import pyantt as pa
 
 @pa.contract(ensures=True)
 def f(a: int | None, b: int | None) -> int:
     if a == b:
+        return 1
+    return 0
+"""))
+    test = fns[0].body.children[0]
+    assert test.kind == "binop" and test.value == "||"
+    both_none, both_some = test.children
+    assert both_none.value == "&&"
+    assert all(c.kind == "isnone" and c.value == "is_none" for c in both_none.children)
+    some_l, rest = both_some.children
+    assert some_l.kind == "isnone" and some_l.value == "is_not_none"
+    some_r, pay = rest.children
+    assert some_r.kind == "isnone" and some_r.value == "is_not_none"
+    assert pay.kind == "cmp" and pay.value == "=="
+    assert pay.children[0].kind == "oget" and pay.children[1].kind == "oget"
+    assert pay.children[0].children[1].value == 0  # dead default
+
+
+def test_body_eq_on_lists_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="== / != on lists"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(a: list[int], b: list[int]) -> int:
+    if a == b:
+        return 1
+    return 0
+"""))
+
+
+def test_body_ordering_on_tuples_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="ordering comparisons are not supported"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(a: tuple[int, int], b: tuple[int, int]) -> int:
+    if a < b:
         return 1
     return 0
 """))
@@ -2356,3 +2416,283 @@ def f(x: int) -> int:
 """))
     with pytest.raises(PyanttError, match="source directory"):
         backend.render_project(fns, antt_home="/tmp/antt")
+
+
+def test_builtin_abs_ir(tmp_path):
+    """`abs(x)` lowers to `0 <= x ? x : -x` (a `cond`)."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return abs(x)
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    test, then, els = body.children
+    assert test.kind == "cmp" and test.value == "<="
+    assert test.children[0].kind == "const" and test.children[0].value == 0
+    assert els.kind == "neg"
+
+
+def test_builtin_min_max_ir(tmp_path):
+    """`min`/`max` follow Python's strict-compare scan:
+    `min(a, b)` is `b if b < a else a`; `max(a, b)` is `b if a < b else a`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int) -> int:
+    return min(x, y) + max(x, y)
+"""))
+    mn, mx = fns[0].body.children
+    assert mn.kind == "ite" and mx.kind == "ite"
+    mt, mthen, _ = mn.children
+    assert mt.kind == "cmp" and mt.value == "<"
+    assert mt.children[0].value == "y" and mthen.value == "y"
+    xt, xthen, _ = mx.children
+    assert xt.children[0].value == "x" and xthen.value == "y"
+
+
+def test_builtin_min_nary_folds_left(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int, z: int) -> int:
+    return min(x, y, z)
+"""))
+    outer = fns[0].body
+    assert outer.kind == "ite"
+    assert outer.children[1].value == "z"  # `min(min(x,y), z)`
+    assert outer.children[2].kind == "ite"
+
+
+def test_builtin_consts_fold(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return abs(-4) + min(2, 3) + max(2, 3)
+"""))
+    inner, outer = fns[0].body.children  # (abs(-4) + min(2,3)) + max(2,3)
+    assert outer.kind == "const" and outer.value == 3
+    assert [c.value for c in inner.children] == [4, 2]
+
+
+def test_builtin_floats(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: float) -> float:
+    return abs(x) + min(x, 2)
+"""))
+    mn = fns[0].body.children[1]
+    assert mn.sort is Sort.FLOAT
+    # `min(x, 2)` — the int literal promotes and `2.0 < x ? 2.0 : x`
+    assert mn.children[0].children[0].kind == "const"
+    assert mn.children[0].children[0].value == 2.0
+
+
+def test_builtin_rejections(tmp_path):
+    for src, msg in (
+        ("return abs()", "exactly one argument"),
+        ("return abs(x, 1)", "exactly one argument"),
+        ("return min(x)", "at least two"),
+        ("return min(x, True)", "requires int or float"),
+        ("return abs(x > 0)", "requires an int or float"),
+    ):
+        with pytest.raises(PyanttError, match=msg):
+            parse_file(write(tmp_path, f"""
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    {src}
+"""))
+
+
+def test_contract_pa_minmax_abs(tmp_path):
+    """`pa.abs`/`pa.min`/`pa.max` are value-level contract expressions."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=(v.result == pa.abs(v.x), v.result >= pa.min(v.x, 0)),
+)
+def f(x: int) -> int:
+    return abs(x)
+"""))
+    eq = fns[0].ensures[0]
+    assert eq.kind == "cmp" and eq.children[1].kind == "ite"
+    ge = fns[0].ensures[1]
+    assert ge.kind == "cmp" and ge.children[1].kind == "ite"
+
+
+def test_contract_pa_min_arity(tmp_path):
+    with pytest.raises(PyanttError, match="at least two"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= pa.min(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_assert_emits_decl(tmp_path):
+    """`assert` produces an `f_assert_i` decl with requires in scope."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(pa.requires(v.x > 0), ensures=True)
+def f(x: int) -> int:
+    assert x != 0
+    return x
+"""))
+    fn = fns[0]
+    assert len(fn.asserts) == 1
+    cond, path = fn.asserts[0]
+    assert cond.kind == "cmp" and cond.value == "!=" and path == ()
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_assert_1 : (x : ℤ) → ((𝟘 < x)) → ¬ (x ≡ 𝟘)" in antt
+    assert "f_assert_1 x h = first_of (omega (linear), grind (linear))" in antt
+
+
+def test_assert_if_path_conditions(tmp_path):
+    """Asserts inside `if` branches record the branch's polarity; asserts
+    after an early return record the opposite polarity."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    if x > 0:
+        assert x != 0
+    if x < 0:
+        return -x
+    assert x >= 0
+    return x
+"""))
+    fn = fns[0]
+    assert len(fn.asserts) == 2
+    (_, path1), (_, path2) = fn.asserts
+    assert len(path1) == 1 and path1[0][1] is True   # under `x > 0`
+    # `if x < 0: return -x` — the continuation runs under `¬(x < 0)`
+    assert len(path2) == 1 and path2[0][1] is False
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_assert_1" in antt and "f_assert_2" in antt
+    assert "((𝟘 < x)) → ¬ (x ≡ 𝟘)" in antt  # assert_1 under x > 0
+    # assert_2 under `not (x < 0)` — normalized to `(𝟘 ≤ x)`
+    assert "((𝟘 ≤ x)) → (𝟘 ≤ x)" in antt
+
+
+def test_assert_cond_with_call(tmp_path):
+    """An assert whose condition calls a contract function instantiates
+    the callee's spec as a tactic entry."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(pa.requires(v.x >= 0), ensures=v.result >= 0)
+def pos(x: int) -> int:
+    return x + 1
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    y = pos(x)
+    assert y > 0
+    return y
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "pos_spec x" in antt
+
+
+def test_assert_module_level_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`assert` is only supported"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+assert True
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_assert_in_for_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`assert` inside `for`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        assert i >= 0
+        s += i
+    return s
+"""))
+
+
+def test_assert_in_recursive_fn(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(pa.requires(v.n >= 0), ensures=v.result >= 0, decreases=v.n)
+def countdown(n: int) -> int:
+    if n == 0:
+        return 0
+    m = countdown(n - 1)
+    assert m >= 0
+    return m
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    # the assert decl uses the public spec as a tactic entry, and the
+    # early-return continuation records `¬(n ≡ 𝟘)` as a path premise
+    assert "countdown_assert_1" in antt
+    assert "countdown_spec (n - 𝟙)" in antt
+    assert "¬ (n ≡ 𝟘)" in antt
+
+
+def test_eq_decider_option_of_tuple(tmp_path):
+    """`Optional[tuple]` equality recurses: `isnone` shape checks, then a
+    componentwise decider on the `get_or` payloads."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(a: tuple[int, int] | None, b: tuple[int, int] | None) -> bool:
+    return a == b
+"""))
+    test = fns[0].body
+    assert test.kind == "binop" and test.value == "||"
+    pay = test.children[1].children[1].children[1]
+    assert pay.kind == "binop" and pay.value == "&&"
+    assert pay.children[0].kind == "cmp"
+    assert pay.children[0].children[0].kind == "proj"
+
+
+def test_eq_decider_option_of_list_rejected(tmp_path):
+    """`Optional[list[int]] ==` recurses into the payload decider, which
+    rejects lists (no per-element decider)."""
+    with pytest.raises(PyanttError, match="== / != on lists"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(a: list[int] | None, b: list[int] | None) -> bool:
+    return a == b
+"""))

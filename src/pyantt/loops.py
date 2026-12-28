@@ -209,6 +209,11 @@ _LOOP_REJECT = (
     ((ast.For, ast.AsyncFor, ast.While), "nested loops are not supported yet"),
     (ast.Try, "`try` inside `for` is not supported"),
     ((ast.With, ast.AsyncWith), "`with` inside `for` is not supported"),
+    (
+        ast.Assert,
+        "`assert` inside `for` is not supported — the invariant "
+        "synthesis cannot state per-iteration obligations",
+    ),
 )
 
 

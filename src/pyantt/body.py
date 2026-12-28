@@ -9,6 +9,8 @@ Supported subset (everything else is rejected with a source location):
 - ``for i in range(…)`` — bounded loops verified by generated recursive
   helpers (see `loops.py`); no break/continue/else/return/nesting
 - ``for x in xs`` — iteration over ``list[T]`` via spine recursion
+- ``assert cond`` — a proof obligation discharged by a generated
+  ``f_assert_i`` declaration (the optional message is ignored)
 - ``pass``
 
 Every path must end in ``return``. There is no ``while``, attribute or
@@ -27,6 +29,7 @@ from .contracts import (
     annotation_ty,
     float_arith,
     is_none_literal,
+    num_builtin,
     power_expr,
     promote_pair,
     tuple_index,
@@ -39,6 +42,7 @@ from .ir import (
     Signature,
     Sort,
     Ty,
+    dead_expr,
     tys_compatible,
 )
 from .loops import analyze_for
@@ -93,6 +97,8 @@ class BodyCompiler:
         self.possibly_unbound: set[str] = set()
         self.loop_helpers: list[LoopHelper | ListLoopHelper] = []
         self.loop_locals: set[str] = set()  # names scoped to a completed loop
+        # `assert` obligations: (cond, enclosing `ite` path conditions)
+        self.asserts: list[tuple[Expr, tuple[tuple[Expr, bool], ...]]] = []
 
     # -- entry point ----------------------------------------------------
 
@@ -109,7 +115,13 @@ class BodyCompiler:
 
     # -- statements -----------------------------------------------------
 
-    def _seq(self, stmts: list[ast.stmt], i: int, env: dict[str, Expr]) -> _Seq:
+    def _seq(
+        self,
+        stmts: list[ast.stmt],
+        i: int,
+        env: dict[str, Expr],
+        path: tuple[tuple[Expr, bool], ...] = (),
+    ) -> _Seq:
         while i < len(stmts):
             stmt = stmts[i]
             if isinstance(stmt, ast.Assign):
@@ -139,7 +151,13 @@ class BodyCompiler:
                     )
                 return _Seq(env, term, True)
             elif isinstance(stmt, ast.If):
-                return self._if(stmt, stmts, i, env)
+                return self._if(stmt, stmts, i, env, path)
+            elif isinstance(stmt, ast.Assert):
+                cond = self._bool_test(stmt.test, env)
+                # `assert cond, msg` — the message is failure-time output
+                # with no verification content; it is ignored.
+                self.asserts.append((cond, path))
+                i += 1
             elif isinstance(stmt, ast.For):
                 env = self._for(stmt, env)
                 i += 1
@@ -285,10 +303,21 @@ class BodyCompiler:
         self.possibly_unbound.discard(name)
         return new_env
 
-    def _if(self, stmt: ast.If, stmts: list[ast.stmt], i: int, env: dict[str, Expr]) -> _Seq:
+    def _if(
+        self,
+        stmt: ast.If,
+        stmts: list[ast.stmt],
+        i: int,
+        env: dict[str, Expr],
+        path: tuple[tuple[Expr, bool], ...],
+    ) -> _Seq:
         test = self._bool_test(stmt.test, env)
-        res_t = self._seq(stmt.body, 0, env.copy())
-        res_e = self._seq(stmt.orelse, 0, env.copy()) if stmt.orelse else _Seq(env.copy(), None, False)
+        res_t = self._seq(stmt.body, 0, env.copy(), (*path, (test, True)))
+        res_e = (
+            self._seq(stmt.orelse, 0, env.copy(), (*path, (test, False)))
+            if stmt.orelse
+            else _Seq(env.copy(), None, False)
+        )
 
         env_t, ret_t, nr_t = res_t.env, res_t.term, res_t.noreturn
         env_e, ret_e, nr_e = res_e.env, res_e.term, res_e.noreturn
@@ -310,7 +339,17 @@ class BodyCompiler:
         else:
             kenv = self._merge_envs(test, env_t, env_e, env)
 
-        cont = self._seq(stmts, i + 1, kenv)
+        # When a branch returns early the continuation sits in the `ite`'s
+        # other slot — it executes under the test's opposite polarity
+        # (`if c: return …` continues under `¬c`); `assert` obligations
+        # there carry that path condition, matching `_self_call_paths`.
+        if nr_t:
+            cont_path = (*path, (test, False))
+        elif nr_e:
+            cont_path = (*path, (test, True))
+        else:
+            cont_path = path
+        cont = self._seq(stmts, i + 1, kenv, cont_path)
 
         def combine(then_term: Expr | None, else_term: Expr | None) -> Expr | None:
             if then_term is None or else_term is None:
@@ -708,10 +747,19 @@ class BodyCompiler:
                         "`len` requires a list (or tuple) operand", loc
                     )
                 return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+            if name in ("abs", "min", "max"):
+                if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
+                    raise PyanttError(
+                        f"`{name}` takes positional arguments only", loc
+                    )
+                return num_builtin(
+                    name, [self._value(a, env) for a in node.args], loc
+                )
             if name != "Some":
                 raise PyanttError(
                     f"unknown function `{name}`: only same-module @pyantt.contract "
-                    "functions can be called (plus `Some(v)` and `len(…)`)",
+                    "functions can be called (plus `Some(v)`, `len(…)` and "
+                    "`abs`/`min`/`max`)",
                     loc,
                 )
             if len(node.args) != 1 or node.keywords or any(
@@ -771,6 +819,92 @@ class BodyCompiler:
             )
         return Expr.isnone(e, negated, loc=loc)
 
+    def _eq_decider(self, left: Expr, right: Expr, loc: Loc) -> Expr:
+        """A Bool-valued structural `==` for tuples and Optionals.
+
+        Tuples compare componentwise (`&&` over `.j` projections);
+        Optionals compare `none`/`some` shapes and then payloads via
+        `get_or` with a dead default (only read under `some` guards).
+        Both recurse — `Optional[tuple[int, int]]` works. Lists have no
+        decider: element equality is type-dependent, so they stay
+        rejected (contracts' `≡` remains the list-equality surface).
+        """
+        if left.sort is Sort.LIST:
+            raise PyanttError(
+                "== / != on lists is not supported in bodies (list "
+                "equality needs a per-element-type decider) — `len` "
+                "comparisons and contracts' `≡` are available",
+                loc,
+            )
+        ty = left.ty if left.ty is not None and left.ty.args else right.ty
+        if left.sort is Sort.TUPLE:
+            if ty is None or ty.kind != "tuple":
+                raise PyanttError(
+                    "cannot decide `==` on a tuple of unknown arity", loc
+                )
+            parts = [
+                self._eq_decider(
+                    Expr.proj(left, i, loc=loc),
+                    Expr.proj(right, i, loc=loc),
+                    loc,
+                )
+                for i in range(len(ty.args))
+            ]
+            acc = parts[-1]
+            for p in reversed(parts[:-1]):
+                acc = Expr(
+                    "binop", Sort.BOOL, value="&&", children=(p, acc),
+                    loc=loc, ty=Ty.BOOL,
+                )
+            return acc
+        if left.sort is Sort.OPTION:
+            if ty is None or ty.kind != "option" or not ty.args:
+                raise PyanttError(
+                    "cannot decide `==` on `Optional[?]` — the element "
+                    "type is unknown",
+                    loc,
+                )
+            elem = ty.args[0]
+            pay_l = Expr(
+                "oget", elem.sort, children=(left, dead_expr(elem)),
+                loc=loc, ty=elem,
+            )
+            pay_r = Expr(
+                "oget", elem.sort, children=(right, dead_expr(elem)),
+                loc=loc, ty=elem,
+            )
+            both_none = Expr(
+                "binop", Sort.BOOL, value="&&",
+                children=(
+                    Expr.isnone(left, False, loc=loc),
+                    Expr.isnone(right, False, loc=loc),
+                ),
+                loc=loc, ty=Ty.BOOL,
+            )
+            both_some = Expr(
+                "binop", Sort.BOOL, value="&&",
+                children=(
+                    Expr.isnone(left, True, loc=loc),
+                    Expr(
+                        "binop", Sort.BOOL, value="&&",
+                        children=(
+                            Expr.isnone(right, True, loc=loc),
+                            self._eq_decider(pay_l, pay_r, loc),
+                        ),
+                        loc=loc, ty=Ty.BOOL,
+                    ),
+                ),
+                loc=loc, ty=Ty.BOOL,
+            )
+            return Expr(
+                "binop", Sort.BOOL, value="||", children=(both_none, both_some),
+                loc=loc, ty=Ty.BOOL,
+            )
+        return Expr(
+            "cmp", Sort.BOOL, value="==", children=(left, right),
+            loc=loc, ty=Ty.BOOL,
+        )
+
     def _compare(self, node: ast.Compare, env: dict[str, Expr]) -> Expr:
         loc = Loc.from_node(node)
         operands = [node.left, *node.comparators]
@@ -817,12 +951,17 @@ class BodyCompiler:
             if left.sort is Sort.BOOL and op in ORDER_OPS:
                 raise PyanttError("ordering comparisons are not supported on bools", loc)
             if left.sort in (Sort.TUPLE, Sort.OPTION, Sort.LIST):
-                raise PyanttError(
-                    "== / != on tuples, Optionals and lists is not supported in "
-                    "bodies (no Bool decider) — `x == None` works via the "
-                    "`is None` test; full equality is available in contracts",
-                    loc,
-                )
+                if op in ORDER_OPS:
+                    raise PyanttError(
+                        "ordering comparisons are not supported on tuples, "
+                        "Optionals and lists",
+                        loc,
+                    )
+                dec = self._eq_decider(left, right, loc)
+                if op == "!=":
+                    dec = Expr("not", Sort.BOOL, children=(dec,), loc=loc, ty=Ty.BOOL)
+                cmps.append(dec)
+                continue
             cmps.append(Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc, ty=Ty.BOOL))
         acc = cmps[-1]
         for c in reversed(cmps[:-1]):

@@ -1149,3 +1149,97 @@ def inc(x: int) -> int:
 """)
     with pytest.raises(PyanttError, match="does not exist"):
         verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+
+
+def test_builtins_abs_min_max_verify(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(pa.requires(v.x == v.x), pa.ensures(v.result >= 0.0))
+def magnitude(x: float) -> float:
+    return abs(x)
+
+@pa.contract(
+    pa.requires(v.x >= 0, v.y >= 0),
+    pa.ensures(v.result >= 0),
+)
+def gap(x: int, y: int) -> int:
+    lo = min(x, y)
+    assert lo <= x
+    hi = max(x, y)
+    return abs(hi - lo)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_assert_true_obligation_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(pa.requires(v.n >= 0), ensures=v.result >= 0, decreases=v.n)
+def countdown(n: int) -> int:
+    if n == 0:
+        return 0
+    m = countdown(n - 1)
+    assert m >= 0
+    return m
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_assert_false_obligation_rejected(tmp_path):
+    """The assert is a proof obligation: `x >= 0` does not give `x > 0`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(pa.requires(v.x >= 0), ensures=True)
+def f(x: int) -> int:
+    assert x > 0
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_compound_eq_deciders_verify(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    pa.requires(v.a[0] == v.b[0], v.a[1] == v.b[1]),
+    ensures=v.result,
+)
+def pair_eq(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return a == b
+
+@pa.contract(pa.requires(v.a == v.b), ensures=v.result)
+def opt_eq(a: int | None, b: int | None) -> bool:
+    return a == b
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_compound_eq_false_rejected(tmp_path):
+    """`a == b` returning true does not follow from just one component."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(pa.requires(v.a[0] == v.b[0]), ensures=v.result)
+def pair_eq(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return a == b
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1

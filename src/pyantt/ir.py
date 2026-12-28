@@ -153,6 +153,9 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #            when the element type is unknown
 #   isnone   value: "is_none" | "is_not_none", children: (option e,) —
 #            the `x is None` / `x is not None` Bool test
+#   oget     children: (option e, default d) — `get_or e d` payload
+#            extraction; the default is a dead value (`dead_expr`) that
+#            the generated `==` decider only reads under `some` guards
 #   tonat    children: (e,)            ℤ -> ℕ saturating `up` (loop fuel)
 #   ofnat    children: (e,)            ℕ -> ℤ `of_nat` (fuel back to ℤ)
 #   neg      children: (e,)            int unary minus
@@ -433,6 +436,10 @@ class Function:
     calls: tuple[str, ...] = ()  # python names of callees in `body` (sorted, deduped)
     loops: tuple["LoopHelper | ListLoopHelper", ...] = ()  # generated `for` helpers
     decreases: Expr | None = None  # INT-sorted measure over params (`decreases=`)
+    # `assert` proof obligations: (BOOL-sorted cond, ite path conditions
+    # `(test, polarity)` enclosing the statement); discharged by generated
+    # `f_assert_i` decls — asserts carry no runtime value.
+    asserts: tuple[tuple[Expr, tuple[tuple[Expr, bool], ...]], ...] = ()
     loc: Loc | None = None
     module: str = ""
 

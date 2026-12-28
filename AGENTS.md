@@ -144,7 +144,9 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   known (return/AnnAssign/call args), `is None`/`== None` → `isnone`
   Bool test (`Option-elim`; the backend adds `Option-elim` to the spec's
   `unfolding` line when a body uses it). Body `==`/`!=` between two
-  tuple/Option values is rejected — no Bool decider; contract `==` is
+  tuple/Option values builds a Bool decider (`_eq_decider`: tuples →
+  `&&` of components, Options → `oget` payload compare via
+  `get_or <dead default>`); lists stay rejected. Contract `==` is
   `≡` and works on every ty. Contracts get `v.t[j]`, tuple literals,
   `x is None`, and `pa.is_some`/`pa.is_none`/`pa.some`/`pa.none`.
 - Proofs are a fixed cascade `first_of (omega (linear[, division]),
@@ -171,6 +173,16 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   (`_self_call_paths` collects `ite` path conditions, `_bool_prop`
   turns them into prop binders, goal `m' < m`). Self-calls inside
   `for` deltas are rejected in the frontend (helpers precede `f`).
+- `assert cond` in a body becomes a `Function.asserts` entry `(cond,
+  ite-path)` recorded by `BodyCompiler` (the `path` threaded through
+  `_seq`/`_if` — continuations after early-returning `if`s append the
+  flipped polarity, same as `_self_call_paths`); the backend emits one
+  `f_assert_i` decl per site, same telescope shape as `f_size_i`
+  (params + requires + `_bool_prop` path premises). `assert` in `for`
+  bodies and at module level is rejected. Bare `abs`/`min`/`max` calls
+  and `pa.abs`/`pa.min`/`pa.max` in contracts share `num_builtin`
+  (`contracts.py`) — `ite`-chain lowering matching Python's
+  strict-comparison NaN order; consts fold.
 - `for i in range(…)` lowers to `LoopHelper`s on `Function.loops` (not
   `Function`s — no python surface): `loops.py` executes the body over
   affine forms `c_i·i + Σ cₖ·acc + residual` and classifies accumulators
@@ -197,8 +209,8 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   indices rejected, non-literal negatives clamp via `up`), and
   `xs[i] == v` auto-wraps the plain side in `Expr.some`. Body `xs[i]`
   is rejected (a proposition, not a value read — use `for x in xs`);
-  `==`/`!=` on lists joins tuples/Options in the no-Bool-decider
-  rejection.
+  `==`/`!=` on lists is rejected — no Bool decider (tuples/Options
+  do have one).
 - `pa.antt(path, decl)(args…)` in requires/ensures is the escape hatch
   for hand-written AnTT: `contracts.py` validates the call shape (both
   args literal strings, path relative to the checked file, `.antt`

@@ -34,6 +34,16 @@ lowers contract-annotated functions to a small verification IR, renders
 - `if` / `elif` / `else`, including branches that assign different
   variables (environments merge through `cond`).
 - `pass`, docstrings.
+- `assert <expr>` (optionally `assert <expr>, <msg>` — the message is
+  ignored): each assert becomes a generated proof obligation `f_assert_i`
+  telescoped over the parameters, the `requires` clauses, and the `ite`
+  path conditions in scope at that program point — `antt check` fails if
+  the condition is not provable there.
+- Bare calls `abs(x)`, `min(e…)`, `max(e…)` in bodies (positional args
+  only): `abs` → `ite (0 ≤ x) x (-x)`; `min`/`max` fold n-ary calls
+  left-to-right into `ite` chains reproducing Python's strict-comparison
+  order (so NaN asymmetry matches). Constant arguments fold at compile
+  time; int/float mixing follows the usual promotion rules.
 - Calls to other `@pa.contract` functions **in the same module** —
   `g(a, b + 1)`, nested `g(h(x))`, in conditions and ternaries. The
   callee's signature fixes the arity and sorts; the caller's spec
@@ -44,7 +54,12 @@ lowers contract-annotated functions to a small verification IR, renders
 - Expressions: int arithmetic `+ - * // % **`, unary `-`/`+`, comparisons
   `< <= > >= == !=` (including chained `a < b < c`), `and`/`or`/`not` on
   bools, `&`/`|` on bools, ternary `x if c else y`, int literals used as
-  conditions (`if x:` means `x != 0`).
+  conditions (`if x:` means `x != 0`). `==`/`!=` between two tuple
+  values decides componentwise (`&&` of element tests); between two
+  `Optional`s it short-circuits `none == none` and compares payloads
+  via `get_or` with a dead default — payload type must itself have a
+  decider (`Optional[list[int]] == …` stays rejected). Lists still
+  have no decider (element-wise equality is a proposition, §3.1).
 - `**` only with a **non-negative integer literal** exponent
   (`x ** 2` → `x ^ 2`, since AnTT's `^` takes a `ℕ`). Literal bases fold.
 - **Floats** map to `RattleIeee.Float` — a vendored IEEE-754 binary64
@@ -130,6 +145,11 @@ v = pa.var  # optional alias, module level, before the def
   `some`-wrapped, matching `pa.some(5)`. List literals in contracts
   (`v.result == [1, 2]`) work element-type-checked. Ordering ops on
   lists stay rejected; there is no quantification over elements (§3.1).
+- **`pa.abs` / `pa.min` / `pa.max` in contracts**: same lowering as the
+  bare builtins in bodies — `ite` chains on `ℤ` or `RattleIeee.Float`
+  (n-ary `pa.min`/`pa.max` fold left-to-right). Note `pa.abs(v.x)` on a
+  float is a `cond` term: goals phrased as `v.result == pa.abs(v.x)`
+  still fail at NaN, since IEEE `eq` isn't reflexive (§3.3).
 - **External `.antt` declarations**: `pa.antt(path, decl)(args…)` is the
   escape hatch for hand-written AnTT — it emits `decl args…` verbatim as
   a proposition in requires/ensures position
@@ -228,7 +248,8 @@ Semantic deltas vs Python:
   is concatenation, on `int`s addition — the sort is fixed by operand
   types, never mixed.
 - `==`/`!=` on two list values in a *body* is rejected (no Bool
-  decider — same as tuples/Options); contract `==` is `≡`.
+  decider — unlike tuples/Options, element-wise equality is a
+  proposition, not a `Bool` term); contract `==` is `≡`.
 - `bool` elements and nested `list[list[…]]`/`tuple`/`Optional`
   elements follow the same type rules as their scalar versions.
 
@@ -286,7 +307,7 @@ Caveats:
 `while` loops, mutual recursion (a call cycle of length ≥ 2 —
 self-recursion verifies via `decreases=`), calls to anything but a
 same-module contract function —
-builtins other than `len` (`abs`, `min`, …), uncontracted `def`s,
+builtins other than `len`/`abs`/`min`/`max`, uncontracted `def`s,
 `obj.m()`, cross-module
 names — keyword or `*args` call arguments, mutation of parameters,
 attribute access, non-literal or negative or out-of-range tuple
@@ -294,12 +315,15 @@ subscripts, body-level list subscripts `xs[i]` (a proposition — use
 `for x in xs`), 1-tuples, `tuple[int, ...]` (ellipsis), bare `Optional`/
 `-> None`, bare `list` (no element type), unions other than `| None`,
 strings, dataclasses,
-`try`/`with`/`assert`/walrus, comprehensions, `*args`/`**kwargs`/keyword-
+`try`/`with`/walrus, module-level `assert` (only statement-level
+`assert` inside contract bodies is meaningful), comprehensions,
+`*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
 ints, shifts, float `**`/`//`/`%`, `math.*`, bare `x = None` (no
 inferable `Option` type), and body-level `==`/`!=` between two
-tuple/Option/list values — no Bool decider exists for those types, so value
-equality stays a contract-level `≡`; in bodies use `is None`.
+list values — no Bool decider exists for lists (element-wise
+equality is a proposition), so value equality on lists stays a
+contract-level `≡`; in bodies use `for x in xs` or `pa.len`.
 Note that `bool` is *not* `int` here: `True + 1` is a sort error, where
 Python would compute `2`.
 
