@@ -24,6 +24,7 @@ from .ir import (
     LOOP_FUEL,
     LOOP_REST,
     LOOP_SRC,
+    AnttRef,
     Expr,
     Function,
     ListLoopHelper,
@@ -127,6 +128,7 @@ class _RenderCtx:
     loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
     shadow_names: dict[tuple[str, int], str] = field(default_factory=dict)  # (helper id, acc j) -> E name
+    antt_ref_mods: dict[str, str] = field(default_factory=dict)  # resolved path -> qualified module
     # recursion encoding (set while rendering a recursive fn's worker):
     self_pyname: str = ""  # python name of the recursive function
     worker_name: str = ""  # antt name of its fuel-taking worker `f_rec`
@@ -141,6 +143,10 @@ class _RenderCtx:
         if module is None:
             return  # prelude names need no import
         self.imports.setdefault(module, set()).add(antt_name)
+
+    def use_ext(self, module: str, name: str) -> None:
+        """`from <module> use <name>` for a `pa.antt`-mounted library."""
+        self.imports.setdefault(module, set()).add(name)
 
 
 class _Renderer:
@@ -180,6 +186,16 @@ class _Renderer:
             return "Unit {0}" if e.value else "⊥"
         if kind == "var":
             return self.ctx.param_names[str(e.value)]
+        if kind == "anttref":
+            # `pa.antt(path, decl)(args)` — emit `decl args…` verbatim; the
+            # decl's module (resolved and mounted by render_project) is
+            # imported and the decl named on the spec's `unfolding` line.
+            ref = e.value
+            assert isinstance(ref, AnttRef)
+            self.ctx.use_ext(self.ctx.antt_ref_mods[ref.path], ref.decl)
+            if not e.children:
+                return ref.decl
+            return f"{ref.decl} {self._app_args(e.children)}"
         if kind == "call":
             # Inside a recursive worker a self-call is `f_rec <fuel> args`.
             if e.value == self.ctx.self_pyname and self.ctx.fuel_name:
@@ -410,6 +426,18 @@ class _Renderer:
 
     # -- declarations ---------------------------------------------------
 
+    def _spec_unfolds(self, fn: Function) -> list[str]:
+        """`pa.antt` decls to name on this spec's `unfolding` line:
+        direct references plus references inside called functions'
+        contracts (callee requires/ensures are instantiated into this
+        spec's `let` bindings)."""
+        trees = [*fn.requires, *fn.ensures]
+        for callee in fn.calls:
+            cf = self.ctx.module_fns.get(callee)  # type: ignore[union-attr]
+            if cf is not None:
+                trees += [*cf.requires, *cf.ensures]
+        return _ext_decls(*trees)
+
     def _ty(self, ty: Ty) -> str:
         if ty.kind == "int":
             self.ctx.use("ℤ")  # type: ignore[union-attr]
@@ -488,6 +516,9 @@ class _Renderer:
         ):
             unfold_names.append("Option-elim")
             self.ctx.use("Option-elim")
+        # `pa.antt` decls are opaque by default: naming them opens them
+        # for this spec (they must be declared `unfoldable pub`).
+        unfold_names.extend(self._spec_unfolds(fn))
         lines.append(f"unfolding {' '.join(unfold_names)}")
         clause_args = [param_names[p.name] for p in fn.params]
         taken = set(clause_args) | set(self.ctx.antt_names.values())
@@ -899,6 +930,7 @@ class _Renderer:
         ):
             unfold_names.append("Option-elim")
             ctx.use("Option-elim")
+        unfold_names.extend(self._spec_unfolds(fn))
         lines.append(f"unfolding {' '.join(unfold_names)}")
         taken = set(param_names.values()) | {fuel_name} | set(ctx.antt_names.values())
         zero_proof = self._worker_proof(
@@ -921,7 +953,8 @@ class _Renderer:
         for r in fn.requires:
             telescope.append(f"({self.render(r)})")
         lines.append(f"{spec_name} : {' → '.join([*telescope, self._ensures_goal(fn)])}")
-        lines.append(f"unfolding {antt_name}")
+        pub_unfolds = [antt_name, *self._spec_unfolds(fn)]
+        lines.append(f"unfolding {' '.join(pub_unfolds)}")
         clause_args = [param_names[p.name] for p in fn.params]
         taken = set(clause_args) | set(ctx.antt_names.values())
         for _ in fn.requires:
@@ -977,6 +1010,9 @@ class _Renderer:
         for prop in props:
             telescope.append(f"({self.render(prop)})")
         lines.append(f"{size_name} : {' → '.join(telescope)} → {self.render(goal)}")
+        size_unfolds = _ext_decls(*fn.requires)
+        if size_unfolds:
+            lines.append(f"unfolding {' '.join(size_unfolds)}")
         clause_args = [param_names[p.name] for p in fn.params]
         taken = set(clause_args) | set(self.ctx.antt_names.values())
         for _ in range(len(fn.requires) + len(path)):
@@ -1565,6 +1601,93 @@ def _project_uses_float(functions: list[Function]) -> bool:
     return False
 
 
+def _ext_decls(*trees: Expr) -> list[str]:
+    """Sorted unique `pa.antt` decl names in the trees — the `unfolding`
+    entries a spec needs for tactics to see through the external
+    declarations it mentions (they must be `unfoldable pub`)."""
+    names: set[str] = set()
+
+    def walk(e: Expr) -> None:
+        if e.kind == "anttref":
+            ref = e.value
+            assert isinstance(ref, AnttRef)
+            names.add(ref.decl)
+        for c in e.children:
+            walk(c)
+
+    for t in trees:
+        walk(t)
+    return sorted(names)
+
+
+def _fn_antt_refs(fn: Function) -> list[AnttRef]:
+    """Every `pa.antt` reference a function's IR mentions."""
+    refs: list[AnttRef] = []
+
+    def walk(e: Expr) -> None:
+        if e.kind == "anttref":
+            assert isinstance(e.value, AnttRef)
+            refs.append(e.value)
+        for c in e.children:
+            walk(c)
+
+    trees: list[Expr] = [fn.body, *fn.requires, *fn.ensures]
+    if fn.decreases is not None:
+        trees.append(fn.decreases)
+    for h in fn.loops:
+        trees.extend(h.deltas)
+        if isinstance(h, LoopHelper):
+            trees.extend([h.a, h.b, h.q])
+        else:
+            trees.append(h.source)
+            trees.extend(s for s in h.shadows if s is not None)
+    for t in trees:
+        walk(t)
+    return refs
+
+
+def _resolve_antt_ref(path: Path) -> tuple[str, str, str]:
+    """(project root, library name, qualified module) for a `pa.antt` file.
+
+    The file must live under the `src/` of an AnTT library — the nearest
+    ancestor `antt-project.json` governs it. Its own `pub mod` chain makes
+    the file a module `<lib>.<dir…>.<stem>` (`src/Lib.antt` is the
+    library's root module); only `pub` decls are reachable from outside.
+    """
+    if not path.is_file():
+        raise PyanttError(f"`pa.antt` references {path}, which does not exist")
+    proj = next(
+        (c for c in path.parents if (c / "antt-project.json").is_file()),
+        None,
+    )
+    if proj is None:
+        raise PyanttError(
+            f"`pa.antt` references {path}, which is not inside an AnTT "
+            "library — no `antt-project.json` was found in its parent "
+            "directories (the file must live under a library's `src/` and "
+            "be named by a `pub mod` chain from its `Lib.antt`)"
+        )
+    cfg_path = proj / "antt-project.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise PyanttError(f"cannot read {cfg_path}: {e}")
+    name = cfg.get("name")
+    if not isinstance(name, str) or not name:
+        raise PyanttError(f"{cfg_path} has no `\"name\"` field")
+    src_root = (proj / cfg.get("src", "src")).resolve()
+    try:
+        rel = path.resolve().relative_to(src_root)
+    except ValueError:
+        raise PyanttError(
+            f"`pa.antt` references {path}, which is not under the "
+            f"`{name}` library's source directory {src_root}"
+        )
+    parts = rel.with_suffix("").parts
+    module = name if parts == ("Lib",) else ".".join((name, *parts))
+    return str(proj), name, module
+
+
 def _find_ieee(antt_home: str) -> Path:
     """Locate the vendored `RattleIeee` project.
 
@@ -1598,6 +1721,25 @@ def render_project(
     by_module: dict[str, list[Function]] = {}
     for fn in functions:
         by_module.setdefault(fn.module, []).append(fn)
+
+    # `pa.antt` references: resolve each file's library once — the project
+    # that governs it is mounted whole so its sibling imports resolve.
+    ref_mods: dict[str, str] = {}  # resolved path -> qualified module
+    ext_mounts: dict[str, str] = {}  # library name -> project root
+    for fn in functions:
+        for ref in _fn_antt_refs(fn):
+            if ref.path in ref_mods:
+                continue
+            root, lib, module = _resolve_antt_ref(Path(ref.path))
+            ref_mods[ref.path] = module
+            prev = ext_mounts.get(lib)
+            if prev is None:
+                ext_mounts[lib] = root
+            elif prev != root:
+                raise PyanttError(
+                    f"`pa.antt` references two libraries both named `{lib}` "
+                    f"({prev} and {root})"
+                )
 
     files: dict[str, str] = {}
     lib_mods: list[str] = []
@@ -1658,6 +1800,7 @@ def render_project(
             loop_names=loop_names,
             loop_spec_names=loop_spec_names,
             shadow_names=shadow_names,
+            antt_ref_mods=ref_mods,
         )
         chunks: list[str] = []
         for fn in fns:
@@ -1736,6 +1879,18 @@ def render_project(
         # RattleIntegers comes in transitively through RattleIeee's own
         # mounts; the generated modules only name RattleIeee.* directly.
         mounts["RattleIeee"] = str(_find_ieee(antt_home))
+    for lib, root in ext_mounts.items():
+        if lib == "pyantt":
+            raise PyanttError(
+                f"`pa.antt` references a library named `pyantt` ({root}), "
+                "which clashes with the generated project's name"
+            )
+        if lib in mounts and mounts[lib] != root:
+            raise PyanttError(
+                f"`pa.antt` mounts the `{lib}` library at {root}, but that "
+                f"mount name is already bound to {mounts[lib]}"
+            )
+        mounts[lib] = root
     files["antt-project.json"] = json.dumps(
         {
             "name": "pyantt",

@@ -1042,3 +1042,110 @@ def f(xs: list[int]) -> int:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
+
+
+# -- pa.antt: external .antt declaration references ---------------------------
+
+
+def _spec_lib(tmp_path: Path, decls: str, mod: str = "root") -> Path:
+    """A hand-written spec library: antt-project.json + Lib.antt + one
+    module. The decls must be `unfoldable pub` for the generated specs'
+    `unfolding` lines to open them."""
+    import json
+    home = resolve_antt_home()
+    lib = tmp_path / "specs"
+    (lib / "src").mkdir(parents=True)
+    (lib / "antt-project.json").write_text(json.dumps({
+        "name": "specs",
+        "mounts": {
+            "std": str(home / "lib"),
+            "native": str(home / "lib" / "native"),
+        },
+        "native-extensions": ["nat"],
+    }))
+    (lib / "src" / "Lib.antt").write_text(f"pub mod {mod}\n")
+    (lib / "src" / f"{mod}.antt").write_text(decls)
+    return lib
+
+
+def test_pa_antt_external_spec_verifies(tmp_path):
+    """`pa.antt(path, decl)(args)` mounts the file's library and emits the
+    decl application verbatim — requires and ensures positions."""
+    _spec_lib(tmp_path, """
+from native.Int use ℤ, ◌≤◌
+from std.Path use ◌≡◌
+
+unfoldable pub root_pre : ℤ → ℤ → Type 0
+root_pre a b = (a ≤ b)
+
+unfoldable pub root_spec : ℤ → ℤ → ℤ → Type 0
+root_spec a b r = (b ≤ r)
+""")
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.antt("specs/src/root.antt", "root_pre")(pa.var.x, pa.var.x + 1),
+    ensures=pa.antt("specs/src/root.antt", "root_spec")(pa.var.x, pa.var.x + 1, pa.var.result),
+)
+def inc(x: int) -> int:
+    return x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pa_antt_false_via_external_spec_rejected(tmp_path):
+    """A false instantiated external decl is still a real rejection."""
+    _spec_lib(tmp_path, """
+from native.Int use ℤ, ◌≤◌
+
+unfoldable pub root_spec : ℤ → ℤ → ℤ → Type 0
+root_spec a b r = (b ≤ r)
+""")
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.antt("specs/src/root.antt", "root_spec")(pa.var.x, pa.var.x + 2, pa.var.result),
+)
+def inc(x: int) -> int:
+    return x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_pa_antt_missing_decl_rejected(tmp_path):
+    """A decl the file does not export fails in `antt check` (the
+    generated `from specs.root use absent` import can't resolve)."""
+    _spec_lib(tmp_path, """
+from native.Int use ℤ
+
+unfoldable pub root_spec : ℤ → ℤ → Type 0
+root_spec a b = (a ≤ b)
+""")
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.antt("specs/src/root.antt", "absent")(pa.var.x, pa.var.result),
+)
+def inc(x: int) -> int:
+    return x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_pa_antt_missing_file_rejected(tmp_path):
+    """A reference to a file that doesn't exist is a PyanttError at emit."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("specs/src/nope.antt", "p")(pa.var.x))
+def inc(x: int) -> int:
+    return x + 1
+""")
+    with pytest.raises(PyanttError, match="does not exist"):
+        verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())

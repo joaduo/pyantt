@@ -2133,3 +2133,226 @@ def f(xs: list[int]) -> int:
     assert "get_elem?" in antt
     assert "++" in antt or "∷" in antt
     assert "some" in antt
+
+
+# -- pa.antt: external .antt declaration references ---------------------------
+
+
+def _spec_lib(tmp_path, name: str = "specs", decls: str = "-- specs\n"):
+    """A hand-written .antt library next to the checked file."""
+    lib = tmp_path / name
+    (lib / "src").mkdir(parents=True)
+    (lib / "antt-project.json").write_text(
+        f'{{"name": "{name}", "src": "src"}}'
+    )
+    (lib / "src" / "Lib.antt").write_text("pub mod root\n")
+    (lib / "src" / "root.antt").write_text(decls)
+    return lib
+
+
+def test_antt_ref_parses_in_requires_and_ensures(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.antt("specs/src/root.antt", "root_pre")(pa.var.x, pa.var.y),
+    ensures=pa.antt("specs/src/root.antt", "root_spec")(pa.var.x, pa.var.y, pa.var.result),
+)
+def f(x: int, y: int) -> int:
+    return x
+"""))
+    fn = fns[0]
+    req = fn.requires[0]
+    assert req.kind == "anttref" and req.sort is Sort.PROP
+    assert req.value.decl == "root_pre"
+    assert req.value.path.endswith("specs/src/root.antt")
+    assert len(req.children) == 2
+    ens = fn.ensures[0]
+    assert ens.kind == "anttref" and ens.value.decl == "root_spec"
+    assert ens.children[2].kind == "result"
+
+
+def test_antt_ref_inside_clause_calls(tmp_path):
+    """`pa.antt(...)` applications are clause expressions — they work
+    inside positional `pa.requires(...)`/`pa.ensures(...)` too."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    pa.ensures(pa.antt("s/x.antt", "p")(pa.var.result)),
+)
+def f(x: int) -> int:
+    return x
+"""))
+    assert fns[0].ensures[0].kind == "anttref"
+
+
+def test_antt_ref_result_forbidden_in_requires(tmp_path):
+    with pytest.raises(PyanttError, match="result"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.antt("s/x.antt", "p")(pa.var.result))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_nonliteral_path_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="string literal"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+PATH = "s/x.antt"
+
+@pa.contract(ensures=pa.antt(PATH, "p")())
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_nonliteral_decl_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="string literal"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+DECL = "p"
+
+@pa.contract(ensures=pa.antt("s/x.antt", DECL)())
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_unapplied_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="apply it"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("s/x.antt", "p"))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_bare_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="pa.antt"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt == pa.antt)
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_arity_and_non_antt_path_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="two positional arguments"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("s/x.antt")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match=".antt"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("s/x.lean", "p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_in_value_position_rejected(tmp_path):
+    """`pa.antt` yields a proposition — it can't feed an operator."""
+    with pytest.raises(PyanttError, match="not int"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.antt("s/x.antt", "p")() + 1)
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_render(tmp_path):
+    lib = _spec_lib(tmp_path)
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.antt("specs/src/root.antt", "root_pre")(pa.var.x),
+    ensures=pa.antt("specs/src/root.antt", "root_spec")(pa.var.x, pa.var.result),
+)
+def f(x: int) -> int:
+    return x + 1
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "from specs.root use root_pre, root_spec" in antt
+    assert "(root_pre x)" in antt
+    assert "(root_spec x (f x))" in antt
+    assert "unfolding f root_pre root_spec" in antt
+    import json
+    mounts = json.loads(files["antt-project.json"])["mounts"]
+    assert mounts["specs"] == str(lib.resolve())
+
+
+def test_antt_ref_nested_module_name(tmp_path):
+    lib = tmp_path / "specs"
+    (lib / "src" / "a").mkdir(parents=True)
+    (lib / "antt-project.json").write_text('{"name": "specs"}')
+    (lib / "src" / "a" / "deep.antt").write_text("-- specs\n")
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("specs/src/a/deep.antt", "p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "from specs.a.deep use p" in antt
+
+
+def test_antt_ref_missing_file_rejected(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("specs/src/nope.antt", "p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="does not exist"):
+        backend.render_project(fns, antt_home="/tmp/antt")
+
+
+def test_antt_ref_outside_library_rejected(tmp_path):
+    """A file with no governing `antt-project.json` is not a module."""
+    specs = tmp_path / "specs"
+    specs.mkdir()
+    (specs / "root.antt").write_text("-- specs\n")
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("specs/root.antt", "p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="not inside an AnTT library"):
+        backend.render_project(fns, antt_home="/tmp/antt")
+
+
+def test_antt_ref_outside_src_rejected(tmp_path):
+    lib = _spec_lib(tmp_path)
+    (lib / "root.antt").write_text("-- specs\n")
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("specs/root.antt", "p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="source directory"):
+        backend.render_project(fns, antt_home="/tmp/antt")

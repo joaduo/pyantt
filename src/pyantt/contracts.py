@@ -23,9 +23,10 @@ Where a proposition is expected, a ``bool`` coerces via ``b ≡ true``; an
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 
 from .errors import Loc, PyanttError
-from .ir import Expr, Sort, Ty, promote_int_literal, tys_compatible
+from .ir import AnttRef, Expr, Sort, Ty, promote_int_literal, tys_compatible
 
 INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
 FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
@@ -155,12 +156,14 @@ class ContractContext:
         module_aliases: frozenset[str],
         var_aliases: frozenset[str],
         in_requires: bool,
+        base_dir: Path,
     ) -> None:
         self.params = params
         self.return_ty = return_ty
         self.module_aliases = module_aliases
         self.var_aliases = var_aliases
         self.in_requires = in_requires
+        self.base_dir = base_dir
 
 
 def translate_contract(node: ast.expr, ctx: ContractContext) -> Expr:
@@ -479,6 +482,10 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
 def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     if attr in ("old", "all", "any", "some", "is_some", "is_none", "len"):
         raise PyanttError(f"`pa.{attr}` must be called: `pa.{attr}(...)`", loc)
+    if attr == "antt":
+        raise PyanttError(
+            "`pa.antt` must be called twice: `pa.antt(path, decl)(args)`", loc
+        )
     if attr in ("requires", "ensures"):
         raise PyanttError(
             f"`pa.{attr}(...)` is only valid as a `@pyantt.contract` argument", loc
@@ -491,7 +498,7 @@ def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
         return Expr.none(loc=loc)
     raise PyanttError(
         f"unknown contract symbol `pa.{attr}`; expected `var`, `old`, `all`, `any`, "
-        "`some`, `is_some`, `is_none`, `none`, `len`, `requires` or `ensures` — "
+        "`some`, `is_some`, `is_none`, `none`, `len`, `antt`, `requires` or `ensures` — "
         "parameters live under `pa.var`",
         loc,
     )
@@ -522,17 +529,99 @@ def _check_no_result(expr: Expr, loc: Loc) -> None:
         _check_no_result(child, loc)
 
 
+_CALLABLE = (
+    "only `pa.old(...)`, `pa.all(...)`, `pa.any(...)`, `pa.some(...)`, "
+    "`pa.is_some(...)`, `pa.is_none(...)`, `pa.len(...)` and "
+    "`pa.antt(path, decl)(...)` calls are supported in contracts"
+)
+
+
+def _antt_ref(node: ast.Call, ctx: ContractContext) -> AnttRef:
+    """`pa.antt(path, decl)` -> the external declaration reference.
+
+    `path` must be a string literal naming an `.antt` file, resolved
+    against the checked file's directory; `decl` a string literal — the
+    reference is read statically, never evaluated.
+    """
+    loc = Loc.from_node(node)
+    if node.keywords or len(node.args) != 2:
+        raise PyanttError(
+            "`pa.antt` takes exactly two positional arguments: `pa.antt(path, decl)`",
+            loc,
+        )
+    path_node, decl_node = node.args
+    if not (isinstance(path_node, ast.Constant) and isinstance(path_node.value, str)):
+        raise PyanttError(
+            "the `pa.antt` path must be a string literal", Loc.from_node(path_node)
+        )
+    if not (isinstance(decl_node, ast.Constant) and isinstance(decl_node.value, str)):
+        raise PyanttError(
+            "the `pa.antt` declaration must be a string literal",
+            Loc.from_node(decl_node),
+        )
+    path, decl = path_node.value, decl_node.value
+    if not path.endswith(".antt"):
+        raise PyanttError(
+            f"the `pa.antt` path must name an .antt file (got {path!r})",
+            Loc.from_node(path_node),
+        )
+    if not decl:
+        raise PyanttError(
+            "the `pa.antt` declaration is an empty string",
+            Loc.from_node(decl_node),
+        )
+    return AnttRef(str((ctx.base_dir / path).resolve()), decl)
+
+
+def _translate_antt_ref(node: ast.Call, ctx: ContractContext) -> Expr:
+    """`pa.antt(path, decl)(arg, …)` -> an `anttref` PROP node.
+
+    The application emits `decl arg…` verbatim: the referenced `.antt`
+    file's library is mounted into the generated project and the decl
+    imported. Args are ordinary contract expressions (terms *or*
+    propositions — the decl's parameter sorts are the `.antt` file's
+    business).
+    """
+    loc = Loc.from_node(node)
+    inner = node.func
+    assert isinstance(inner, ast.Call)
+    if not (
+        isinstance(inner.func, ast.Attribute)
+        and inner.func.attr == "antt"
+        and _is_module(inner.func.value, ctx)
+    ):
+        raise PyanttError(_CALLABLE, loc)
+    ref = _antt_ref(inner, ctx)
+    if node.keywords:
+        raise PyanttError(
+            "`pa.antt(path, decl)(...)` takes only positional arguments", loc
+        )
+    args: list[Expr] = []
+    for a in node.args:
+        if isinstance(a, ast.Starred):
+            raise PyanttError(
+                "`*args` unpacking is not supported in `pa.antt(...)` applications",
+                Loc.from_node(a),
+            )
+        args.append(_translate(a, ctx))
+    return Expr.anttref(ref, tuple(args), loc=loc)
+
+
 def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
     loc = Loc.from_node(node)
     func = node.func
+    if isinstance(func, ast.Call):
+        return _translate_antt_ref(node, ctx)
     if not (isinstance(func, ast.Attribute) and _is_module(func.value, ctx)):
+        raise PyanttError(_CALLABLE, loc)
+    kind = func.attr
+    if kind == "antt":
+        _antt_ref(node, ctx)  # validates path/decl so the error is precise
         raise PyanttError(
-            "only `pa.old(...)`, `pa.all(...)`, `pa.any(...)`, `pa.some(...)`, "
-            "`pa.is_some(...)`, `pa.is_none(...)` and `pa.len(...)` calls are "
-            "supported in contracts",
+            "`pa.antt(path, decl)` names a declaration — apply it to "
+            "contract arguments: `pa.antt(path, decl)(arg, …)`",
             loc,
         )
-    kind = func.attr
     if kind in ("requires", "ensures"):
         raise PyanttError(
             f"`pa.{kind}(...)` is only valid as a `@pyantt.contract` argument", loc

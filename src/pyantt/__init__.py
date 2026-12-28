@@ -8,7 +8,7 @@ interpreted as a logical formula, not evaluated.
 
 from __future__ import annotations
 
-__all__ = ["contract", "pa", "var", "requires", "ensures"]
+__all__ = ["contract", "pa", "var", "requires", "ensures", "antt"]
 __version__ = "0.1.0"
 
 
@@ -82,3 +82,7 @@ pa.contract = contract  # type: ignore[attr-defined]
 var = _Symbol("pa.var")
 requires = _Symbol("pa.requires")
 ensures = _Symbol("pa.ensures")
+# `pa.antt(path, decl)` returns a callable placeholder so that
+# `pa.antt(path, decl)(contract args...)` evaluates without crashing at
+# import; the checker reads the reference from the AST.
+antt = _Symbol("pa.antt")

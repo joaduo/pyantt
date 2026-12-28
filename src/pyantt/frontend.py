@@ -68,7 +68,8 @@ def parse_file(path: str | Path) -> list[Function]:
             continue
         functions.append(
             _extract_function(
-                node, deco, module_name, module_aliases, frozenset(var_aliases), sigs
+                node, deco, module_name, module_aliases, frozenset(var_aliases),
+                sigs, path.parent,
             )
         )
     _check_call_cycles(functions)
@@ -201,6 +202,7 @@ def _extract_function(
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
     symbols: dict[str, Signature],
+    base_dir: Path,
 ) -> Function:
     loc = Loc.from_node(node)
     if isinstance(node, ast.AsyncFunctionDef):
@@ -241,7 +243,7 @@ def _extract_function(
         # `decreases` is a *value-level* contract expression (an int-sorted
         # measure over the parameters), not a clause — `in_requires=True`
         # rejects `pa.var.result`.
-        ctx = ContractContext(params, return_ty, module_aliases, var_aliases, True)
+        ctx = ContractContext(params, return_ty, module_aliases, var_aliases, True, base_dir)
         decreases_ir = _translate(decreases_ast, ctx)
         if decreases_ir.sort is not Sort.INT:
             raise PyanttError(
@@ -261,10 +263,12 @@ def _extract_function(
     body = body_compiler.compile(node.body)
 
     requires_ir = _translate_clauses(
-        requires_asts, params, return_ty, module_aliases, var_aliases, in_requires=True
+        requires_asts, params, return_ty, module_aliases, var_aliases,
+        base_dir, in_requires=True,
     )
     ensures_ir = _translate_clauses(
-        ensures_asts, params, return_ty, module_aliases, var_aliases, in_requires=False
+        ensures_asts, params, return_ty, module_aliases, var_aliases,
+        base_dir, in_requires=False,
     )
 
     calls: set[str] = set()
@@ -305,13 +309,16 @@ def _translate_clauses(
     return_ty: Ty,
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
+    base_dir: Path,
     *,
     in_requires: bool,
 ) -> tuple[Expr, ...]:
     """Translate clause ASTs to PROP IR, dropping vacuous `True` clauses."""
     out = []
     for expr in asts:
-        ctx = ContractContext(params, return_ty, module_aliases, var_aliases, in_requires)
+        ctx = ContractContext(
+            params, return_ty, module_aliases, var_aliases, in_requires, base_dir
+        )
         clause = translate_contract(expr, ctx)
         if clause.kind == "pconst" and clause.value:
             continue  # `True` clause: vacuous

@@ -36,3 +36,7 @@ pyantt-out/
 .plans-history/
 .blue_agent/
 temp/
+
+# Local symlink into the bundled antt lib — machine-local, never commit.
+# examples/specs/antt-project.json mounts it as "std"/"native".
+examples/specs/lib

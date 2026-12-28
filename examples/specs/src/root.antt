@@ -1,0 +1,11 @@
+-- Hand-written spec library for examples/external_antt.py, referenced
+-- through pa.antt("specs/src/root.antt", "<decl>")(args…). Decls must be
+-- `unfoldable pub` so the generated specs' `unfolding` lines can open
+-- them for the tactics.
+from native.Int use ℤ, ◌≤◌
+
+unfoldable pub root_pre : ℤ → ℤ → Type 0
+root_pre a b = (a ≤ b)
+
+unfoldable pub root_spec : ℤ → ℤ → ℤ → Type 0
+root_spec a b r = (b ≤ r)

@@ -169,6 +169,22 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   pnot     children: (e,)            propositional not (¬)
 #   iff      children: (l, r)          propositional equality of props (↔)
 #   coerce   children: (e,)            Bool -> Prop coercion (`e ≡ true`)
+#   anttref  value: AnttRef(path, decl), children: arg Exprs —
+#            `pa.antt(path, decl)(args)`: a declaration in an external
+#            `.antt` file, emitted verbatim (`decl args…`); sort PROP
+
+
+@dataclasses.dataclass(frozen=True)
+class AnttRef:
+    """An external `.antt` declaration referenced by `pa.antt(path, decl)`.
+
+    `path` is the referenced file, resolved against the checked file's
+    directory (it must live in an AnTT library, which the backend mounts);
+    `decl` is the declaration name emitted verbatim.
+    """
+
+    path: str
+    decl: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -262,6 +278,10 @@ class Expr:
     @staticmethod
     def any_of(args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
         return Expr("any", Sort.PROP, children=args, loc=loc)
+
+    @staticmethod
+    def anttref(ref: "AnttRef", args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
+        return Expr("anttref", Sort.PROP, children=args, value=ref, loc=loc)
 
 
 def promote_int_literal(e: Expr) -> Expr | None:
