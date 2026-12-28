@@ -9,6 +9,9 @@ PyAnTT is an independent frontend: it parses Python with `ast`, never
 imports or executes the analyzed module, and generates `.antt` files that
 AnTT checks.
 
+**Note**: this is a proof-of-concept prototype with heavy usage of AI generated code.
+Contributions and ideas are welcomed!
+
 ## Status
 
 Research preview. PyAnTT checks a Python subset end-to-end: contracts,
