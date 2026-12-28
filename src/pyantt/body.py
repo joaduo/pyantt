@@ -9,6 +9,13 @@ Supported subset (everything else is rejected with a source location):
 - ``for i in range(…)`` — bounded loops verified by generated recursive
   helpers (see `loops.py`); no break/continue/else/return/nesting
 - ``for x in xs`` — iteration over ``list[T]`` via spine recursion
+- ``xs.append(v)`` — the pure reading ``xs = xs + [v]`` (also under
+  ``if`` and inside ``for x in xs`` list loops, where it is an
+  accumulator delta)
+- list comprehensions ``[e for x in xs]`` (single generator, optional
+  ``if`` filters) — desugared to a ``for x in xs`` + ``append`` loop
+- ``raise <exc>`` in an ``-> Optional[T]`` function — lowers to ``none``
+  (the exception is discarded)
 - ``assert cond`` — a proof obligation discharged by a generated
   ``f_assert_i`` declaration (the optional message is ignored)
 - ``while cond`` — when the contract names it: ``invariants={label:
@@ -18,9 +25,9 @@ Supported subset (everything else is rejected with a source location):
   ``break``/``continue``/``return``/``for``/``assert``/calls inside
 - ``pass``
 
-Every path must end in ``return``. There is no ``while`` without
-invariants, attribute or
-subscript targets, ``try``, ``with``, walrus, or comprehensions.
+Every path must end in ``return`` or ``raise``. There is no ``while``
+without invariants, attribute or
+subscript targets, ``try``, ``with``, walrus, or dict/set comprehensions.
 Calls to other ``@pyantt.contract`` functions in the checked package are
 supported — same-module, ``mod.f(...)`` through an import, or ``f(...)``
 through ``from mod import f``; uncontracted calls are rejected.
@@ -63,7 +70,7 @@ from .ir import (
     tys_compatible,
     ty_of_sort,
 )
-from .loops import analyze_for
+from .loops import analyze_for, analyze_list_for, append_call
 
 INT_BINOPS = {
     ast.Add: "+",
@@ -208,14 +215,25 @@ class BodyCompiler:
             elif isinstance(stmt, ast.While):
                 env = self._while(stmt, env)
                 i += 1
+            elif isinstance(stmt, ast.Raise):
+                return self._raise(stmt, env)
             elif isinstance(stmt, ast.Pass):
                 i += 1
-            elif (
-                isinstance(stmt, ast.Expr)
-                and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.value.value, str)
-            ):
-                i += 1  # docstring / bare string literal: no-op
+            elif isinstance(stmt, ast.Expr):
+                if (
+                    isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    i += 1  # docstring / bare string literal: no-op
+                elif append_call(stmt.value) is not None:
+                    env = self._append_stmt(stmt, env)
+                    i += 1
+                else:
+                    raise PyanttError(
+                        "unsupported expression statement — only "
+                        "`<list>.append(v)` is allowed as a bare call",
+                        Loc.from_node(stmt),
+                    )
             else:
                 raise PyanttError(
                     f"unsupported statement: {type(stmt).__name__}", Loc.from_node(stmt)
@@ -346,6 +364,61 @@ class BodyCompiler:
         new_env[name] = combined
         self.possibly_unbound.discard(name)
         return new_env
+
+    def _append_stmt(self, stmt: ast.Expr, env: dict[str, Expr]) -> dict[str, Expr]:
+        """`xs.append(v)` — the pure reading `xs = xs + [v]`: lists are
+        immutable values, so the method-call surface is sugar for
+        rebinding (the caller's `xs` is not mutated)."""
+        loc = Loc.from_node(stmt)
+        ref = append_call(stmt.value)
+        assert ref is not None
+        name, call = ref
+        if len(call.args) != 1 or call.keywords or any(
+            isinstance(a, ast.Starred) for a in call.args
+        ):
+            raise PyanttError(
+                "`append` takes exactly one positional argument", loc
+            )
+        cur = env.get(name)
+        if cur is None:
+            if name in self.possibly_unbound:
+                raise PyanttError(
+                    f"variable `{name}` may be unbound on some path", loc
+                )
+            raise PyanttError(f"`append` on undefined name `{name}`", loc)
+        if cur.sort is not Sort.LIST:
+            raise PyanttError(
+                f"`{name}.append(…)` needs a list target — `{name}` is "
+                f"{cur.ty.value if cur.ty else cur.sort.value}",
+                loc,
+            )
+        elem_ty = cur.ty.args[0] if cur.ty is not None and cur.ty.args else None
+        arg = self._value_in(
+            call.args[0], env, elem_ty,
+            desc=f"`{name}.append(…)` expects an element of type ",
+        )
+        item = Expr.list((arg,), ty=Ty.list(arg.ty or elem_ty), loc=loc)
+        new_env = env.copy()
+        new_env[name] = Expr(
+            "append", Sort.LIST, children=(cur, item), loc=loc,
+            ty=cur.ty if cur.ty is not None and cur.ty.args else item.ty,
+        )
+        self.possibly_unbound.discard(name)
+        return new_env
+
+    def _raise(self, stmt: ast.Raise, env: dict[str, Expr]) -> _Seq:
+        """`raise <exc>` inside an `-> Optional[T]` function lowers to
+        `none` — the exception value is discarded (the subset has no
+        exception clauses; `try`/`except` stay rejected)."""
+        loc = Loc.from_node(stmt)
+        if self.return_ty.kind != "option":
+            raise PyanttError(
+                "`raise` is only supported in functions returning "
+                "`Optional[…]`/`T | None`, where it lowers to `none` — "
+                "other functions cannot raise",
+                loc,
+            )
+        return _Seq(env, Expr.none(self.return_ty, loc=loc), True)
 
     def _if(
         self,
@@ -542,8 +615,8 @@ class BodyCompiler:
             if _has_call(node):
                 raise PyanttError(
                     "`while` bodies may not call @pyantt.contract functions "
-                    "(a call's contract facts cannot reach the loop's "
-                    "preservation proof)",
+                    "or contain comprehensions (a call's contract facts "
+                    "cannot reach the loop's preservation proof)",
                     node.loc or loc,
                 )
         steps: list[Expr] = []
@@ -914,7 +987,91 @@ class BodyCompiler:
                 ty=then.ty if then.ty == otherwise.ty else None,
             )
 
+        if isinstance(node, ast.ListComp):
+            return self._list_comp(node, env)
+
+        if isinstance(node, ast.DictComp):
+            raise PyanttError("dict comprehensions are not supported", loc)
+        if isinstance(node, ast.SetComp):
+            raise PyanttError("set comprehensions are not supported", loc)
+        if isinstance(node, ast.GeneratorExp):
+            raise PyanttError(
+                "generator expressions are not supported in bodies — only "
+                "`[e for x in xs]` list comprehensions",
+                loc,
+            )
+
         raise PyanttError(f"unsupported expression: {type(node).__name__}", loc)
+
+    def _list_comp(self, node: ast.ListComp, env: dict[str, Expr]) -> Expr:
+        """`[e for x in xs]` (with `if` filters) — desugared to a
+        generated accumulator plus `for x in xs` + `append`;
+        `analyze_list_for` does the verification work and the
+        comprehension's value is the accumulator's `loopcall`.
+
+        The generated acc name cannot collide with user code: python
+        names already bound simply skip it (`_comp`, `__comp`, …).
+        """
+        loc = Loc.from_node(node)
+        if len(node.generators) != 1:
+            raise PyanttError(
+                "comprehensions with multiple `for` clauses are not supported",
+                loc,
+            )
+        gen = node.generators[0]
+        if gen.is_async:
+            raise PyanttError("`async for` comprehensions are not supported", loc)
+        if (
+            isinstance(gen.iter, ast.Call)
+            and isinstance(gen.iter.func, ast.Name)
+            and gen.iter.func.id == "range"
+        ):
+            raise PyanttError(
+                "`range(…)` comprehensions are not supported — only "
+                "iteration over `list[…]` values",
+                Loc.from_node(gen.iter),
+            )
+        source = self._value(gen.iter, env)
+        if source.sort is not Sort.LIST:
+            raise PyanttError(
+                "comprehensions are only supported over `list[…]` values",
+                Loc.from_node(gen.iter),
+            )
+        acc = "_comp"
+        while (
+            acc in env or acc in self.loop_locals or acc in self.possibly_unbound
+        ):
+            acc = "_" + acc
+        append_stmt: ast.stmt = ast.Expr(
+            value=ast.Call(
+                func=ast.Attribute(
+                    value=ast.Name(id=acc, ctx=ast.Load()),
+                    attr="append",
+                    ctx=ast.Load(),
+                ),
+                args=[node.elt],
+                keywords=[],
+            )
+        )
+        body: list[ast.stmt] = [append_stmt]
+        for cond in reversed(gen.ifs):
+            body = [ast.If(test=cond, body=body, orelse=[])]
+        for_stmt = ast.For(
+            target=gen.target, iter=gen.iter, body=body, orelse=[],
+            type_comment=None,
+        )
+        ast.fix_missing_locations(ast.copy_location(for_stmt, node))
+        comp_env = dict(env)
+        comp_env[acc] = Expr.list((), ty=Ty.list(), loc=loc)
+        outcome = analyze_list_for(self, for_stmt, source, comp_env)
+        if outcome.helper is not None:
+            self.loop_helpers.append(outcome.helper)
+        # Python scopes the comprehension variable to the comprehension:
+        # an outer binding survives, an unbound one stays unbound.
+        for name in outcome.scoped:
+            if name not in env and name not in self.possibly_unbound:
+                self.loop_locals.add(name)
+        return outcome.entries[acc]
 
     def _call(self, node: ast.Call, env: dict[str, Expr], expected: Ty | None = None) -> Expr:
         """A call to another @pyantt.contract function in the checked
@@ -1427,6 +1584,10 @@ def _while_assigned_names(stmts: list[ast.stmt]) -> set[str]:
                     _target_names(t, out)
             elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
                 _target_names(node.target, out)
+            elif isinstance(node, ast.Expr):
+                ref = append_call(node.value)
+                if ref is not None:
+                    out.add(ref[0])
     return out
 
 

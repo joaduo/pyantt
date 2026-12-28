@@ -1219,6 +1219,7 @@ class _Renderer:
             # len (E ys) ≡ len ys`), proved by spine induction; under
             # `--holes` its clauses are the manual channel's `?`s.
             self.ctx.use("◌≡◌")
+            self.ctx.use("linear")  # prop proofs are `omega (linear, …)`
             prop_ih = f"{prop_name} {rest} {' '.join(cap_binders)} {h_name}".rstrip()
             if is_list:
                 self.ctx.use("𝟙")

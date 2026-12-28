@@ -31,9 +31,16 @@ lowers contract-annotated functions to a small verification IR, renders
 - Assignments to plain names: `x = e`, `x: int = e`, `x += e` (and `-=`,
   `*=`, `//=`, `%=`, `**=`).
 - `return <expr>` on every path; bare `return` is rejected.
+- `raise <exc>` (any exception expression — its value is discarded) is
+  allowed in a function returning `T | None` and lowers to `none` — the
+  subset keeps only "this path produced no value". `raise` in a
+  non-`Optional` return, and inside `for`/`while` bodies, is rejected.
 - `if` / `elif` / `else`, including branches that assign different
   variables (environments merge through `cond`).
 - `pass`, docstrings.
+- `xs.append(e)` as a statement — sugar for `xs = xs + [e]` (the only
+  method-call surface; `extend`/item-assignment/`pop` don't exist).
+  Inside a `for x in xs` body it lands on the accumulator spine below.
 - `assert <expr>` (optionally `assert <expr>, <msg>` — the message is
   ignored): each assert becomes a generated proof obligation `f_assert_i`
   telescoped over the parameters, the `requires` clauses, and the `ite`
@@ -322,13 +329,19 @@ clause-style spec is a proved per-accumulator invariant. The same two
 statement shapes are recognized:
 
 - **Accumulators** — `a += e` / `a -= e` (`int`) and `a += [e]` /
-  `a = a + ys` (`list`). An element-free `int` delta gets the closed
+  `a = a + ys` / `a.append(e)` (`list` — `append` is `+ [e]`). An
+  element-free `int` delta gets the closed
   form `a + of_nat (length xs) · d`; an element-dependent delta `d(x)`
   gets a generated *shadow function* `E` — itself a spine recursion
   accumulating `d` per element — and the spec says `a_final ≡ a₀ + E xs`
-  (resp. `a₀ ++ E xs` for lists). The special case `a += [x]` (a delta
+  (resp. `a₀ ++ E xs` for lists). The special case `a += [x]` /
+  `a.append(x)` (a delta
   literally equal to the element singleton) needs no shadow: the
   invariant is `a_final ≡ a₀ ++ xs` directly.
+  An `if` statement inside the body may **guard appends**: `if p(x):
+  a.append(e)` / `else:`-branches contribute `ite`-guarded deltas
+  `ite p [e] []` — filtered accumulation. Guards that assign anything
+  else stay rejected.
 - **Shadow induction scaffolding (E9)** — every shadow `E` is emitted
   with two extra decls, both proved by the same spine recursion as the
   loop spec (and `?`-holed under `emit --holes` for the manual
@@ -346,8 +359,18 @@ statement shapes are recognized:
   accumulators, resolved like the `range` case: the value after the
   last iteration, guarded so an empty list keeps the pre-loop value.
 
+A single-generator list comprehension `[f(x) for x in xs]` —
+optionally with `if p(x)` filters (multiple `if`s conjoin) — desugars
+to exactly this loop shape: a fresh accumulator `[]`, `for x in xs`,
+`acc.append(f(x))` under the filters. Set and dict comprehensions,
+comprehensions over `range(…)` or any non-list source, and
+multi-`for` comprehensions are rejected; the comprehension variable is
+scoped to the comprehension, Python-style.
+
 Rejections mirror `range` loops: `break`/`continue`/`return`/`else`,
-nested loops, `if`-conditional updates, coupled accumulators, deltas
+nested loops, `if`-conditional updates that aren't append-only,
+coupled accumulators (including `a.append(e)` where `e` reads another
+loop-carried variable), deltas
 mentioning loop-carried non-acc variables, and non-plain targets
 (`for xs[0]`, `for (x, y)` nested deeper than one tuple level). The
 loop variable and tuple-element binders are scoped to the loop.
@@ -355,7 +378,8 @@ loop variable and tuple-element binders are scoped to the loop.
 Semantic deltas vs Python:
 
 - Lists are **immutable values**: `xs + ys` builds the concatenation;
-  there is no `append`/`extend`/item-assignment method call surface, and
+  `xs.append(e)` is the only method call and desugars to
+  `xs = xs + [e]` — `extend`/item-assignment/`pop` have no surface, and
   `xs[i]` in a *body* is rejected — "indexing a list is a proposition"
   (out-of-bounds indexing has no answer); use `for x in xs` instead.
   `xs[i]` in *contracts* is `get_elem?`, an `Option` (see above).
@@ -518,8 +542,12 @@ strings, non-frozen `@dataclass`es and any
 other class shape (no methods/inheritance — only `NamedTuple` fields
 and `@dataclass(frozen=True)` become record types), `isinstance`,
 `dataclasses.replace`/`fields`, field access on non-record values,
-`try`/`with`/walrus, module-level `assert` (only statement-level
-`assert` inside contract bodies is meaningful), comprehensions,
+`try`/`with`/walrus, `raise` outside a `T | None` return or inside a
+loop body, module-level `assert` (only statement-level
+`assert` inside contract bodies is meaningful), set/dict
+comprehensions and comprehensions over `range(…)` or with multiple
+`for` clauses (single-`for` list comprehensions work — §1), method
+calls other than `xs.append(e)`,
 `*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
 ints, shifts, float `**`/`//`/`%`, `math.*`, bare `x = None` (no

@@ -799,6 +799,45 @@ def roundtrip(o: int | None) -> int | None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_raise_none_verifies(tmp_path):
+    """`raise` in a `T | None` body lowers to `none`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.var.x <= 0,
+    ensures=pa.is_none(pa.var.result),
+)
+def parse(x: int) -> int | None:
+    if x < 0:
+        raise ValueError("negative")
+    if x == 0:
+        raise ValueError
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_raise_dead_branch_verifies(tmp_path):
+    """A `raise` under a condition falsified by `requires` is dead code;
+    the some-path spec still holds."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.var.x >= 0,
+    ensures=pa.is_some(pa.var.result),
+)
+def parse(x: int) -> int | None:
+    if x < 0:
+        raise ValueError("negative")
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_tuple_eq_contract_verifies(tmp_path):
     src = _src(tmp_path, """
 import pyantt as pa
@@ -1183,6 +1222,64 @@ def double(xs: list[int]) -> list[int]:
     out = []
     for x in xs:
         out += [x * 2]
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_comp_identity_len_verifies(tmp_path):
+    """`[x for x in xs]` desugars to `acc.append(x)` — the `[x]`-singleton
+    delta — so `length` is provable."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs))
+def ident(xs: list[int]) -> list[int]:
+    return [x for x in xs]
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_comp_map_len_verifies(tmp_path):
+    """`[x * 2 for x in xs]` gets a shadow acc — same provable surface as
+    the explicit `out += [x * 2]` loop."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.len(pa.var.result) >= 0)
+def double(xs: list[int]) -> list[int]:
+    return [x * 2 for x in xs]
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_comp_filter_verifies(tmp_path):
+    """`[x for x in xs if x > 0]` — the filtered delta still verifies."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.len(pa.var.result) >= 0)
+def positives(xs: list[int]) -> list[int]:
+    return [x for x in xs if x > 0]
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_append_loop_len_verifies(tmp_path):
+    """`out.append(x)` in a `for` body is the singleton `++` delta —
+    `length result == length xs` verifies."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs))
+def copy(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out.append(x)
     return out
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())

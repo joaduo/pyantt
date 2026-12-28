@@ -47,6 +47,27 @@ from .ir import (
 _STAGE1 = "needs a manual proof (Stage 1) or a later roadmap stage"
 
 
+def append_call(node: ast.expr) -> tuple[str, ast.Call] | None:
+    """`<name>.append(…)` — (target name, call node) for a method-call
+    expression on a plain name, else None."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "append"
+        and isinstance(node.func.value, ast.Name)
+    ):
+        return node.func.value.id, node
+    return None
+
+
+def _docstring_stmt(st: ast.stmt) -> bool:
+    return (
+        isinstance(st, ast.Expr)
+        and isinstance(st.value, ast.Constant)
+        and isinstance(st.value.value, str)
+    )
+
+
 def _int_lit(e: Expr | None) -> int | None:
     if e is not None and e.kind == "const" and e.sort is Sort.INT and isinstance(e.value, int):
         return int(e.value)
@@ -217,8 +238,14 @@ _LOOP_REJECT = (
 )
 
 
-def _scan_body(stmts: list[ast.stmt]) -> None:
-    """Reject forbidden constructs anywhere inside the loop body."""
+def _scan_body(stmts: list[ast.stmt], allow_append: bool = False) -> None:
+    """Reject forbidden constructs anywhere inside the loop body.
+
+    `allow_append` (set by `analyze_list_for`) lets `<list>.append(…)`
+    calls appear under `if` — they lower to a conditional `++` delta.
+    Other expression statements under `if` are rejected like conditional
+    assignments (silently dropping them would be unsound).
+    """
     for st in stmts:
         for node in ast.walk(st):
             for types, msg in _LOOP_REJECT:
@@ -231,6 +258,18 @@ def _scan_body(stmts: list[ast.stmt]) -> None:
                             "conditional updates inside `for` are not supported yet — " + _STAGE1,
                             Loc.from_node(sub),
                         )
+                    if isinstance(sub, ast.Expr) and not _docstring_stmt(sub):
+                        if allow_append and append_call(sub.value) is not None:
+                            continue
+                        raise PyanttError(
+                            "conditional updates inside `for` are not supported yet — "
+                            + (
+                                "only `<list>.append(…)` calls may be guarded by `if`"
+                                if allow_append
+                                else _STAGE1
+                            ),
+                            Loc.from_node(sub),
+                        )
             elif isinstance(node, (ast.NamedExpr, ast.Global, ast.Nonlocal, ast.Raise, ast.Delete)):
                 raise PyanttError(
                     f"unsupported inside `for`: {type(node).__name__}", Loc.from_node(node)
@@ -238,12 +277,22 @@ def _scan_body(stmts: list[ast.stmt]) -> None:
 
 
 def _assigned_names(stmts: list[ast.stmt]) -> set[str]:
+    """Names the loop body may update — assignment targets plus
+    `<name>.append(…)` targets (also under `if`; conditional assignments
+    are rejected by `_scan_body` anyway)."""
     out: set[str] = set()
     for st in stmts:
-        if isinstance(st, ast.Assign):
-            out.update(t.id for t in st.targets if isinstance(t, ast.Name))
-        elif isinstance(st, (ast.AnnAssign, ast.AugAssign)) and isinstance(st.target, ast.Name):
-            out.add(st.target.id)
+        for node in ast.walk(st):
+            if isinstance(node, ast.Assign):
+                out.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(
+                node.target, ast.Name
+            ):
+                out.add(node.target.id)
+            elif isinstance(node, ast.Expr):
+                ref = append_call(node.value)
+                if ref is not None:
+                    out.add(ref[0])
     return out
 
 
@@ -375,12 +424,14 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
                 )
         elif isinstance(st, (ast.If, ast.Pass)):
             continue  # pure `if`s (no assignments — checked by _scan_body) are no-ops
-        elif (
-            isinstance(st, ast.Expr)
-            and isinstance(st.value, ast.Constant)
-            and isinstance(st.value.value, str)
-        ):
+        elif _docstring_stmt(st):
             continue
+        elif isinstance(st, ast.Expr) and append_call(st.value) is not None:
+            raise PyanttError(
+                f"`{append_call(st.value)[0]}.append(…)` inside `for i in range(…)` "
+                "is not supported — list accumulation needs a `for x in xs` loop",
+                Loc.from_node(st),
+            )
         else:
             raise PyanttError(
                 f"unsupported statement inside `for`: {type(st).__name__}",
@@ -702,6 +753,102 @@ def _is_elem_singleton(d: Expr) -> bool:
     )
 
 
+def _apply_append(
+    compiler,
+    name: str,
+    call: ast.Call,
+    iter_env: dict[str, Expr],
+    residuals: dict[str, Expr],
+    guards: tuple[Expr, ...],
+    loc: Loc,
+) -> None:
+    """`name.append(e)` — possibly under `if` guards — inside `for x in xs`:
+    the residual `name ++ (e-list if guards hold else [])`."""
+    if len(call.args) != 1 or call.keywords or any(
+        isinstance(a, ast.Starred) for a in call.args
+    ):
+        raise PyanttError("`append` takes exactly one positional argument", loc)
+    target = iter_env.get(name)
+    if target is None:
+        raise PyanttError(
+            f"`{name}` is not bound before the loop — `append` accumulators "
+            "must be initialized before `for`",
+            loc,
+        )
+    if target.sort is not Sort.LIST:
+        raise PyanttError(
+            f"`{name}.append(…)` needs a list target — `{name}` is "
+            f"{target.ty.value if target.ty else target.sort.value}",
+            loc,
+        )
+    elem_ty = target.ty.args[0] if target.ty is not None and target.ty.args else None
+    arg = compiler._value_in(
+        call.args[0], iter_env, elem_ty,
+        desc=f"`{name}.append(…)` expects an element of type ",
+    )
+    item = Expr.list((arg,), ty=Ty.list(arg.ty or elem_ty), loc=loc)
+    if guards:
+        cond = guards[0]
+        for g in guards[1:]:
+            cond = Expr(
+                "binop", Sort.BOOL, value="&&", children=(cond, g), ty=Ty.BOOL
+            )
+        item = Expr(
+            "ite", Sort.LIST,
+            children=(cond, item, Expr.list((), ty=item.ty, loc=loc)),
+            loc=loc, ty=item.ty,
+        )
+    residuals[name] = Expr(
+        "append", Sort.LIST, children=(target, item), loc=loc,
+        ty=target.ty if target.ty is not None and target.ty.args else item.ty,
+    )
+    iter_env[name] = residuals[name]
+
+
+def _append_stmts(
+    compiler,
+    stmts: list[ast.stmt],
+    iter_env: dict[str, Expr],
+    residuals: dict[str, Expr],
+    guards: tuple[Expr, ...],
+) -> None:
+    """Process statements under an `if` (or nested `if`s) inside
+    `for x in xs` — `_scan_body` restricted the shape to
+    `<list>.append(…)` calls, `pass`, docstrings and nested `if`s."""
+    for st in stmts:
+        ref = append_call(st.value) if isinstance(st, ast.Expr) else None
+        if ref is not None:
+            _apply_append(
+                compiler, ref[0], ref[1], iter_env, residuals, guards,
+                Loc.from_node(st),
+            )
+        elif isinstance(st, ast.If):
+            _cond_append(compiler, st, iter_env, residuals, guards)
+        elif isinstance(st, ast.Pass) or _docstring_stmt(st):
+            continue
+        else:
+            raise PyanttError(
+                f"unsupported statement inside `for`: {type(st).__name__}",
+                Loc.from_node(st),
+            )
+
+
+def _cond_append(
+    compiler,
+    st: ast.If,
+    iter_env: dict[str, Expr],
+    residuals: dict[str, Expr],
+    guards: tuple[Expr, ...],
+) -> None:
+    """`if c: …append… [else: …append…]` — the `then` side is guarded by
+    `c`, the `else` side by `¬c` (`elif` chains nest as `else`-`if`s)."""
+    test = compiler._bool_test(st.test, iter_env)
+    _append_stmts(compiler, st.body, iter_env, residuals, (*guards, test))
+    if st.orelse:
+        neg = Expr("not", Sort.BOOL, children=(test,), ty=Ty.BOOL)
+        _append_stmts(compiler, st.orelse, iter_env, residuals, (*guards, neg))
+
+
 def analyze_list_for(
     compiler, stmt: ast.For, source: Expr, env: dict[str, Expr]
 ) -> LoopOutcome:
@@ -727,7 +874,7 @@ def analyze_list_for(
             Loc.from_node(stmt.iter),
         )
     elem_ty = source.ty.args[0]
-    _scan_body(stmt.body)
+    _scan_body(stmt.body, allow_append=True)
     assigned = _assigned_names(stmt.body)
 
     # loop target: `x` or `a, b` (tuple unpack of a tuple element)
@@ -810,14 +957,21 @@ def analyze_list_for(
             )
             residuals[name] = compiler._value_in(ast.copy_location(combined, st), iter_env)
             iter_env[name] = residuals[name]
-        elif isinstance(st, (ast.If, ast.Pass)):
-            continue  # pure `if`s (no assignments — checked by _scan_body) are no-ops
-        elif (
-            isinstance(st, ast.Expr)
-            and isinstance(st.value, ast.Constant)
-            and isinstance(st.value.value, str)
-        ):
+        elif isinstance(st, ast.If):
+            # `if c: …append…` — conditional `++` deltas (`_scan_body`
+            # restricted the shape); `if`s without updates are no-ops.
+            if any(
+                isinstance(sub, ast.Expr) and append_call(sub.value) is not None
+                for sub in ast.walk(st)
+            ):
+                _cond_append(compiler, st, iter_env, residuals, ())
+        elif isinstance(st, ast.Pass) or _docstring_stmt(st):
             continue
+        elif isinstance(st, ast.Expr) and append_call(st.value) is not None:
+            name, call = append_call(st.value)
+            _apply_append(
+                compiler, name, call, iter_env, residuals, (), Loc.from_node(st)
+            )
         else:
             raise PyanttError(
                 f"unsupported statement inside `for`: {type(st).__name__}",

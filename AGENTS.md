@@ -29,7 +29,10 @@ src/pyantt/
                 (module | symbol | outside), dep graph feeding `load`
   contracts.py  contract-expression AST -> PROP IR (`pa.var`, `old/all/any`)
   body.py       statement/expression bodies -> value IR (SSA-ish env merge,
-                `call` nodes for contract functions in the package)
+                `call` nodes for contract functions in the package,
+                `xs.append(e)` statement sugar, list-comprehension
+                desugar to `for`+`append`, `raise` -> `none` in
+                `T | None` returns)
   loops.py      `for i in range(…)` + `for x in xs` recognition —
                 affine-form engine (range) / spine-analysis (lists);
                 rejects everything the invariant synthesis cannot state
@@ -283,7 +286,9 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   fuel `up (b - a)` (plus `one_part <q>` tactic args per `tonat` source).
 - `for x in xs` lowers to `ListLoopHelper`s (also on `Function.loops`):
   `analyze_list_for` symbolically executes the body per iteration and
-  classifies int accs (`+`/`-`) and list accs (`++`); element-free int
+  classifies int accs (`+`/`-`) and list accs (`++` — `a += [e]`,
+  `a = a + ys`, and `a.append(e)` statement sugar, incl. `if`-guarded
+  appends whose deltas are `ite`-concatenated); element-free int
   deltas get the closed form `a + of_nat (length xs) · d`,
   element-dependent deltas get a generated shadow spec-function `E_j`
   (`helper.shadows`, signed delta per acc — `None` for closed-form /

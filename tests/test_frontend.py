@@ -2598,6 +2598,381 @@ def f(xs: list[int]) -> int:
     assert body.children[2].kind == "getor"
 
 
+# -- Stage E11: append / comprehensions / raise ----------------------------
+
+
+def test_append_statement(tmp_path):
+    """`xs.append(v)` is sugar for `xs = xs + [v]`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    xs.append(4)
+    return xs
+"""))
+    body = fns[0].body
+    assert body.kind == "append"
+    assert body.children[1].kind == "list" and len(body.children[1].children) == 1
+
+
+def test_append_in_list_for(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out.append(x * 2)
+    return out
+"""))
+    h = fns[0].loops[0]
+    assert h.accs == ("out",)
+    assert h.acc_ops == ("++",)
+    assert h.acc_tys[0].value == "list[int]"
+    assert h.shadows[0] is not None
+
+
+def test_append_elem_singleton_no_shadow(tmp_path):
+    """`out.append(x)` is the `[x]`-singleton delta — no shadow, spec
+    `out ++ xs` directly."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out.append(x)
+    return out
+"""))
+    h = fns[0].loops[0]
+    assert h.acc_ops == ("++",)
+    assert h.shadows[0] is None
+
+
+def test_append_under_if_is_conditional_delta(tmp_path):
+    """`if p: out.append(x)` lowers to the `ite`-guarded `++` delta."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        if x > 0:
+            out.append(x)
+    return out
+"""))
+    h = fns[0].loops[0]
+    assert h.acc_ops == ("++",)
+    d = h.deltas[0]
+    assert d.kind == "ite" and d.sort is Sort.LIST
+    assert d.children[1].kind == "list" and d.children[2].kind == "list"
+
+
+def test_append_under_if_else(tmp_path):
+    """Both branches may append — each is guarded by its polarity."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        if x > 0:
+            out.append(x)
+        else:
+            out.append(0 - x)
+    return out
+"""))
+    h = fns[0].loops[0]
+    d = h.deltas[0]
+    # appended delta = `ite p [x] [] ++ ite ¬p [-x] []`
+    assert d.kind == "append"
+    assert d.children[0].kind == "ite"
+    assert d.children[0].children[0].kind == "cmp"
+    assert d.children[1].kind == "ite"
+    assert d.children[1].children[0].kind == "not"
+
+
+def test_append_in_range_for_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="for x in xs"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int) -> list[int]:
+    out = []
+    for i in range(n):
+        out.append(i)
+    return out
+"""))
+
+
+def test_append_non_list_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="needs a list target"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: int) -> int:
+    s.append(3)
+    return s
+"""))
+
+
+def test_append_unbound_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="not bound before the loop"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    for x in xs:
+        missing.append(x)
+    return xs
+"""))
+
+
+def test_append_on_loop_var_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="assignment to the loop variable"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        x.append(1)
+    return out
+"""))
+
+
+def test_append_coupled_rejected(tmp_path):
+    """An append whose element reads another accumulator is coupled."""
+    with pytest.raises(PyanttError, match="coupled"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    s = 0
+    for x in xs:
+        s += x
+        out.append(s)
+    return out
+"""))
+
+
+def test_append_if_non_append_rejected(tmp_path):
+    """`if`s inside `for` may only guard append calls."""
+    with pytest.raises(PyanttError, match="only `<list>.append"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        if x > 0:
+            len(xs)
+    return out
+"""))
+
+
+def test_bare_expr_statement_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="only `<list>.append"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    xs.extend([1])
+    return xs
+"""))
+
+
+def test_list_comp_is_for_plus_append(tmp_path):
+    """`[e for x in xs]` desugars to a generated acc + `for` + append."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return [x * 2 for x in xs]
+"""))
+    h = fns[0].loops[0]
+    assert isinstance(h, ListLoopHelper)
+    assert h.acc_ops == ("++",)
+    assert h.acc_tys[0].value == "list[int]"
+    assert fns[0].body.kind == "loopcall"
+
+
+def test_list_comp_identity(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return [x for x in xs]
+"""))
+    h = fns[0].loops[0]
+    assert h.shadows[0] is None  # `[x]`-singleton: spec `a ++ xs`
+
+
+def test_list_comp_filter(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return [x for x in xs if x > 0]
+"""))
+    h = fns[0].loops[0]
+    assert h.deltas[0].kind == "ite"
+
+
+def test_list_comp_multi_if(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return [x for x in xs if x > 0 if x < 10]
+"""))
+    h = fns[0].loops[0]
+    d = h.deltas[0]
+    assert d.kind == "ite" and d.children[0].kind == "binop"
+    assert d.children[0].value == "&&"
+
+
+def test_list_comp_var_scoped(tmp_path):
+    """Comprehension targets don't leak — Python scoping."""
+    with pytest.raises(PyanttError, match="scoped to its loop"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    ys = [x for x in xs]
+    return x
+"""))
+
+
+def test_list_comp_var_shadows_outer(tmp_path):
+    """A comp target may shadow an outer name — the binding survives."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, xs: list[int]) -> int:
+    ys = [x for x in xs]
+    return x + 1
+"""))
+    assert fns[0].body.kind == "binop"  # `x + 1` — the outer `x`
+
+
+def test_list_comp_range_iter_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`range"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int) -> list[int]:
+    return [i for i in range(n)]
+"""))
+
+
+def test_list_comp_multi_generator_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="multiple `for`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int], ys: list[int]) -> list[int]:
+    return [x + y for x in xs for y in ys]
+"""))
+
+
+def test_set_comp_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="set comprehensions"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return {x for x in xs}
+"""))
+
+
+def test_dict_comp_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="dict comprehensions"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    return len({x: x for x in xs})
+"""))
+
+
+def test_raise_lowers_to_none(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: int) -> int | None:
+    if s < 0:
+        raise ValueError
+    return s
+"""))
+    body = fns[0].body
+    assert body.kind == "ite" and body.sort is Sort.OPTION
+    assert body.children[1].kind == "none"
+    assert body.children[1].ty == Ty.option(Ty.INT)
+    assert body.children[2].kind == "some"
+
+
+def test_raise_terminal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: int) -> int | None:
+    raise ValueError
+"""))
+    assert fns[0].body.kind == "none"
+
+
+def test_raise_non_option_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="only supported in functions returning"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: int) -> int:
+    if s < 0:
+        raise ValueError
+    return s
+"""))
+
+
+def test_raise_in_for_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="unsupported inside `for`: Raise"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int | None:
+    for x in xs:
+        raise ValueError
+    return 0
+"""))
+
+
 def test_contract_pa_len(tmp_path):
     fns = parse_file(write(tmp_path, """
 import pyantt as pa
