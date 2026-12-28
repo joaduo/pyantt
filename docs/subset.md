@@ -683,7 +683,7 @@ The contract language only sees parameters, `result`, `old`, `all`,
   body). The exception is `@pa.spec`/`@pa.lemma` propositions, which are
   transparent abbreviations — `requires=my_spec(pa.var.x)` works (§1).
 - Quantified per-element facts of a loop's shadow `E` stay unprovable
-  *by the default cascade*: `all(v.result[i] >= 0 ...)` can now be
+  *by the default cascade*: `all(v.result[i] >= 0 ...)` can be
   *said*, and it verifies when the loop's `en` fact rewrites the helper
   away (the `out += [x]` clone), but `E`-summarized builders
   (`out += [x * x]`) need the induction over `E`'s clauses — which the
@@ -741,7 +741,7 @@ Concrete failures this produces:
   (reify makes them atoms), `getelem`, or callee/`loopcall` results.
   The manual channel remains the fallback.
 - **Disjunctions from order.** `x ≤ y → (x < y) ⊎ (x ≡ y)` (trichotomy
-  for `ℤ`) was *rejected* in testing: it is true, but closing it needs a
+  for `ℤ`) is rejected: it is true, but closing it needs a
   case split on the underlying `ℕ` comparison that the `linear` ruleset
   does not expose to `grind`. In Rattle the user would prove this once
   as a lemma and add it to the rule set; PyAnTT's answer is the manual

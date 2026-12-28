@@ -20,8 +20,8 @@ and multi-module packages.
 surface and its semantic deltas;
 [docs/rattle-comparison.md](docs/rattle-comparison.md) compares the
 subset feature-by-feature with Rattle;
-[docs/architecture.md](docs/architecture.md) records the AnTT
-integration research.
+[docs/architecture.md](docs/architecture.md) documents the AnTT
+integration.
 
 ## Requirements
 

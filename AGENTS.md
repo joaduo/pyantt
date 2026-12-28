@@ -10,7 +10,7 @@ Read first, in order:
 - [docs/subset.md](docs/subset.md) — what verifies, what can't, semantic deltas
 - [docs/rattle-comparison.md](docs/rattle-comparison.md) — capability
   analysis vs Rattle, feature by feature
-- [docs/architecture.md](docs/architecture.md) — AnTT integration research
+- [docs/architecture.md](docs/architecture.md) — AnTT integration
 
 ## Layout
 
