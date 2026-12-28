@@ -495,7 +495,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
                     f"cannot determine the type of captured variable `{cname}`", loc
                 )
         helper = LoopHelper(
-            id=f"{compiler.self_name}#loop{len(compiler.loop_helpers) + 1}",
+            id=f"{compiler.module}.{compiler.self_name}#loop{len(compiler.loop_helpers) + 1}",
             owner=compiler.self_name,
             index=len(compiler.loop_helpers) + 1,
             i_name=i_name,
@@ -935,7 +935,7 @@ def analyze_list_for(
             else:
                 shadows.append(None)  # element-free int delta: `of_nat len · d`
         helper = ListLoopHelper(
-            id=f"{compiler.self_name}#loop{len(compiler.loop_helpers) + 1}",
+            id=f"{compiler.module}.{compiler.self_name}#loop{len(compiler.loop_helpers) + 1}",
             owner=compiler.self_name,
             index=len(compiler.loop_helpers) + 1,
             x_name=x_name,

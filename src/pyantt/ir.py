@@ -59,6 +59,7 @@ class Ty:
     args: tuple["Ty", ...] = ()
     name: str = ""  # record/namedtuple class name ("" for plain types)
     fields: tuple[str, ...] = ()  # field names in declaration order
+    module: str = ""  # defining module for record/namedtuple types
 
     INT: ClassVar["Ty"]
     BOOL: ClassVar["Ty"]
@@ -71,13 +72,14 @@ class Ty:
             return (
                 self.kind == other.kind
                 and self.name == other.name
+                and self.module == other.module
                 and self.args == other.args
             )
         return self.kind == other.kind and self.args == other.args
 
     def __hash__(self) -> int:
         if self.kind == "record":
-            return hash((self.kind, self.name, self.args))
+            return hash((self.kind, self.name, self.module, self.args))
         return hash((self.kind, self.args))
 
     @property
@@ -112,14 +114,18 @@ class Ty:
         return Ty("tuple", tuple(args))
 
     @staticmethod
-    def namedtuple(name: str, fields: tuple[str, ...], *args: "Ty") -> "Ty":
+    def namedtuple(
+        name: str, fields: tuple[str, ...], *args: "Ty", module: str = ""
+    ) -> "Ty":
         """A `class X(NamedTuple)` — a ``tuple`` ``Ty`` with field names."""
-        return Ty("tuple", tuple(args), name=name, fields=tuple(fields))
+        return Ty("tuple", tuple(args), name=name, fields=tuple(fields), module=module)
 
     @staticmethod
-    def record(name: str, fields: tuple[str, ...], *args: "Ty") -> "Ty":
+    def record(
+        name: str, fields: tuple[str, ...], *args: "Ty", module: str = ""
+    ) -> "Ty":
         """A ``@dataclass(frozen=True)`` class — an AnTT ``record``."""
-        return Ty("record", tuple(args), name=name, fields=tuple(fields))
+        return Ty("record", tuple(args), name=name, fields=tuple(fields), module=module)
 
     @staticmethod
     def option(inner: "Ty | None" = None) -> "Ty":
@@ -171,9 +177,10 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   nconst   value: int >= 0  — a ℕ literal, only as the exponent of `**`
 #             (AnTT's `◌^◌ : ℤ → ℕ → ℤ` takes a natural, not an integer)
 #   var      value: str (parameter name)
-#   call     value: callee python name, children: arg Exprs,
-#            sort: callee return sort — a call to another same-module
-#            @pyantt.contract function (contracts may not contain calls)
+#   call     value: CalleeRef — a call to a @pyantt.contract function in
+#            the checked package (same- or cross-module); children: arg
+#            Exprs, sort: callee return sort (contracts may not contain
+#            calls)
 #   loopcall value: loop helper id — a generated loop-helper application;
 #            for range loops children: (fuel, *cap args, *acc args) where
 #            fuel is `tonat`; for list loops: (source, *cap args, *acc args);
@@ -227,6 +234,24 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   anttref  value: AnttRef(path, decl), children: arg Exprs —
 #            `pa.antt(path, decl)(args)`: a declaration in an external
 #            `.antt` file, emitted verbatim (`decl args…`); sort PROP
+
+
+@dataclasses.dataclass(frozen=True)
+class CalleeRef:
+    """Identifies a contract callee or spec: its python module and name.
+
+    `module` is the dotted module path relative to the checked package
+    root (``"core"``, ``"sub.x"``); `name` is the python function name
+    (for ``call`` nodes) or the emitted spec name (for ``specref``). A
+    same-module reference simply carries the current module's name —
+    every ``call``/``specref`` is qualified.
+    """
+
+    module: str
+    name: str
+
+    def __str__(self) -> str:
+        return f"{self.module}.{self.name}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -425,7 +450,7 @@ class LoopHelper:
     fresh names and the spec instantiation substitutes for arguments.
     """
 
-    id: str  # unique per module: "<owner>#loop<index>"
+    id: str  # unique per package: "<module>.<owner>#loop<index>"
     owner: str
     index: int
     i_name: str  # the induction variable's python name (for messages)
@@ -466,7 +491,7 @@ class WhileLoopHelper:
     environment.
     """
 
-    id: str  # unique per module: "<owner>#while<index>"
+    id: str  # unique per package: "<module>.<owner>#while<index>"
     owner: str
     index: int  # 1-based per-function `while` counter
     label: str  # the `invariants` dict key (names the emitted decls)
@@ -501,7 +526,7 @@ class ListLoopHelper:
     (the element) and `cap:<name>` (captured pre-loop vars).
     """
 
-    id: str  # unique per module: "<owner>#loop<index>"
+    id: str  # unique per package: "<module>.<owner>#loop<index>"
     owner: str
     index: int
     x_name: str  # the loop variable's python name (for messages)
@@ -547,7 +572,8 @@ class Function:
     body: Expr  # value-level term of sort return_ty.sort
     requires: tuple[Expr, ...] = ()  # PROP clauses; empty = no requires
     ensures: tuple[Expr, ...] = ()  # PROP clauses; empty = Unit goal
-    calls: tuple[str, ...] = ()  # python names of callees in `body` (sorted, deduped)
+    # CalleeRefs of contract callees in `body` (sorted, deduped)
+    calls: tuple[CalleeRef, ...] = ()
     # generated `for`/`while` loop helpers
     loops: tuple["LoopHelper | ListLoopHelper | WhileLoopHelper", ...] = ()
     decreases: Expr | None = None  # INT-sorted measure over params (`decreases=`)
@@ -568,7 +594,12 @@ class Function:
     @property
     def recursive(self) -> bool:
         """Whether `body` calls the function itself (needs `decreases`)."""
-        return self.name in self.calls
+        return CalleeRef(self.module, self.name) in self.calls
+
+    @property
+    def ref(self) -> CalleeRef:
+        """This function's identity as a callee."""
+        return CalleeRef(self.module, self.name)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -595,7 +626,8 @@ class SpecDecl:
     params: tuple[Param, ...]
     body: Expr  # PROP-sorted proposition
     proof: AnttRef | None = None  # lemma only: external `path.antt#decl`
-    deps: tuple[str, ...] = ()  # spec names applied inside `body` (topo key)
+    # CalleeRefs of specs applied inside `body` (topo key)
+    deps: tuple[CalleeRef, ...] = ()
     loc: Loc | None = None
     module: str = ""
     # The module's usable record types (see `Function.records`).

@@ -1741,3 +1741,142 @@ def mk() -> Account:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# -- cross-module packages (Stage E8) ----------------------------------------
+
+
+def test_package_dir_verifies(tmp_path):
+    """A directory argument checks every module under it: `helper.twice`'s
+    spec discharges the caller's obligation across the `use` boundary."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "helper.py").write_text("""
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def twice(x: int) -> int:
+    return x + x
+""")
+    (pkg / "top.py").write_text("""
+import pyantt as pa
+import helper
+
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
+def quad(x: int) -> int:
+    return helper.twice(helper.twice(x))
+""")
+    result = verify([pkg], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_package_file_list_verifies(tmp_path):
+    """Passing files (not the dir) also assembles the package — the
+    common parent becomes the checked root."""
+    (tmp_path / "helper.py").write_text("""
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def twice(x: int) -> int:
+    return x + x
+""")
+    (tmp_path / "top.py").write_text("""
+import pyantt as pa
+import helper
+
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
+def quad(x: int) -> int:
+    return helper.twice(helper.twice(x))
+""")
+    result = verify(
+        [tmp_path / "helper.py", tmp_path / "top.py"],
+        antt_home=resolve_antt_home(),
+        antt_bin=resolve_antt_bin(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cross_module_false_postcondition_rejected(tmp_path):
+    """`quad` claims `4x + 1` — false, must be refused across modules."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "helper.py").write_text("""
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def twice(x: int) -> int:
+    return x + x
+""")
+    (pkg / "top.py").write_text("""
+import pyantt as pa
+import helper
+
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x + 1)
+def quad(x: int) -> int:
+    return helper.twice(helper.twice(x))
+""")
+    result = verify([pkg], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_cross_module_requires_undischarged_rejected(tmp_path):
+    """The imported callee's `requires` is still a subgoal — with no
+    caller hypothesis to discharge it, antt refuses."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "helper.py").write_text("""
+import pyantt as pa
+
+@pa.contract(requires=pa.var.y > 0, ensures=pa.var.result == 2 * pa.var.y)
+def twice_pos(y: int) -> int:
+    return y + y
+""")
+    (pkg / "top.py").write_text("""
+import pyantt as pa
+import helper
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def caller(x: int) -> int:
+    return helper.twice_pos(x)
+""")
+    result = verify([pkg], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_subpackage_and_records_verify(tmp_path):
+    """Subpackages, relative imports, and a shared record type all
+    survive the package pipeline."""
+    pkg = tmp_path / "pkg"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "core.py").write_text("""
+import pyantt as pa
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+@pa.contract(ensures=pa.var.result == pa.var.p.x + 1)
+def bump(p: Point) -> int:
+    return p.x + 1
+""")
+    (pkg / "sub" / "deep.py").write_text("""
+import pyantt as pa
+from ..core import Point, bump
+
+@pa.contract(ensures=pa.var.result == pa.var.p.x + 1)
+def shift(p: Point) -> int:
+    return bump(p)
+""")
+    (pkg / "top.py").write_text("""
+import pyantt as pa
+import sub.deep
+from core import Point
+
+@pa.contract(ensures=pa.var.result == 4)
+def f() -> int:
+    return sub.deep.shift(Point(3, 0))
+""")
+    result = verify([pkg], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr

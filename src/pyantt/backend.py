@@ -26,6 +26,7 @@ from .ir import (
     LOOP_REST,
     LOOP_SRC,
     AnttRef,
+    CalleeRef,
     Expr,
     Function,
     ListLoopHelper,
@@ -188,15 +189,36 @@ def sanitize(name: str, used: set[str]) -> str:
     return candidate
 
 
+def _antt_mod_name(module: str) -> str:
+    """The AnTT module name for a python module — `sub.x` -> `sub__x`
+    (AnTT module names are flat inside `pub mod` declarations)."""
+    return sanitize(module.replace(".", "__"), set())
+
+
+def _module_file(module: str) -> str:
+    """`sub.x` -> `sub/x.py` — the source file a module came from
+    (for `--` provenance comments)."""
+    return module.replace(".", "/") + ".py"
+
+
 @dataclass
 class _RenderCtx:
     fn_name: str
     param_names: dict[str, str]  # python name -> antt name
     holes: bool = False  # emit `?<spec>` holes instead of tactic proofs
     imports: dict[str, set[str]] = field(default_factory=dict)
-    module_fns: dict[str, Function] = field(default_factory=dict)  # python name -> Function
-    antt_names: dict[str, str] = field(default_factory=dict)  # python fn name -> antt name
-    spec_names: dict[str, str] = field(default_factory=dict)  # python fn name -> its spec's name
+    # the module being emitted, and the checked package's module map:
+    module: str = ""  # python module name ("" = the anonymous single file)
+    mods: dict[str, str] = field(default_factory=dict)  # python module -> antt module
+    mod_uses: set[str] = field(default_factory=set)  # antt modules needing `use pyantt.X`
+    # foreign modules' antt names — binders/decls must not shadow them
+    # (a param named `core` would make `core.f` unresolvable)
+    quals: frozenset[str] = frozenset()
+    # name tables span the whole checked package — `call`/`specref` values
+    # are CalleeRefs into any module:
+    module_fns: dict[CalleeRef, Function] = field(default_factory=dict)
+    antt_names: dict[CalleeRef, str] = field(default_factory=dict)  # CalleeRef -> antt name
+    spec_names: dict[CalleeRef, str] = field(default_factory=dict)  # CalleeRef -> its spec's name
     loop_helpers: dict[str, "LoopHelper | ListLoopHelper | WhileLoopHelper"] = field(default_factory=dict)
     loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
@@ -204,12 +226,12 @@ class _RenderCtx:
     # helper id -> (preservation name, decrease name) for `while` helpers
     while_aux_names: dict[str, tuple[str, str]] = field(default_factory=dict)
     antt_ref_mods: dict[str, str] = field(default_factory=dict)  # resolved path -> qualified module
-    # user record types (@dataclass(frozen=True)) declared in this module:
-    record_names: dict[str, str] = field(default_factory=dict)  # py class name -> antt record name
-    record_fields: dict[str, dict[str, str]] = field(default_factory=dict)  # py class name -> {py field -> antt field}
-    # @pa.spec/@pa.lemma decls of this module:
-    spec_abbrev_names: dict[str, str] = field(default_factory=dict)  # spec emitted name -> abbrev antt name
-    spec_bodies: dict[str, "SpecDecl"] = field(default_factory=dict)  # emitted name -> decl (specref chasing)
+    # user record types (@dataclass(frozen=True)) across the package:
+    record_names: dict[tuple[str, str], str] = field(default_factory=dict)  # (module, py class) -> antt name
+    record_fields: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)  # -> {py field -> antt field}
+    # @pa.spec/@pa.lemma decls across the package:
+    spec_abbrev_names: dict[CalleeRef, str] = field(default_factory=dict)  # CalleeRef -> abbrev antt name
+    spec_bodies: dict[CalleeRef, "SpecDecl"] = field(default_factory=dict)  # specref chasing
     # tactic entries contributed by @pa.lemma: (entry name, ext module or
     # None for a same-module generated proof decl). Emission order = the
     # lemmas' source order; while a lemma's own proof renders, this holds
@@ -220,7 +242,7 @@ class _RenderCtx:
     # `solver` lib call or a `solver.OrderLaws` search ruleset.
     solver_mod: str = "pyantt.SolverZ"
     # recursion encoding (set while rendering a recursive fn's worker):
-    self_pyname: str = ""  # python name of the recursive function
+    self_ref: CalleeRef | None = None  # the recursive function's own ref
     worker_name: str = ""  # antt name of its fuel-taking worker `f_rec`
     fuel_name: str = ""  # antt name of the fuel binder in scope ("" = none)
     # `result` renders `f <params>` — the param binders only (forall
@@ -240,6 +262,15 @@ class _RenderCtx:
     def use_ext(self, module: str, name: str) -> None:
         """`from <module> use <name>` for a `pa.antt`-mounted library."""
         self.imports.setdefault(module, set()).add(name)
+
+    def qual(self, mod: str, name: str) -> str:
+        """`name` of python module `mod` — bare in this module, else
+        `<mod>.<name>` qualified (recording the `use pyantt.<mod>` line)."""
+        if mod == self.module:
+            return name
+        q = self.mods[mod]
+        self.mod_uses.add(q)
+        return f"{q}.{name}"
 
 
 class _Renderer:
@@ -291,17 +322,21 @@ class _Renderer:
             return f"{ref.decl} {self._app_args(e.children)}"
         if kind == "specref":
             # `name(args)` — an applied @pa.spec/@pa.lemma abbrev.
-            name = self.ctx.spec_abbrev_names[str(e.value)]
+            ref = e.value
+            assert isinstance(ref, CalleeRef)
+            name = self.ctx.qual(ref.module, self.ctx.spec_abbrev_names[ref])
             if not e.children:
                 return name
             return f"{name} {self._app_args(e.children)}"
         if kind == "call":
+            ref = e.value
+            assert isinstance(ref, CalleeRef)
             # Inside a recursive worker a self-call is `f_rec <fuel> args`.
-            if e.value == self.ctx.self_pyname and self.ctx.fuel_name:
+            if ref == self.ctx.self_ref and self.ctx.fuel_name:
                 name = self.ctx.worker_name
                 args = self._app_args(e.children)
                 return f"{name} {self.ctx.fuel_name} {args}".rstrip()
-            name = self.ctx.antt_names[str(e.value)]
+            name = self.ctx.qual(ref.module, self.ctx.antt_names[ref])
             if not e.children:
                 return name
             return f"{name} {self._app_args(e.children)}"
@@ -322,17 +357,18 @@ class _Renderer:
             # `.f` on a `record` — the antt field name is scoped to the
             # record type of the inner expression.
             rty = e.children[0].ty
-            fname = self.ctx.record_fields[rty.name][str(e.value)]
+            fname = self.ctx.record_fields[(rty.module, rty.name)][str(e.value)]
             return f"({self.render(e.children[0])}).{fname}"
         if kind == "record":
             # `record { f = e; … }` — children are in declaration order.
-            rname = str(e.value)
+            assert e.ty is not None
+            fields = self.ctx.record_fields[(e.ty.module, str(e.value))]
             parts = []
             for f, c in zip(e.ty.fields, e.children):
                 s = self.render(c)
                 if " " in s and not s.startswith("("):
                     s = f"({s})"
-                parts.append(f"{self.ctx.record_fields[rname][f]} = {s}")
+                parts.append(f"{fields[f]} = {s}")
             return "(record { " + "; ".join(parts) + " })"
         if kind == "tonat":
             self.ctx.use("up")
@@ -519,6 +555,7 @@ class _Renderer:
         ):
             taken.update(m.values())
         taken.update(ctx.shadow_names.values())
+        taken.update(ctx.quals)
         taken.update((ctx.fn_name, ctx.worker_name))
         taken.discard("")
         return taken
@@ -598,7 +635,7 @@ class _Renderer:
         spec's `let` bindings) and inside applied @pa.spec bodies."""
         trees = [*fn.requires, *fn.ensures]
         for callee in fn.calls:
-            cf = self.ctx.module_fns.get(callee)  # type: ignore[union-attr]
+            cf = self.ctx.module_fns.get(callee)
             if cf is not None:
                 trees += [*cf.requires, *cf.ensures]
         trees += self._spec_bodies(trees)
@@ -608,14 +645,15 @@ class _Renderer:
         """Bodies of the @pa.spec/@pa.lemma abbrevs applied in `trees`
         (transitively — a spec may apply another spec)."""
         out: list[Expr] = []
-        seen: set[str] = set()
+        seen: set[CalleeRef] = set()
 
         def walk(e: Expr) -> None:
             if e.kind == "specref":
-                name = str(e.value)
-                if name not in seen:
-                    seen.add(name)
-                    decl = self.ctx.spec_bodies.get(name)
+                ref = e.value
+                assert isinstance(ref, CalleeRef)
+                if ref not in seen:
+                    seen.add(ref)
+                    decl = self.ctx.spec_bodies.get(ref)
                     if decl is not None:
                         out.append(decl.body)
                         walk(decl.body)
@@ -670,7 +708,7 @@ class _Renderer:
         self.ctx.result_args = " ".join(param_names.values())
         lines: list[str] = []
         if decl.loc:
-            lines.append(f"-- {decl.module}.py:{decl.loc.line} @pa.{decl.kind}")
+            lines.append(f"-- {_module_file(decl.module)}:{decl.loc.line} @pa.{decl.kind}")
         tys = [self._ty(p.ty) for p in decl.params]
         tys.append("Type 0")
         lines.append(f"abbrev pub {abbrev_name} : {' → '.join(tys)}")
@@ -736,7 +774,8 @@ class _Renderer:
                 inner = f"({inner})"
             return f"List {inner}"
         if ty.kind == "record":
-            return self.ctx.record_names[ty.name]  # type: ignore[union-attr]
+            name = self.ctx.record_names[(ty.module, ty.name)]  # type: ignore[union-attr]
+            return self.ctx.qual(ty.module, name)  # type: ignore[union-attr]
         raise PyanttError(f"cannot render type kind {ty.kind!r}")
 
     def render_function(
@@ -746,17 +785,17 @@ class _Renderer:
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
         self.ctx.result_args = " ".join(param_names.values())
-        self.ctx.self_pyname = ""
+        self.ctx.self_ref = None
         self.ctx.fuel_name = ""
 
         lines: list[str] = []
         if fn.loc:
-            lines.append(f"-- {fn.module}.py:{fn.loc.line} `{fn.name}`")
+            lines.append(f"-- {_module_file(fn.module)}:{fn.loc.line} `{fn.name}`")
         # signature: anonymous telescope of param types -> return type
         tys = [self._ty(p.ty) for p in fn.params]
         tys.append(self._ty(fn.return_ty))
         sig = " → ".join(tys) if tys else "Unit"
-        lines.append(f"{antt_name} : {sig}")
+        lines.append(f"pub {antt_name} : {sig}")
         if fn.params:
             binders = " ".join(param_names[p.name] for p in fn.params)
             lines.append(f"{antt_name} {binders} = {self.render(fn.body)}")
@@ -770,7 +809,7 @@ class _Renderer:
             telescope.append(f"({self.render(req)})")
         goal = self._ensures_goal(fn)
         spec_sig = " → ".join([*telescope, goal])
-        lines.append(f"{spec_name} : {spec_sig}")
+        lines.append(f"pub {spec_name} : {spec_sig}")
         unfold_names = [antt_name]
         for h in fn.loops:
             unfold_names.append(self.ctx.loop_names[h.id])
@@ -787,7 +826,7 @@ class _Renderer:
         unfold_names.extend(self._spec_unfolds(fn))
         lines.append(f"unfolding {' '.join(unfold_names)}")
         clause_args = [param_names[p.name] for p in fn.params]
-        taken = set(clause_args) | set(self.ctx.antt_names.values())
+        taken = set(clause_args) | set(self.ctx.antt_names.values()) | set(self.ctx.quals)
         for _ in fn.requires:
             hyp = self._hyp_name(taken)
             taken.add(hyp)
@@ -826,7 +865,7 @@ class _Renderer:
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
         self.ctx.result_args = " ".join(param_names.values())
-        self.ctx.self_pyname = ""
+        self.ctx.self_ref = None
         self.ctx.fuel_name = ""
         f_name = param_names[LOOP_FUEL]
         cap_binders = [param_names[LOOP_CAP + c] for c, _ in h.caps]
@@ -962,7 +1001,7 @@ class _Renderer:
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
         self.ctx.result_args = " ".join(param_names.values())
-        self.ctx.self_pyname = ""
+        self.ctx.self_ref = None
         self.ctx.fuel_name = ""
 
         x = param_names[LOOP_ELEM]
@@ -1142,7 +1181,7 @@ class _Renderer:
         ctx.fn_name = antt_name
         ctx.param_names = param_names
         ctx.result_args = ""
-        ctx.self_pyname = ""
+        ctx.self_ref = None
         ctx.fuel_name = ""
         param_names[_WHILE_FUEL] = fuel_name
         ctx.use("ℕ")
@@ -1374,19 +1413,19 @@ class _Renderer:
         ctx.fn_name = antt_name
         ctx.param_names = param_names
         ctx.result_args = " ".join(param_names.values())
-        ctx.self_pyname = fn.name
+        ctx.self_ref = fn.ref
         ctx.worker_name = worker_name
         ctx.fuel_name = ""
 
         lines: list[str] = []
         if fn.loc:
             lines.append(
-                f"-- {fn.module}.py:{fn.loc.line} `{fn.name}` "
+                f"-- {_module_file(fn.module)}:{fn.loc.line} `{fn.name}` "
                 f"(recursive, decreases {fn.decreases.kind})"
             )
         binders = " ".join(param_names[p.name] for p in fn.params)
-        dead = _deadify(fn.body, fn.name, fn.return_ty)
-        sites = _self_call_paths(fn.body, fn.name)
+        dead = _deadify(fn.body, fn.ref, fn.return_ty)
+        sites = _self_call_paths(fn.body, fn.ref)
         ctx.use("ℕ")
         ctx.use("zero")
         ctx.use("suc")
@@ -1406,7 +1445,7 @@ class _Renderer:
         # wrapper: `f p = f_rec (up m) p`
         ctx.fn_name = antt_name
         ctx.fuel_name = ""
-        lines.append(f"{antt_name} : {' → '.join(sig_tys[1:])}")
+        lines.append(f"pub {antt_name} : {' → '.join(sig_tys[1:])}")
         fuel_arg = Expr("tonat", Sort.NAT, children=(m,))
         arg_exprs = (fuel_arg, *(Expr.var(p.name, p.ty) for p in fn.params))
         lines.append(
@@ -1439,7 +1478,7 @@ class _Renderer:
             ctx.use("Option-elim")
         unfold_names.extend(self._spec_unfolds(fn))
         lines.append(f"unfolding {' '.join(unfold_names)}")
-        taken = set(param_names.values()) | {fuel_name} | set(ctx.antt_names.values())
+        taken = set(param_names.values()) | {fuel_name} | set(ctx.antt_names.values()) | set(ctx.quals)
         zero_proof = self._worker_proof(
             fn, dead, worker_spec_name, fuel_name, taken, f"{worker_spec_name}_base"
         )
@@ -1459,11 +1498,11 @@ class _Renderer:
         telescope = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
         for r in fn.requires:
             telescope.append(f"({self.render(r)})")
-        lines.append(f"{spec_name} : {' → '.join([*telescope, self._ensures_goal(fn)])}")
+        lines.append(f"pub {spec_name} : {' → '.join([*telescope, self._ensures_goal(fn)])}")
         pub_unfolds = [antt_name, *self._spec_unfolds(fn)]
         lines.append(f"unfolding {' '.join(pub_unfolds)}")
         clause_args = [param_names[p.name] for p in fn.params]
-        taken = set(clause_args) | set(ctx.antt_names.values())
+        taken = set(clause_args) | set(ctx.antt_names.values()) | set(ctx.quals)
         for _ in fn.requires:
             hyp = self._hyp_name(taken)
             taken.add(hyp)
@@ -1509,7 +1548,7 @@ class _Renderer:
         props = [_bool_prop(c, pol) for c, pol in path]
 
         lines: list[str] = []
-        loc = f" at {fn.module}.py:{site.loc.line}" if site.loc else ""
+        loc = f" at {_module_file(fn.module)}:{site.loc.line}" if site.loc else ""
         lines.append(f"-- decreases check: recursive call{loc}")
         telescope = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
         for r in fn.requires:
@@ -1521,7 +1560,7 @@ class _Renderer:
         if size_unfolds:
             lines.append(f"unfolding {' '.join(size_unfolds)}")
         clause_args = [param_names[p.name] for p in fn.params]
-        taken = set(clause_args) | set(self.ctx.antt_names.values())
+        taken = set(clause_args) | set(self.ctx.antt_names.values()) | set(self.ctx.quals)
         for _ in range(len(fn.requires) + len(path)):
             hyp = self._hyp_name(taken)
             taken.add(hyp)
@@ -1568,13 +1607,13 @@ class _Renderer:
         ctx.fn_name = name
         ctx.param_names = param_names
         ctx.result_args = " ".join(param_names.values())
-        ctx.self_pyname = ""
+        ctx.self_ref = None
         ctx.fuel_name = ""
         goal = _bool_prop(cond, True)
         props = [_bool_prop(c, pol) for c, pol in path]
 
         lines: list[str] = []
-        loc = f" at {fn.module}.py:{cond.loc.line}" if cond.loc else ""
+        loc = f" at {_module_file(fn.module)}:{cond.loc.line}" if cond.loc else ""
         lines.append(f"-- assertion{loc}")
         telescope = [
             f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params
@@ -1586,7 +1625,7 @@ class _Renderer:
         lines.append(f"{name} : {' → '.join(telescope)} → {self.render(goal)}")
 
         clause_args = [param_names[p.name] for p in fn.params]
-        taken = set(clause_args) | set(ctx.antt_names.values())
+        taken = set(clause_args) | set(ctx.antt_names.values()) | set(ctx.quals)
         # the condition and the path tests may call contracted functions —
         # instantiate their contracts as tactic entries / en-lets so the
         # obligation discharges against callee specs (self-calls included:
@@ -1613,7 +1652,7 @@ class _Renderer:
             lines.append(f"{name} {' '.join(clause_args)} = ?{name}".rstrip())
         else:
             entries = [
-                f"{ctx.spec_names[callee.name]} "
+                f"{ctx.qual(callee.module, ctx.spec_names[callee.ref])} "
                 f"{self._app_args(site.children)}".rstrip()
                 for callee, site, _, _ in instantiated
             ]
@@ -1666,7 +1705,7 @@ class _Renderer:
         m = fn.decreases
         assert m is not None
         self.ctx.fuel_name = fuel_name
-        self_sites = [s for s, _ in _self_call_paths(clause_body, fn.name)]
+        self_sites = [s for s, _ in _self_call_paths(clause_body, fn.ref)]
         ihs = [
             f"{worker_spec_name} {fuel_name} {self._app_args(s.children)}".rstrip()
             for s in self_sites
@@ -1676,10 +1715,10 @@ class _Renderer:
             pmap = {p.name: a for p, a in zip(fn.params, s.children)}
             measures.append(_subst_contract(m, pmap, s))
         instantiated, loop_lets, loop_goal_exprs = self._collect_sites(
-            clause_body, fn.name, taken
+            clause_body, fn.ref, taken
         )
         entries = [
-            f"{self.ctx.spec_names[callee.name]} "
+            f"{self.ctx.qual(callee.module, self.ctx.spec_names[callee.ref])} "
             f"{self._app_args(site.children)}".rstrip()
             for callee, site, _, _ in instantiated
         ]
@@ -2000,7 +2039,7 @@ class _Renderer:
         )
 
     def _collect_sites(
-        self, body: Expr, skip_value: str | None, taken: set[str]
+        self, body: Expr, skip_value: CalleeRef | None, taken: set[str]
     ) -> tuple[
         list[tuple[Function, Expr, list[Expr], list[Expr]]],
         list[str],
@@ -2015,7 +2054,7 @@ class _Renderer:
         for site in _call_sites(body):
             if site.value == skip_value:
                 continue
-            callee = self.ctx.module_fns[str(site.value)]  # type: ignore[union-attr]
+            callee = self.ctx.module_fns[site.value]  # type: ignore[union-attr]
             pmap = {p.name: a for p, a in zip(callee.params, site.children)}
             instantiated.append(
                 (
@@ -2037,7 +2076,7 @@ class _Renderer:
             for cs in _call_sites(psi):
                 if cs.value == skip_value:
                     continue
-                callee = self.ctx.module_fns[str(cs.value)]  # type: ignore[union-attr]
+                callee = self.ctx.module_fns[cs.value]  # type: ignore[union-attr]
                 cpmap = {p.name: a for p, a in zip(callee.params, cs.children)}
                 instantiated.append(
                     (
@@ -2198,7 +2237,9 @@ class _Renderer:
             if ens:
                 en = _fresh("en", taken)
                 goal = " × ".join(f"({self.render(e)})" for e in ens)
-                app = self.ctx.spec_names[callee.name]  # type: ignore[union-attr]
+                app = self.ctx.qual(  # type: ignore[union-attr]
+                    callee.module, self.ctx.spec_names[callee.ref]
+                )
                 if site.children:
                     app += f" {self._app_args(site.children)}"
                 if rq_names:
@@ -2236,13 +2277,13 @@ def _scalar_ty(sort: Sort) -> Ty:
     return ty
 
 
-def _deadify(e: Expr, self_name: str, ret_ty: Ty) -> Expr:
+def _deadify(e: Expr, self_ref: CalleeRef, ret_ty: Ty) -> Expr:
     """Replace self-`call` nodes with dead constants — the body of the
     `f_rec zero` clause, where no fuel remains for a nested call."""
-    if e.kind == "call" and e.value == self_name:
+    if e.kind == "call" and e.value == self_ref:
         return dead_expr(ret_ty)
     if e.children:
-        children = tuple(_deadify(c, self_name, ret_ty) for c in e.children)
+        children = tuple(_deadify(c, self_ref, ret_ty) for c in e.children)
         if e.kind == "proj" and children[0].kind == "tuple":
             # proj on the fresh dead literal — collapse like the frontend does
             return children[0].children[int(e.value)]
@@ -2251,7 +2292,7 @@ def _deadify(e: Expr, self_name: str, ret_ty: Ty) -> Expr:
 
 
 def _self_call_paths(
-    body: Expr, self_name: str
+    body: Expr, self_ref: CalleeRef
 ) -> list[tuple[Expr, tuple[tuple[Expr, bool], ...]]]:
     """Self-`call` nodes in post-order, each with the `ite` path
     conditions enclosing it — `(Bool test, taken polarity)` pairs. A call
@@ -2267,7 +2308,7 @@ def _self_call_paths(
             return
         for ch in e.children:
             walk(ch, path)
-        if e.kind == "call" and e.value == self_name:
+        if e.kind == "call" and e.value == self_ref:
             out.append((e, path))
 
     walk(body, ())
@@ -2376,16 +2417,17 @@ def _int_cmp(e: Expr) -> bool:
     )
 
 
-def _prop_leaf(e: Expr, spec_bodies: "dict[str, SpecDecl]") -> Expr:
+def _prop_leaf(e: Expr, spec_bodies: "dict[CalleeRef, SpecDecl]") -> Expr:
     """Chase a `specref` leaf to its abbrev body — an `abbrev pub` is
     transparent, so `reify` sees the spec's statement, not its name."""
-    seen: set[str] = set()
+    seen: set[CalleeRef] = set()
     while e.kind == "specref":
-        name = str(e.value)
-        if name in seen:
+        ref = e.value
+        assert isinstance(ref, CalleeRef)
+        if ref in seen:
             return e
-        seen.add(name)
-        decl = spec_bodies.get(name)
+        seen.add(ref)
+        decl = spec_bodies.get(ref)
         if decl is None:
             return e
         e = decl.body
@@ -2529,10 +2571,16 @@ def _subst_contract(e: Expr, param_map: dict[str, Expr], call_node: Expr) -> Exp
     if e.kind == "result":
         return call_node
     if e.children:
-        return dataclasses.replace(
-            e,
-            children=tuple(_subst_contract(c, param_map, call_node) for c in e.children),
+        children = tuple(
+            _subst_contract(c, param_map, call_node) for c in e.children
         )
+        if e.kind == "proj":
+            # `.j` / `.f` of a fresh literal collapses (AnTT can't type a
+            # bare `record {…}.f` either — keep the IR-level reduction)
+            return Expr.proj(children[0], int(e.value), loc=e.loc)
+        if e.kind == "attr":
+            return Expr.attr(children[0], str(e.value), loc=e.loc)
+        return dataclasses.replace(e, children=children)
     return e
 
 
@@ -2547,15 +2595,16 @@ def _fresh(base: str, taken: set[str]) -> str:
 
 def _topo_sort(fns: list[Function]) -> list[Function]:
     """Order functions so every callee precedes its callers — AnTT names
-    see only what stands above them. Call cycles were already rejected."""
-    by_name = {f.name: f for f in fns}
-    done: set[str] = set()
+    see only what stands above them. Call cycles were already rejected.
+    Foreign-module callees live in their own `pub mod` — not ordered here."""
+    by_name = {f.ref: f for f in fns}
+    done: set[CalleeRef] = set()
     out: list[Function] = []
 
     def emit(f: Function) -> None:
-        if f.name in done:
+        if f.ref in done:
             return
-        done.add(f.name)
+        done.add(f.ref)
         for callee in f.calls:
             g = by_name.get(callee)
             if g is not None:
@@ -2726,15 +2775,17 @@ def _find_ieee(antt_home: str) -> Path:
 
 
 def _topo_spec_decls(decls: list["SpecDecl"]) -> list["SpecDecl"]:
-    """Order spec/lemma decls so applied abbrevs precede their users."""
-    by_name = {d.name: d for d in decls}
-    done: set[str] = set()
+    """Order spec/lemma decls so applied abbrevs precede their users —
+    foreign-module spec deps live in their own `pub mod`."""
+    by_name = {CalleeRef(d.module, d.name): d for d in decls}
+    done: set[CalleeRef] = set()
     out: list[SpecDecl] = []
 
     def emit(d: SpecDecl) -> None:
-        if d.name in done:
+        ref = CalleeRef(d.module, d.name)
+        if ref in done:
             return
-        done.add(d.name)
+        done.add(ref)
         for dep in d.deps:
             g = by_name.get(dep)
             if g is not None:
@@ -2781,24 +2832,36 @@ def render_project(
 
     files: dict[str, str] = {}
     lib_mods: list[str] = []
+    # python module name -> flat antt module name (`sub.x` -> `sub__x`)
+    mods = {m: _antt_mod_name(m) for m in by_module}
     # The generated solver-instances module takes the first free name —
     # a python module literally named `SolverZ.py` would otherwise share
     # it. `ctx.solver_mod` is its qualified name, the key `use_ext` puts
     # on solver imports so this same flag detects "solver used" below.
-    solver_mod = sanitize("SolverZ", {sanitize(m, set()) for m in by_module})
+    solver_mod = sanitize("SolverZ", set(mods.values()))
     solver_mod_qual = f"pyantt.{solver_mod}"
     solver_used = False
+
+    # Pass 1 — name tables. Cross-module `call`/`specref`/record
+    # references resolve through the CalleeRef-keyed globals; the
+    # per-module dicts kept in `tables` drive emission order.
+    g_module_fns: dict[CalleeRef, Function] = {}
+    g_antt_names: dict[CalleeRef, str] = {}
+    g_spec_names: dict[CalleeRef, str] = {}
+    g_spec_abbrev: dict[CalleeRef, str] = {}
+    g_spec_bodies: dict[CalleeRef, SpecDecl] = {}
+    g_record_names: dict[tuple[str, str], str] = {}
+    g_record_fields: dict[tuple[str, str], dict[str, str]] = {}
+    tables: dict[str, dict[str, object]] = {}
     for module, mod_decls in sorted(by_module.items()):
-        antt_mod = sanitize(module, set())
+        antt_mod = mods[module]
         lib_mods.append(antt_mod)
-        renderer = _Renderer()
+        quals = frozenset(a for m, a in mods.items() if m != module)
         spec_decls = _topo_spec_decls(
             [d for d in mod_decls if isinstance(d, SpecDecl)]
         )
         fns = _topo_sort([d for d in mod_decls if isinstance(d, Function)])
-        module_fns = {fn.name: fn for fn in fns}
-        spec_bodies = {d.name: d for d in spec_decls}
-        used_names: set[str] = set()
+        used_names: set[str] = set(quals)
         spec_abbrev_names = {
             d.name: sanitize(d.name, used_names) for d in spec_decls
         }
@@ -2813,6 +2876,14 @@ def render_project(
         spec_names = {
             fn.name: sanitize(f"{antt_names[fn.name]}_spec", used_names) for fn in fns
         }
+        for fn in fns:
+            g_module_fns[fn.ref] = fn
+            g_antt_names[fn.ref] = antt_names[fn.name]
+            g_spec_names[fn.ref] = spec_names[fn.name]
+        for d in spec_decls:
+            ref = CalleeRef(module, d.name)
+            g_spec_abbrev[ref] = spec_abbrev_names[d.name]
+            g_spec_bodies[ref] = d
         loop_helpers: dict[str, "LoopHelper | ListLoopHelper"] = {}
         loop_names: dict[str, str] = {}
         loop_spec_names: dict[str, str] = {}
@@ -2825,7 +2896,7 @@ def render_project(
                 continue
             worker = sanitize(f"{antt_names[fn.name]}_rec", used_names)
             worker_spec = sanitize(f"{worker}_spec", used_names)
-            n_sites = len(_self_call_paths(fn.body, fn.name))
+            n_sites = len(_self_call_paths(fn.body, fn.ref))
             sizes = [
                 sanitize(f"{antt_names[fn.name]}_size_{i + 1}", used_names)
                 for i in range(n_sites)
@@ -2880,25 +2951,74 @@ def render_project(
         }
         record_fields: dict[str, dict[str, str]] = {}
         for n, rty in mod_records.items():
-            f_used = {record_names[n]}
+            f_used = {record_names[n], *quals}
             record_fields[n] = {f: sanitize(f, f_used) for f in rty.fields}
+        for n, rty in mod_records.items():
+            g_record_names[(module, n)] = record_names[n]
+            g_record_fields[(module, n)] = record_fields[n]
+        tables[module] = {
+            "antt_mod": antt_mod,
+            "quals": quals,
+            "spec_decls": spec_decls,
+            "fns": fns,
+            "spec_abbrev_names": spec_abbrev_names,
+            "lemma_proof_names": lemma_proof_names,
+            "antt_names": antt_names,
+            "spec_names": spec_names,
+            "loop_names": loop_names,
+            "loop_spec_names": loop_spec_names,
+            "loop_helpers": loop_helpers,
+            "shadow_names": shadow_names,
+            "while_aux_names": while_aux_names,
+            "rec_names": rec_names,
+            "assert_names": assert_names,
+            "record_names": record_names,
+            "record_fields": record_fields,
+            "mod_records": mod_records,
+        }
+
+    # Pass 2 — one `src/<mod>.antt` per python module.
+    for module, mod_decls in sorted(by_module.items()):
+        t = tables[module]
+        antt_mod = t["antt_mod"]  # type: ignore[assignment]
+        quals = t["quals"]  # type: ignore[assignment]
+        spec_decls = t["spec_decls"]  # type: ignore[assignment]
+        fns = t["fns"]  # type: ignore[assignment]
+        spec_abbrev_names = t["spec_abbrev_names"]  # type: ignore[assignment]
+        lemma_proof_names = t["lemma_proof_names"]  # type: ignore[assignment]
+        antt_names = t["antt_names"]  # type: ignore[assignment]
+        spec_names = t["spec_names"]  # type: ignore[assignment]
+        loop_names = t["loop_names"]  # type: ignore[assignment]
+        loop_spec_names = t["loop_spec_names"]  # type: ignore[assignment]
+        loop_helpers = t["loop_helpers"]  # type: ignore[assignment]
+        shadow_names = t["shadow_names"]  # type: ignore[assignment]
+        while_aux_names = t["while_aux_names"]  # type: ignore[assignment]
+        rec_names = t["rec_names"]  # type: ignore[assignment]
+        assert_names = t["assert_names"]  # type: ignore[assignment]
+        record_names = t["record_names"]  # type: ignore[assignment]
+        record_fields = t["record_fields"]  # type: ignore[assignment]
+        mod_records = t["mod_records"]  # type: ignore[assignment]
+        renderer = _Renderer()
         renderer.ctx = _RenderCtx(
             fn_name="",
             param_names={},
             holes=holes,
-            module_fns=module_fns,
-            antt_names=antt_names,
-            spec_names=spec_names,
+            module=module,
+            mods=mods,
+            quals=quals,
+            module_fns=g_module_fns,
+            antt_names=g_antt_names,
+            spec_names=g_spec_names,
             loop_helpers=loop_helpers,
             loop_names=loop_names,
             loop_spec_names=loop_spec_names,
             shadow_names=shadow_names,
             while_aux_names=while_aux_names,
             antt_ref_mods=ref_mods,
-            record_names=record_names,
-            record_fields=record_fields,
-            spec_abbrev_names=spec_abbrev_names,
-            spec_bodies=spec_bodies,
+            record_names=g_record_names,
+            record_fields=g_record_fields,
+            spec_abbrev_names=g_spec_abbrev,
+            spec_bodies=g_spec_bodies,
             solver_mod=solver_mod_qual,
         )
         chunks: list[str] = []
@@ -2915,7 +3035,7 @@ def render_project(
         # apply them. A lemma registers its tactic entry after its own
         # proof renders, so only earlier lemmas are in scope for it.
         for d in spec_decls:
-            s_used = {spec_abbrev_names[d.name], *lemma_proof_names.values()}
+            s_used = {spec_abbrev_names[d.name], *lemma_proof_names.values(), *quals}
             s_params = {p.name: sanitize(p.name, s_used) for p in d.params}
             proof_name = (
                 lemma_proof_names[d.name]
@@ -2940,7 +3060,7 @@ def render_project(
             antt_fn = antt_names[fn.name]
             for h in fn.loops:
                 # helper + spec must precede the function that calls them
-                h_used = {loop_names[h.id], loop_spec_names[h.id]}
+                h_used = {loop_names[h.id], loop_spec_names[h.id], *quals}
                 if isinstance(h, WhileLoopHelper):
                     pres, dec = while_aux_names[h.id]
                     h_used |= {pres, dec}
@@ -2992,7 +3112,7 @@ def render_project(
                         h, loop_names[h.id], loop_spec_names[h.id], h_params
                     )
                 )
-            fn_used = {antt_fn}
+            fn_used = {antt_fn, *quals}
             param_names = {p.name: sanitize(p.name, fn_used) for p in fn.params}
             if fn.recursive:
                 worker, worker_spec, sizes = rec_names[fn.name]
@@ -3022,10 +3142,14 @@ def render_project(
             k == solver_mod_qual or k.startswith("solver.") for k in imports
         ):
             solver_used = True
-        header = [f"-- Generated by PyAnTT from {module}.py — do not edit by hand."]
+        header = [
+            f"-- Generated by PyAnTT from {_module_file(module)} — do not edit by hand."
+        ]
         for mod in sorted(imports):
             names = ", ".join(sorted(imports[mod]))
             header.append(f"from {mod} use {names}")
+        for m in sorted(renderer.ctx.mod_uses):
+            header.append(f"use pyantt.{m}")
         files[f"src/{antt_mod}.antt"] = "\n".join(header) + "\n\n" + "\n".join(chunks)
 
     # Emit the solver-instances module + mount only when a decl actually

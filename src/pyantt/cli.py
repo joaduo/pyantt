@@ -25,21 +25,22 @@ app = typer.Typer(
 
 
 def _report_errors(paths: list[Path]) -> list[Path]:
-    """Validate arguments, expanding directories to their ``*.py`` files."""
-    files: list[Path] = []
+    """Validate arguments — ``.py`` files and directories containing at
+    least one — and return them unchanged (the checked-package root is
+    decided in `verify.collect_functions`)."""
+    out: list[Path] = []
     for p in paths:
         if p.is_dir():
-            found = sorted(p.rglob("*.py"))
-            if not found:
+            if not any(p.rglob("*.py")):
                 raise PyanttError(f"no .py files under {p}")
-            files.extend(found)
         elif p.is_file() and p.suffix == ".py":
-            files.append(p)
+            pass
         elif p.is_file():
             raise PyanttError(f"expected a .py file: {p}")
         else:
             raise PyanttError(f"no such file: {p}")
-    return files
+        out.append(p)
+    return out
 
 
 def _fail(msg: str) -> None:
@@ -178,10 +179,9 @@ def emit(
     """Generate the AnTT project without running the checker."""
     pyfiles = _report_errors(files)
     try:
-        from .frontend import parse_file
         from .verify import collect_functions
 
-        functions = collect_functions([str(f) for f in pyfiles])
+        functions = collect_functions(pyfiles)
         home = resolve_antt_home(antt_home)
         project = emit_project(functions, output, home, holes=holes)
     except PyanttError as e:
@@ -199,29 +199,28 @@ def show(
     """Print the verification IR for contract-annotated functions (debug)."""
     pyfiles = _report_errors(files)
     try:
-        from .frontend import parse_file
         from .ir import SpecDecl
+        from .verify import collect_functions
 
-        for f in pyfiles:
-            for fn in parse_file(f):
-                if isinstance(fn, SpecDecl):
-                    typer.echo(
-                        f"{fn.module}.py:{fn.loc.line if fn.loc else '?'} "
-                        f"@pa.{fn.kind} {fn.name}"
-                    )
-                    typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]}")
-                    if fn.proof is not None:
-                        typer.echo(f"  proof:  {fn.proof.path}#{fn.proof.decl}")
-                    typer.echo(f"  body:   {fn.body}")
-                    continue
-                typer.echo(f"{fn.module}.py:{fn.loc.line if fn.loc else '?'} {fn.name}")
-                typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]} -> {fn.return_ty.value}")
-                typer.echo(f"  requires: {list(fn.requires) or '-'}")
-                typer.echo(f"  ensures:  {list(fn.ensures) or '-'}")
-                typer.echo(f"  loops:    {[h.id for h in fn.loops] or '-'}")
-                if fn.tactics is not None:
-                    typer.echo(f"  tactics:  {fn.tactics}")
-                typer.echo(f"  body:     {fn.body}")
+        for fn in collect_functions(pyfiles):
+            if isinstance(fn, SpecDecl):
+                typer.echo(
+                    f"{fn.module}.py:{fn.loc.line if fn.loc else '?'} "
+                    f"@pa.{fn.kind} {fn.name}"
+                )
+                typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]}")
+                if fn.proof is not None:
+                    typer.echo(f"  proof:  {fn.proof.path}#{fn.proof.decl}")
+                typer.echo(f"  body:   {fn.body}")
+                continue
+            typer.echo(f"{fn.module}.py:{fn.loc.line if fn.loc else '?'} {fn.name}")
+            typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]} -> {fn.return_ty.value}")
+            typer.echo(f"  requires: {list(fn.requires) or '-'}")
+            typer.echo(f"  ensures:  {list(fn.ensures) or '-'}")
+            typer.echo(f"  loops:    {[h.id for h in fn.loops] or '-'}")
+            if fn.tactics is not None:
+                typer.echo(f"  tactics:  {fn.tactics}")
+            typer.echo(f"  body:     {fn.body}")
     except PyanttError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(code=2)

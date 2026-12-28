@@ -44,13 +44,25 @@ lowers contract-annotated functions to a small verification IR, renders
   left-to-right into `ite` chains reproducing Python's strict-comparison
   order (so NaN asymmetry matches). Constant arguments fold at compile
   time; int/float mixing follows the usual promotion rules.
-- Calls to other `@pa.contract` functions **in the same module** —
-  `g(a, b + 1)`, nested `g(h(x))`, in conditions and ternaries. The
-  callee's signature fixes the arity and sorts; the caller's spec
-  discharges each callee `requires` clause (instantiated at the call
-  arguments) as a subgoal and takes the callee's `ensures` as facts about
-  the call term. Forward references are fine — definitions may come in
-  any order.
+- Calls to other `@pa.contract` functions in the **checked package** —
+  `g(a, b + 1)` in the same module, `helper.g(x)` after `import helper`,
+  `g(x)` after `from helper import g`, `sub.mod.g(x)` across
+  subpackages (relative `from .`/`from ..` imports included), nested
+  `g(h(x))`, in conditions and ternaries. The callee's signature fixes
+  the arity and sorts; the caller's spec discharges each callee
+  `requires` clause (instantiated at the call arguments) as a subgoal
+  and takes the callee's `ensures` as facts about the call term.
+  Forward references are fine — definitions may come in any order, and
+  in any module of the package (`pyantt check pkg/` checks a whole
+  directory; file arguments contribute their parent directory as the
+  checked root, so `check pkg/app.py` still sees `pkg/`'s modules).
+  The same import machinery covers record classes and `@pa.spec`
+  names — `from core import Point` in an annotation or
+  `requires=specs.nonneg(pa.var.x)` resolve across modules. Imports
+  that don't resolve inside the checked root are only rejected when a
+  body or contract *uses* the bound name (`import os` alone is fine);
+  `from m import *`, calling a module object, calls to non-contract
+  functions, and circular imports are rejected.
 - Expressions: int arithmetic `+ - * // % **`, unary `-`/`+`, comparisons
   `< <= > >= == !=` (including chained `a < b < c`), `and`/`or`/`not` on
   bools, `&`/`|` on bools, ternary `x if c else y`, int literals used as
@@ -229,8 +241,9 @@ v = pa.var  # optional alias, module level, before the def
   `pa.var.result` is *not* in scope inside a spec body — the value under
   test must be an explicit parameter (v1). `name=` renames the emitted
   proposition. Specs may call other specs (dag only — recursion/cycles
-  are rejected), and may be defined after their use sites.
-  Cross-module spec applications are rejected.
+  are rejected), and may be defined after their use sites. Specs apply
+  across modules the same way functions do — `from specs import nonneg`
+  or `specs.nonneg(…)` after `import specs`.
 - **Lemmas — `@pa.lemma`**: a `@pa.spec` whose statement is also proven:
   the backend emits the abbrev plus a `pub <name>_proof` decl discharged
   by the default cascade, and registers that proof as an *always-on*
@@ -443,10 +456,11 @@ Unannotated `while` loops (they need `invariants=`/`measure=` — see
 above), `break`/`continue`/`return`/`else`/nesting/`assert`/contract
 calls inside a `while` body, mutual recursion (a call cycle of length
 ≥ 2 — self-recursion verifies via `decreases=`), calls to anything but a
-same-module contract function or `@pa.spec`/`@pa.lemma` name —
-builtins other than `len`/`abs`/`min`/`max`, uncontracted `def`s,
-`obj.m()`, cross-module
-names — keyword or `*args` call arguments, mutation of parameters,
+contract function or `@pa.spec`/`@pa.lemma` name in the checked package
+— builtins other than `len`/`abs`/`min`/`max`, uncontracted `def`s,
+`obj.m()`, module objects, names imported from outside the checked
+root, `from m import *`, circular imports —
+keyword or `*args` call arguments, mutation of parameters,
 attribute access other than `NamedTuple`/`@dataclass(frozen=True)`
 fields, non-literal or negative or out-of-range tuple
 subscripts, body-level list subscripts `xs[i]` (a proposition — use

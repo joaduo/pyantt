@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import backend
 from .errors import PyanttError
-from .frontend import parse_file
+from .frontend import parse_package
 from .ir import Function, SpecDecl
 
 
@@ -87,10 +87,35 @@ class VerifyResult:
 
 
 def collect_functions(paths: list[str | Path]) -> list[Function | SpecDecl]:
-    functions: list[Function | SpecDecl] = []
-    for p in paths:
-        functions.extend(parse_file(p))
-    return functions
+    """Parse `paths` — files and/or directories — as one checked package.
+
+    A directory argument is the package root (all `*.py` under it);
+    a file argument contributes its parent as the root. Every argument
+    must agree on one root — files from different directories cannot be
+    checked together.
+    """
+    files: list[Path] = []
+    roots: list[Path] = []
+    for p in map(Path, paths):
+        if p.is_dir():
+            files += sorted(p.rglob("*.py"))
+            roots.append(p.resolve())
+        else:
+            files.append(p)
+            roots.append(p.parent.resolve())
+    if not files:
+        return []
+    root = roots[0]
+    for other in roots[1:]:
+        if other != root:
+            raise PyanttError(
+                "inputs must share one checked root — got files from "
+                f"both `{root}` and `{other}` (pass a package directory, "
+                "or files from a single directory)"
+            )
+    seen: set[Path] = set()
+    files = [f for f in files if not (f.resolve() in seen or seen.add(f.resolve()))]
+    return parse_package(root, files)
 
 
 def emit_project(

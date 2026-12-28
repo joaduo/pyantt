@@ -1,36 +1,202 @@
-"""Python frontend: parse source, find @pyantt.contract functions, extract
-signatures, contracts and bodies — all from the AST. The analyzed module is
-never imported or executed.
+"""Python frontend: parse a checked package's modules, find
+@pyantt.contract functions, extract signatures, contracts and bodies —
+all from the AST. The analyzed module is never imported or executed.
+
+The checked unit is a *package*: one root directory, indexed as python
+modules (`core` → `core.py`, `sub.x` → `sub/x.py`, `sub` →
+`sub/__init__.py`). `parse_package` parses the entry modules plus
+everything their `import`/`from` statements reach, in dependency order,
+and rejects circular imports (mutual recursion is Stage E10).
 """
 
 from __future__ import annotations
 
 import ast
+import dataclasses
 from pathlib import Path
+from typing import Iterable
 
 from .body import BodyCompiler
 from .contracts import ContractContext, annotation_ty, translate_contract, _translate
 from .errors import Loc, PyanttError
-from .ir import AnttRef, Expr, Function, Param, Signature, Sort, SpecDecl, Ty
+from .imports import Import, ModuleIndex, scan_imports
+from .ir import (
+    AnttRef,
+    CalleeRef,
+    Expr,
+    Function,
+    Param,
+    Signature,
+    Sort,
+    SpecDecl,
+    Ty,
+)
+
+
+@dataclasses.dataclass
+class _Unit:
+    """One parsed module of the checked package."""
+
+    name: str  # dotted module name relative to the root
+    path: Path
+    bindings: dict[str, Import]  # top-level import bindings
+    records: dict[str, "Ty | str"]  # record classes -> Ty or rejection
+    sigs: dict[str, Signature]  # @pyantt.contract functions by python name
+    spec_sigs: dict[str, tuple[Param, ...]]  # @pa.spec/@pa.lemma by emitted name
+    defs: set[str]  # all top-level def/class/assigned names (diagnostics)
+    decls: list[Function | SpecDecl] = dataclasses.field(default_factory=list)
+
+
+class _Package:
+    """The checked package: the modules under one root, parsed on demand.
+
+    `load(name)` parses `name` — AST, import bindings, dependency
+    modules, signatures, then decls — memoized in `units`; a `name`
+    already on `stack` is a circular import, which is rejected (Python
+    allows it; PyAnTT's signatures-first pipeline doesn't)."""
+
+    def __init__(self, root: Path):
+        self.index = ModuleIndex(root)
+        self.units: dict[str, _Unit] = {}
+        self.stack: list[str] = []
+
+    def load(self, name: str) -> _Unit:
+        unit = self.units.get(name)
+        if unit is not None:
+            return unit
+        if name in self.stack:
+            cycle = " -> ".join([*self.stack[self.stack.index(name):], name])
+            raise PyanttError(f"circular import: {cycle}")
+        path = self.index.files.get(name)
+        if path is None:
+            raise PyanttError(f"module `{name}` has no file in the checked root")
+        source = path.read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError as e:
+            raise PyanttError(
+                f"cannot parse {path.name}: {e}", Loc(e.lineno or 0, e.offset or 0)
+            ) from e
+        bindings, deps = scan_imports(tree, self.index.package_of(name), self.index)
+        self.stack.append(name)
+        try:
+            for dep in sorted(deps):
+                if dep != name:  # `from . import x` inside `x`'s own __init__
+                    self.load(dep)
+            unit = _build_unit(name, path, tree, bindings, self)
+        finally:
+            self.stack.pop()
+        self.units[name] = unit
+        return unit
+
+    def resolve_symbol(self, mod: str, attr: str, _seen: tuple = ()):
+        """Classify `attr` of module `mod` -> ``(kind, payload)``:
+
+        - ``"fn"``         → ``(CalleeRef, Signature)`` — a contract call
+        - ``"spec"``       → ``(CalleeRef, params)`` — a spec application
+        - ``"record"``     → ``Ty`` — a record constructor / annotation
+        - ``"badrecord"``  → ``str`` rejection message
+        - ``"module"``     → dotted name — `attr` is a submodule
+        - ``"noncontract"``→ a def/class that isn't verifiable
+        - ``"outside"``    → written module — `attr` re-exports an
+          import from outside the checked root
+        - ``"unknown"``    → `mod` has no such name
+
+        `mod` is a file module or a package (`""` is the root package,
+        whose symbols live in `__init__.py`); packages prefer symbols
+        over submodules, matching `from pkg import x`. `attr` may also
+        be a name `mod` itself imported (`deep.Point` where `deep` did
+        `from core import Point`) — symbol bindings are chased."""
+        if (mod, attr) in _seen:
+            # chasing re-export bindings looped back (`from . import x`
+            # binding x, or a symbol cycle) — nothing definable here
+            return "unknown", None
+        file_mod = mod or "__init__"
+        if file_mod in self.index.files:
+            unit = self.load(file_mod)
+            sig = unit.sigs.get(attr)
+            if sig is not None:
+                return "fn", (CalleeRef(file_mod, attr), sig)
+            params = unit.spec_sigs.get(attr)
+            if params is not None:
+                return "spec", (CalleeRef(file_mod, attr), params)
+            rec = unit.records.get(attr)
+            if rec is not None:
+                return ("record", rec) if isinstance(rec, Ty) else ("badrecord", rec)
+            if attr in unit.defs:
+                return "noncontract", None
+            b = unit.bindings.get(attr)
+            if b is not None:
+                if b.kind == "symbol":
+                    return self.resolve_symbol(
+                        b.module, b.attr, (*_seen, (mod, attr))
+                    )
+                if b.kind == "module":
+                    return "module", b.module
+                return "outside", b.module
+        cand = f"{mod}.{attr}" if mod else attr
+        if cand in self.index.files or self.index.is_package(cand):
+            return "module", cand
+        return "unknown", None
+
+
+def parse_package(root: str | Path, entries: Iterable[Path]) -> list[Function | SpecDecl]:
+    """Parse `entries` — files inside the package rooted at `root` —
+    plus every module they import, in dependency order."""
+    pkg = _Package(Path(root).resolve())
+    for p in entries:
+        p = Path(p).resolve()
+        try:
+            name = pkg.index.module_name(p)
+        except ValueError:
+            raise PyanttError(
+                f"`{p}` is not under the checked root `{pkg.index.root}`"
+            )
+        if name not in pkg.index.files:
+            raise PyanttError(f"`{p}` is not a checkable module")
+        pkg.load(name)
+    decls = [d for u in pkg.units.values() for d in u.decls]
+    _check_call_cycles([d for d in decls if isinstance(d, Function)])
+    _check_spec_cycles([d for d in decls if isinstance(d, SpecDecl)])
+    return decls
 
 
 def parse_file(path: str | Path) -> list[Function | SpecDecl]:
     """Parse one Python file and return its contract-annotated functions
-    and `@pa.spec`/`@pa.lemma` declarations (module order preserved)."""
+    and `@pa.spec`/`@pa.lemma` declarations — plus every in-package
+    module its imports reach."""
     path = Path(path)
-    source = path.read_text(encoding="utf-8")
-    try:
-        tree = ast.parse(source, filename=str(path))
-    except SyntaxError as e:
-        raise PyanttError(f"cannot parse {path.name}: {e}", Loc(e.lineno or 0, e.offset or 0)) from e
+    return parse_package(path.parent, [path])
 
-    module_name = path.stem
+
+def _build_unit(
+    name: str, path: Path, tree: ast.Module, bindings: dict[str, Import], pkg: _Package
+) -> _Unit:
+    """The old `parse_file` body: signatures first, decls in source
+    order — against `bindings`/`pkg` instead of a bare file."""
     module_aliases, contract_names, spec_names, lemma_names, tactics_names = _pyantt_names(tree)
-    imported = _imported_names(tree)
     # Record classes (`NamedTuple` / `@dataclass(frozen=True)`): usable
     # names map to `Ty`s, unusable ones to rejection messages.
-    records = _record_types(tree)
-    usable = {n: t for n, t in records.items() if isinstance(t, Ty)}
+    records = _record_types(tree, name, bindings, pkg)
+    defs: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    defs.add(t.id)
+
+    unit = _Unit(
+        name=name,
+        path=path,
+        bindings=bindings,
+        records=records,
+        sigs={},
+        spec_sigs={},
+        defs=defs,
+    )
 
     top_level_ids = {id(n) for n in tree.body}
     for node in ast.walk(tree):
@@ -62,16 +228,14 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
 
     # Signature pass: name + param/return types of every @pyantt.contract
     # function, so calls can be compiled regardless of definition order.
-    sigs: dict[str, Signature] = {}
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if _contract_decorator(node, module_aliases, contract_names) is not None:
-            sigs[node.name] = _extract_signature(node, records)
+            unit.sigs[node.name] = _extract_signature(node, records, bindings, pkg)
 
     # Spec signature pass: emitted name -> params, so `name(args)` calls
     # in contracts/specs resolve regardless of definition order.
-    spec_sigs: dict[str, tuple[Param, ...]] = {}
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -80,17 +244,16 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
             continue
         kind, deco = sd
         emitted, _ = _spec_kwargs(deco, kind, node.name)
-        if emitted in spec_sigs:
+        if emitted in unit.spec_sigs:
             raise PyanttError(
                 f"duplicate @pa.spec/@pa.lemma name `{emitted}`",
                 Loc.from_node(node),
             )
-        spec_sigs[emitted] = _spec_signature(node, kind, records)
+        unit.spec_sigs[emitted] = _spec_signature(node, kind, records, bindings, pkg)
 
     # Ordered pass over module level: `v = pa.var` aliases accumulate and
     # must precede the functions that use them.
     var_aliases: set[str] = set()
-    decls: list[Function | SpecDecl] = []
     for node in tree.body:
         alias = _var_alias(node, module_aliases)
         if alias is not None:
@@ -105,33 +268,30 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
             continue
         deco = _contract_decorator(node, module_aliases, contract_names)
         if deco is not None:
-            decls.append(
+            unit.decls.append(
                 _extract_function(
-                    node, deco, module_name, module_aliases, frozenset(var_aliases),
-                    sigs, spec_sigs, imported, tactics_names, path.parent,
-                    records, usable,
+                    node, deco, module_aliases, frozenset(var_aliases),
+                    tactics_names, unit, pkg,
                 )
             )
             continue
         sd = _spec_decorator(node, module_aliases, spec_names, lemma_names)
         if sd is not None:
             kind, sdeco = sd
-            decls.append(
+            unit.decls.append(
                 _extract_spec_decl(
-                    node, kind, sdeco, module_name, module_aliases,
-                    frozenset(var_aliases), spec_sigs, imported, path.parent,
-                    records, usable,
+                    node, kind, sdeco, module_aliases,
+                    frozenset(var_aliases), unit, pkg,
                 )
             )
-    functions = [d for d in decls if isinstance(d, Function)]
-    _check_call_cycles(functions)
-    _check_spec_cycles([d for d in decls if isinstance(d, SpecDecl)])
-    return decls
+    return unit
 
 
 def _extract_signature(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     records: "dict[str, Ty | str]",
+    bindings: dict[str, Import],
+    pkg: _Package,
 ) -> Signature:
     """Name + parameter/return types only — no contracts, no body."""
     loc = Loc.from_node(node)
@@ -139,41 +299,50 @@ def _extract_signature(
     params = tuple(
         Param(
             arg.arg,
-            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records),
+            annotation_ty(
+                arg.annotation, f"parameter `{arg.arg}`",
+                Loc.from_node(arg), records, bindings, pkg,
+            ),
             Loc.from_node(arg),
         )
         for arg in positional
     )
-    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc, records)
+    return_ty = annotation_ty(
+        node.returns, f"return type of `{node.name}`", loc, records, bindings, pkg
+    )
     return Signature(params, return_ty)
 
 
-def _call_names(e: Expr, out: set[str]) -> None:
+def _call_names(e: Expr, out: set[CalleeRef]) -> None:
     if e.kind == "call":
-        out.add(str(e.value))
+        out.add(e.value)
     for c in e.children:
         _call_names(c, out)
 
 
 def _check_call_cycles(functions: list[Function]) -> None:
-    """Reject call-graph cycles of length >= 2 (self-loops are the
-    `decreases`-measured recursion this stage supports)."""
-    graph = {fn.name: fn.calls for fn in functions}
-    locs = {fn.name: fn.loc for fn in functions}
-    color: dict[str, int] = {}  # 1 = on stack, 2 = done
-    stack: list[str] = []
+    """Reject call-graph cycles of length >= 2 across the whole checked
+    package (self-loops are the `decreases`-measured recursion this stage
+    supports)."""
+    graph = {fn.ref: fn.calls for fn in functions}
+    locs = {fn.ref: fn.loc for fn in functions}
+    color: dict[CalleeRef, int] = {}  # 1 = on stack, 2 = done
+    stack: list[CalleeRef] = []
 
-    def dfs(n: str) -> None:
+    def dfs(n: CalleeRef) -> None:
         color[n] = 1
         stack.append(n)
         for m in graph.get(n, ()):
             if m == n:
                 continue  # self-recursion is allowed (carries `decreases`)
+            if m not in graph:
+                continue  # callee is verifiable, so it is in `functions`
             c = color.get(m, 0)
             if c == 1:
                 i = stack.index(m)
                 raise PyanttError(
-                    "mutual recursion is not supported: " + " -> ".join([*stack[i:], m]),
+                    "mutual recursion is not supported: "
+                    + " -> ".join([*(str(s) for s in stack[i:]), str(m)]),
                     locs.get(m),
                 )
             if c == 0:
@@ -182,8 +351,8 @@ def _check_call_cycles(functions: list[Function]) -> None:
         color[n] = 2
 
     for fn in functions:
-        if color.get(fn.name, 0) == 0:
-            dfs(fn.name)
+        if color.get(fn.ref, 0) == 0:
+            dfs(fn.ref)
 
 
 def _var_alias(node: ast.stmt, module_aliases: frozenset[str]) -> str | None:
@@ -313,11 +482,14 @@ def _collect_fields(
     node: ast.ClassDef,
     what: str,
     records: "dict[str, Ty | str]",
+    bindings: dict[str, Import],
+    pkg: _Package,
+    module_name: str,
 ) -> "Ty | str":
     """`name: T` field annotations of a record class -> its `Ty`, or a
     rejection message when the class shape is out of scope (field
     defaults, `InitVar`). Field types may name records defined earlier
-    in the file."""
+    in the file or imported from sibling modules."""
     fields: list[str] = []
     tys: list[Ty] = []
     for st in node.body:
@@ -340,7 +512,7 @@ def _collect_fields(
             tys.append(
                 annotation_ty(
                     ann, f"field `{node.name}.{fname}`",
-                    Loc.from_node(ann), records,
+                    Loc.from_node(ann), records, bindings, pkg,
                 )
             )
             fields.append(fname)
@@ -363,12 +535,15 @@ def _collect_fields(
                 f"NamedTuple `{node.name}` has fewer than 2 fields — "
                 "1-tuples are not supported"
             )
-        return Ty.namedtuple(node.name, tuple(fields), *tys)
-    return Ty.record(node.name, tuple(fields), *tys)
+        return Ty.namedtuple(node.name, tuple(fields), *tys, module=module_name)
+    return Ty.record(node.name, tuple(fields), *tys, module=module_name)
 
 
 def _record_types(
     tree: ast.Module,
+    module_name: str,
+    bindings: dict[str, Import],
+    pkg: _Package,
 ) -> "dict[str, Ty | str]":
     """Module-level record classes -> their `Ty`s (or rejection messages).
 
@@ -397,7 +572,9 @@ def _record_types(
                     "keywords are not supported"
                 )
             else:
-                out[node.name] = _collect_fields(node, "NamedTuple", out)
+                out[node.name] = _collect_fields(
+                    node, "NamedTuple", out, bindings, pkg, module_name
+                )
             continue
         # a @dataclass-decorated class
         if not isinstance(dc, ast.Call):
@@ -436,26 +613,10 @@ def _record_types(
                 "records must be immutable (mutation is out of scope)"
             )
         else:
-            out[node.name] = _collect_fields(node, "dataclass", out)
+            out[node.name] = _collect_fields(
+                node, "dataclass", out, bindings, pkg, module_name
+            )
     return out
-
-
-def _imported_names(tree: ast.Module) -> frozenset[str]:
-    """Names bound by non-pyantt `import`/`from … import …` — a contract
-    call on one of these is a cross-module spec application."""
-    out: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "pyantt" or alias.name.startswith("pyantt."):
-                    continue
-                out.add(alias.asname or alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "pyantt":
-                continue
-            for alias in node.names:
-                out.add(alias.asname or alias.name)
-    return frozenset(out)
 
 
 def _spec_decorator(
@@ -532,13 +693,18 @@ def _spec_signature(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     kind: str,
     records: "dict[str, Ty | str]",
+    bindings: dict[str, Import],
+    pkg: _Package,
 ) -> tuple[Param, ...]:
     """Parameter list of a spec/lemma — signature only, no body."""
     positional = list(node.args.posonlyargs) + list(node.args.args)
     return tuple(
         Param(
             arg.arg,
-            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records),
+            annotation_ty(
+                arg.annotation, f"parameter `{arg.arg}`",
+                Loc.from_node(arg), records, bindings, pkg,
+            ),
             Loc.from_node(arg),
         )
         for arg in positional
@@ -549,14 +715,10 @@ def _extract_spec_decl(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     kind: str,
     deco: ast.expr,
-    module_name: str,
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
-    spec_sigs: dict[str, tuple[Param, ...]],
-    imported: frozenset[str],
-    base_dir: Path,
-    records: "dict[str, Ty | str]",
-    usable: dict[str, Ty],
+    unit: _Unit,
+    pkg: _Package,
 ) -> SpecDecl:
     """`@pa.spec`/`@pa.lemma` -> a SpecDecl: `return <prop>` parsed with
     the contract grammar."""
@@ -588,7 +750,10 @@ def _extract_spec_decl(
                 "parameter name `result` is reserved (it is `pa.var.result` in contracts)",
                 Loc.from_node(arg),
             )
-        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records)
+        ty = annotation_ty(
+            arg.annotation, f"parameter `{arg.arg}`",
+            Loc.from_node(arg), unit.records, unit.bindings, pkg,
+        )
         params[arg.arg] = ty
         param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
 
@@ -617,8 +782,9 @@ def _extract_spec_decl(
             Loc.from_node(node),
         )
     ctx = ContractContext(
-        params, Ty.BOOL, module_aliases, var_aliases, False, base_dir,
-        specs=spec_sigs, imported=imported, in_spec=True, records=records,
+        params, Ty.BOOL, module_aliases, var_aliases, False, unit.path.parent,
+        specs=unit.spec_sigs, imports=unit.bindings, in_spec=True,
+        records=unit.records, module=unit.name, pkg=pkg,
     )
     body_ir = translate_contract(stmts[0].value, ctx)
 
@@ -631,9 +797,9 @@ def _extract_spec_decl(
                 "in an .antt file that proves the lemma",
                 Loc.from_node(deco),
             )
-        proof_ref = AnttRef(str((base_dir / path_s).resolve()), decl_s)
+        proof_ref = AnttRef(str((unit.path.parent / path_s).resolve()), decl_s)
 
-    deps: set[str] = set()
+    deps: set[CalleeRef] = set()
     _specref_names(body_ir, deps)
     return SpecDecl(
         name=emitted,
@@ -641,16 +807,16 @@ def _extract_spec_decl(
         params=tuple(param_list),
         body=body_ir,
         proof=proof_ref,
-        deps=tuple(sorted(deps)),
+        deps=tuple(sorted(deps, key=str)),
         loc=loc,
-        module=module_name,
-        records=usable,
+        module=unit.name,
+        records={n: t for n, t in unit.records.items() if isinstance(t, Ty)},
     )
 
 
-def _specref_names(e: Expr, out: set[str]) -> None:
+def _specref_names(e: Expr, out: set[CalleeRef]) -> None:
     if e.kind == "specref":
-        out.add(str(e.value))
+        out.add(e.value)
     for c in e.children:
         _specref_names(c, out)
 
@@ -658,33 +824,36 @@ def _specref_names(e: Expr, out: set[str]) -> None:
 def _check_spec_cycles(decls: list[SpecDecl]) -> None:
     """Spec applications form a dag — a spec may call another spec but
     never itself, directly or transitively (an `abbrev` cannot be
-    recursive)."""
-    graph = {d.name: d.deps for d in decls}
-    locs = {d.name: d.loc for d in decls}
-    color: dict[str, int] = {}
-    stack: list[str] = []
+    recursive). Across modules the same rule holds."""
+    graph = {(d.module, d.name): d.deps for d in decls}
+    locs = {(d.module, d.name): d.loc for d in decls}
+    color: dict[tuple[str, str], int] = {}
+    stack: list[tuple[str, str]] = []
 
-    def dfs(n: str) -> None:
+    def dfs(n: tuple[str, str]) -> None:
         color[n] = 1
         stack.append(n)
         for m in graph.get(n, ()):
-            if m not in graph:
-                continue  # application of a non-spec name can't happen (frontend rejects)
-            if m == n or color.get(m) == 1:
-                i = stack.index(m) if m in stack else len(stack)
+            key = (m.module, m.name)
+            if key not in graph:
+                continue  # the frontend rejects applications of non-specs
+            if key == n or color.get(key) == 1:
+                i = stack.index(key) if key in stack else len(stack)
                 raise PyanttError(
                     "recursive @pa.spec/@pa.lemma applications are not supported: "
-                    + " -> ".join([*stack[i:], m]),
-                    locs.get(m),
+                    + " -> ".join(
+                        [*(f"{m}.{n}" for m, n in stack[i:]), str(m)]
+                    ),
+                    locs.get(key),
                 )
-            if color.get(m, 0) == 0:
-                dfs(m)
+            if color.get(key, 0) == 0:
+                dfs(key)
         stack.pop()
         color[n] = 2
 
     for d in decls:
-        if color.get(d.name, 0) == 0:
-            dfs(d.name)
+        if color.get((d.module, d.name), 0) == 0:
+            dfs((d.module, d.name))
 
 
 def _is_contract_ref(node: ast.expr, module_aliases: frozenset[str], contract_names: frozenset[str]) -> bool:
@@ -719,16 +888,11 @@ def _contract_decorator(
 def _extract_function(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     deco: ast.Call,
-    module_name: str,
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
-    symbols: dict[str, Signature],
-    spec_sigs: dict[str, tuple[Param, ...]],
-    imported: frozenset[str],
     tactics_names: frozenset[str],
-    base_dir: Path,
-    records: "dict[str, Ty | str]",
-    usable: dict[str, Ty],
+    unit: _Unit,
+    pkg: _Package,
 ) -> Function:
     loc = Loc.from_node(node)
     if isinstance(node, ast.AsyncFunctionDef):
@@ -756,11 +920,17 @@ def _extract_function(
                 "parameter name `result` is reserved (it is `pa.var.result` in contracts)",
                 Loc.from_node(arg),
             )
-        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records)
+        ty = annotation_ty(
+            arg.annotation, f"parameter `{arg.arg}`",
+            Loc.from_node(arg), unit.records, unit.bindings, pkg,
+        )
         params[arg.arg] = ty
         param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
 
-    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc, records)
+    return_ty = annotation_ty(
+        node.returns, f"return type of `{node.name}`",
+        loc, unit.records, unit.bindings, pkg,
+    )
 
     requires_asts, ensures_asts, decreases_ast, tactics, invariant_items, measure_ast = (
         _contract_args(deco, module_aliases, tactics_names, loc)
@@ -772,8 +942,9 @@ def _extract_function(
         # measure over the parameters), not a clause — `in_requires=True`
         # rejects `pa.var.result`.
         ctx = ContractContext(
-            params, return_ty, module_aliases, var_aliases, True, base_dir,
-            specs=spec_sigs, imported=imported, records=records,
+            params, return_ty, module_aliases, var_aliases, True, unit.path.parent,
+            specs=unit.spec_sigs, imports=unit.bindings, records=unit.records,
+            module=unit.name, pkg=pkg,
         )
         decreases_ir = _translate(decreases_ast, ctx)
         if decreases_ir.sort is not Sort.INT:
@@ -822,18 +993,21 @@ def _extract_function(
         p.ty is Ty.INT for p in param_list
     )
     body_compiler = BodyCompiler(
-        params, return_ty, symbols=symbols, self_name=node.name,
+        params, return_ty, symbols=unit.sigs, self_name=node.name,
         allow_recursion=allow_recursion,
         while_specs=while_specs,
         contract_kwargs={
             "module_aliases": module_aliases,
             "var_aliases": var_aliases,
-            "base_dir": base_dir,
-            "specs": spec_sigs,
-            "imported": imported,
-            "records": records,
+            "base_dir": unit.path.parent,
+            "specs": unit.spec_sigs,
+            "records": unit.records,
         },
-        records=records,
+        records=unit.records,
+        imports=unit.bindings,
+        module=unit.name,
+        defs=unit.defs,
+        pkg=pkg,
     )
     body = body_compiler.compile(node.body)
     if body_compiler.while_index < len(while_specs):
@@ -846,14 +1020,15 @@ def _extract_function(
 
     requires_ir = _translate_clauses(
         requires_asts, params, return_ty, module_aliases, var_aliases,
-        base_dir, spec_sigs, imported, records, in_requires=True,
+        unit, pkg, in_requires=True,
     )
     ensures_ir = _translate_clauses(
         ensures_asts, params, return_ty, module_aliases, var_aliases,
-        base_dir, spec_sigs, imported, records, in_requires=False,
+        unit, pkg, in_requires=False,
     )
 
-    calls: set[str] = set()
+    self_ref = CalleeRef(unit.name, node.name)
+    calls: set[CalleeRef] = set()
     _call_names(body, calls)
     for cond, path in body_compiler.asserts:
         _call_names(cond, calls)
@@ -861,20 +1036,20 @@ def _extract_function(
             _call_names(test, calls)
     for helper in body_compiler.loop_helpers:
         for delta in getattr(helper, "deltas", ()):
-            delta_calls: set[str] = set()
+            delta_calls: set[CalleeRef] = set()
             _call_names(delta, delta_calls)
-            if node.name in delta_calls:
+            if self_ref in delta_calls:
                 raise PyanttError(
                     "recursive calls inside `for` loop bodies are not supported "
                     "(the loop helper is emitted before the function)",
                     helper.loc,
                 )
             calls |= delta_calls
-    if node.name in calls and decreases_ir is None:
+    if self_ref in calls and decreases_ir is None:
         # auto-default: the first `int` parameter is the measure
         first_int = next(p for p in param_list if p.ty is Ty.INT)
         decreases_ir = Expr.var(first_int.name, Ty.INT, loc=first_int.loc)
-    if tactics is not None and node.name in calls:
+    if tactics is not None and self_ref in calls:
         raise PyanttError(
             "`tactics=` is not supported on recursive functions — the "
             "generated induction hypotheses must stay in the tactic list",
@@ -887,14 +1062,14 @@ def _extract_function(
         body=body,
         requires=requires_ir,
         ensures=ensures_ir,
-        calls=tuple(sorted(calls)),
+        calls=tuple(sorted(calls, key=str)),
         loops=tuple(body_compiler.loop_helpers),
         decreases=decreases_ir,
         asserts=tuple(body_compiler.asserts),
         tactics=tactics,
         loc=loc,
-        module=module_name,
-        records=usable,
+        module=unit.name,
+        records={n: t for n, t in unit.records.items() if isinstance(t, Ty)},
     )
 
 
@@ -904,10 +1079,8 @@ def _translate_clauses(
     return_ty: Ty,
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
-    base_dir: Path,
-    spec_sigs: dict[str, tuple[Param, ...]],
-    imported: frozenset[str],
-    records: "dict[str, Ty | str]",
+    unit: _Unit,
+    pkg: _Package,
     *,
     in_requires: bool,
 ) -> tuple[Expr, ...]:
@@ -915,8 +1088,10 @@ def _translate_clauses(
     out = []
     for expr in asts:
         ctx = ContractContext(
-            params, return_ty, module_aliases, var_aliases, in_requires, base_dir,
-            specs=spec_sigs, imported=imported, records=records,
+            params, return_ty, module_aliases, var_aliases, in_requires,
+            unit.path.parent,
+            specs=unit.spec_sigs, imports=unit.bindings, records=unit.records,
+            module=unit.name, pkg=pkg,
         )
         clause = translate_contract(expr, ctx)
         if clause.kind == "pconst" and clause.value:

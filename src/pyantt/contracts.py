@@ -26,7 +26,17 @@ import ast
 from pathlib import Path
 
 from .errors import Loc, PyanttError
-from .ir import AnttRef, Expr, Sort, Ty, dead_expr, promote_int_literal, tys_compatible
+from .imports import Import
+from .ir import (
+    AnttRef,
+    CalleeRef,
+    Expr,
+    Sort,
+    Ty,
+    dead_expr,
+    promote_int_literal,
+    tys_compatible,
+)
 
 INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
 FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
@@ -43,6 +53,8 @@ def annotation_ty(
     what: str,
     loc: Loc,
     records: "dict[str, Ty | str] | None" = None,
+    imports: "dict[str, Import] | None" = None,
+    pkg=None,
 ) -> Ty:
     """Parse a parameter/return/variable annotation into a `Ty`.
 
@@ -50,7 +62,9 @@ def annotation_ty(
     `T | None` and user record classes are supported; `None`, bare unions
     and `tuple[…, …]` ellipses are rejected. `records` maps a recognized
     record class name to its `Ty` — or to a rejection message, raised
-    when the unusable class is named in an annotation.
+    when the unusable class is named in an annotation. `imports`/`pkg`
+    resolve imported names (``from m import Account``) and module-
+    qualified annotations (``m.Account``) inside the checked package.
     """
     if node is None:
         raise PyanttError(
@@ -59,6 +73,8 @@ def annotation_ty(
         )
     if records is None:
         records = {}
+    if imports is None:
+        imports = {}
     if isinstance(node, ast.Name):
         ty = {"int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT}.get(node.id)
         if ty is not None:
@@ -68,6 +84,9 @@ def annotation_ty(
             if isinstance(rec, str):
                 raise PyanttError(rec, loc)
             return rec
+        binding = imports.get(node.id)
+        if binding is not None:
+            return _imported_ty(binding, node.id, what, loc, pkg)
         if node.id in ("list", "List"):
             raise PyanttError(
                 f"bare `list` for {what} needs an element type — write `list[T]`",
@@ -77,6 +96,17 @@ def annotation_ty(
             f"unsupported type `{node.id}` for {what}: only {_ANNOTATION_WHAT} are supported",
             loc,
         )
+    if isinstance(node, ast.Attribute) and pkg is not None:
+        qualified = pkg.index.module_expr(node, imports)
+        if qualified is not None:
+            raise PyanttError(
+                f"module `{qualified}` is not a type — annotate "
+                f"{what} with a class, not a module",
+                loc,
+            )
+        mod = pkg.index.module_expr(node.value, imports)
+        if mod is not None:
+            return _module_ty(mod, node.attr, what, loc, pkg)
     if isinstance(node, ast.Constant):
         if isinstance(node.value, str):
             ty = {"int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT}.get(node.value)
@@ -87,6 +117,9 @@ def annotation_ty(
                 if isinstance(rec, str):
                     raise PyanttError(rec, loc)
                 return rec
+            binding = imports.get(node.value)
+            if binding is not None:
+                return _imported_ty(binding, node.value, what, loc, pkg)
             raise PyanttError(
                 f"unsupported type `{node.value}` for {what}: only {_ANNOTATION_WHAT} are supported",
                 loc,
@@ -105,7 +138,9 @@ def annotation_ty(
             )
             if len(list_elts) != 1:
                 raise PyanttError("`list` takes exactly one type argument", loc)
-            return Ty.list(annotation_ty(list_elts[0], what, loc, records))
+            return Ty.list(
+                annotation_ty(list_elts[0], what, loc, records, imports, pkg)
+            )
         if not isinstance(base, ast.Name) or base.id not in ("tuple", "Optional", "Tuple"):
             raise PyanttError(
                 f"unsupported annotation for {what}: only {_ANNOTATION_WHAT} are supported",
@@ -117,20 +152,65 @@ def annotation_ty(
         if base.id == "Optional":
             if len(elts) != 1:
                 raise PyanttError("`Optional` takes exactly one type argument", loc)
-            return Ty.option(annotation_ty(elts[0], what, loc, records))
+            return Ty.option(
+                annotation_ty(elts[0], what, loc, records, imports, pkg)
+            )
         if len(elts) < 2:
             raise PyanttError("1-tuples are not supported — `tuple` needs at least 2 elements", loc)
-        return Ty.tuple(*(annotation_ty(e, what, loc, records) for e in elts))
+        return Ty.tuple(
+            *(annotation_ty(e, what, loc, records, imports, pkg) for e in elts)
+        )
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         parts = _union_parts(node)
         non_none = [p for p in parts if not is_none_literal(p)]
         if len(parts) - len(non_none) == 1 and len(non_none) == 1:
-            return Ty.option(annotation_ty(non_none[0], what, loc, records))
+            return Ty.option(
+                annotation_ty(non_none[0], what, loc, records, imports, pkg)
+            )
         raise PyanttError(
             "unions other than `T | None` are not supported (only `Optional[T]`)",
             loc,
         )
     raise PyanttError(f"unsupported annotation for {what}: only {_ANNOTATION_WHAT} are supported", loc)
+
+
+def _imported_ty(binding: Import, name: str, what: str, loc: Loc, pkg) -> Ty:
+    """A record type named through a `from m import X` binding."""
+    if binding.kind == "outside":
+        raise PyanttError(
+            f"`{name}` is imported from `{binding.module}` — that module is "
+            f"outside the checked root, so it can't be a type for {what}",
+            loc,
+        )
+    if binding.kind == "module":
+        raise PyanttError(
+            f"`{name}` is the imported module `{binding.module}` — "
+            f"modules are not types",
+            loc,
+        )
+    return _module_ty(binding.module, binding.attr, what, loc, pkg)
+
+
+def _module_ty(mod: str, attr: str, what: str, loc: Loc, pkg) -> Ty:
+    """A record type `m.X` resolved inside the checked package."""
+    kind, payload = pkg.resolve_symbol(mod, attr)
+    if kind == "record":
+        return payload
+    if kind == "badrecord":
+        raise PyanttError(payload, loc)
+    if kind == "outside":
+        raise PyanttError(
+            f"`{mod}.{attr}` comes from `import {payload}` — "
+            f"`{payload}` is outside the checked root, so it can't be "
+            f"a type for {what}",
+            loc,
+        )
+    if kind == "unknown":
+        raise PyanttError(f"module `{mod}` has no `{attr}`", loc)
+    raise PyanttError(
+        f"`{mod}.{attr}` is not a record type — it can't annotate {what}",
+        loc,
+    )
 
 
 def field_access(inner: Expr, attr: str, loc: Loc) -> Expr:
@@ -263,15 +343,19 @@ class ContractContext:
 
     `specs` maps the emitted name of each same-module `@pa.spec`/`@pa.lemma`
     to its parameters, so `name(arg, …)` calls resolve to `specref` nodes.
-    `imported` holds names brought in by ordinary `import`/`from … import`
-    statements — using one as a call is a cross-module spec application,
-    which is rejected. `in_spec` marks translation of a spec's own body:
+    `in_spec` marks translation of a spec's own body:
     `pa.var.result` has no call-site meaning there and is rejected.
     `bound` holds the bound variables of enclosing `all(...)` generators —
     each name maps to the term it stands for: an index `var` node for a
     `pa.range(...)` domain, or a `getor` element payload for a list
     domain. `records` maps a user record class name to its `Ty` (or to a
-    rejection message) so `Point(a, b)` builds a literal in contracts."""
+    rejection message) so `Point(a, b)` builds a literal in contracts.
+
+    `imports` maps each module-level name bound by `import`/`from …
+    import` to its `Import` — through `pkg` (the package resolver) a
+    `mod.spec(...)` application or a `from m import spec` name resolves
+    to a foreign-module `specref`; `module` is this module's dotted name
+    (the `CalleeRef` module of same-module specrefs)."""
 
     def __init__(
         self,
@@ -282,9 +366,11 @@ class ContractContext:
         in_requires: bool,
         base_dir: Path,
         specs: dict[str, tuple] | None = None,
-        imported: frozenset[str] = frozenset(),
+        imports: "dict[str, Import] | None" = None,
         in_spec: bool = False,
         records: "dict[str, Ty | str] | None" = None,
+        module: str = "",
+        pkg=None,
     ) -> None:
         self.params = params
         self.return_ty = return_ty
@@ -293,9 +379,11 @@ class ContractContext:
         self.in_requires = in_requires
         self.base_dir = base_dir
         self.specs = specs if specs is not None else {}
-        self.imported = imported
+        self.imports = imports if imports is not None else {}
         self.in_spec = in_spec
         self.records = records if records is not None else {}
+        self.module = module
+        self.pkg = pkg
         self.bound: dict[str, Expr] = {}
 
 
@@ -441,6 +529,16 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
             return _translate_var_attr(node.attr, loc, ctx)
         if _is_module(node.value, ctx):
             return _translate_module_attr(node.attr, loc, ctx)
+        if (
+            ctx.pkg is not None
+            and ctx.pkg.index.module_expr(node.value, ctx.imports) is not None
+        ):
+            raise PyanttError(
+                f"module attribute `{ast.unparse(node)}` is not a contract "
+                "value — modules provide specs (`m.spec(...)`) and record "
+                "types, not values",
+                loc,
+            )
         if isinstance(node.value, ast.Name) and node.value.id not in ctx.bound:
             raise PyanttError(
                 f"unsupported attribute access `{ast.unparse(node)}` in contracts",
@@ -840,12 +938,98 @@ def _translate_antt_ref(node: ast.Call, ctx: ContractContext) -> Expr:
     return Expr.anttref(ref, tuple(args), loc=loc)
 
 
+def _spec_args(
+    display: str, params: tuple, node: ast.Call, ctx: ContractContext, loc: Loc
+) -> tuple[Expr, ...]:
+    """Translate and type-check the arguments of a spec application."""
+    if len(node.args) != len(params):
+        raise PyanttError(
+            f"`{display}` takes {len(params)} argument(s), got {len(node.args)}",
+            loc,
+        )
+    args: list[Expr] = []
+    for i, (a, p) in enumerate(zip(node.args, params)):
+        e = _translate(a, ctx)
+        if e.ty is not None and not tys_compatible(e.ty, p.ty):
+            promoted = promote_int_literal(e) if p.ty is Ty.FLOAT else None
+            if promoted is None or not tys_compatible(promoted.ty, p.ty):
+                raise PyanttError(
+                    f"`{display}` argument {i + 1} has type {e.ty.value}, "
+                    f"expected {p.ty.value}",
+                    Loc.from_node(a),
+                )
+            e = promoted
+        args.append(e)
+    return tuple(args)
+
+
+def _symbol_spec_call(
+    mod: str, attr: str, display: str, node: ast.Call, ctx: ContractContext, loc: Loc
+) -> Expr:
+    """`attr` of module `mod` applied in a contract — a @pa.spec/@pa.lemma
+    application, a record literal, or a rejection for the other kinds."""
+    kind, payload = ctx.pkg.resolve_symbol(mod, attr)
+    if kind == "spec":
+        ref, params = payload
+        return Expr(
+            "specref", Sort.PROP, value=ref,
+            children=_spec_args(display, params, node, ctx, loc), loc=loc,
+        )
+    if kind == "record":
+        return record_literal(
+            display, payload, node.args, node.keywords,
+            lambda a, _fty: _translate(a, ctx), loc,
+        )
+    if kind == "badrecord":
+        raise PyanttError(payload, loc)
+    if kind == "fn":
+        raise PyanttError(
+            f"`{display}` is a @pyantt.contract function — it composes in "
+            "bodies, not inside contract expressions",
+            loc,
+        )
+    if kind == "module":
+        raise PyanttError(
+            f"`{display}` is a module — apply a spec on it: "
+            f"`{display}.<spec>(...)`",
+            loc,
+        )
+    if kind == "noncontract":
+        raise PyanttError(
+            f"`{display}` is not a @pa.spec/@pa.lemma — only specs apply "
+            "in contract expressions",
+            loc,
+        )
+    raise PyanttError(f"module `{mod}` has no `{attr}`", loc)
+
+
+def _bound_spec_call(
+    name: str, binding: Import, node: ast.Call, ctx: ContractContext, loc: Loc
+) -> Expr:
+    """`name(...)` in a contract, where `name` is bound by an import."""
+    if binding.kind == "outside":
+        raise PyanttError(
+            f"`{name}` comes from `import {binding.module}` — "
+            f"`{binding.module}` is outside the checked root, so it can't "
+            "be applied in a contract",
+            loc,
+        )
+    if binding.kind == "module":
+        raise PyanttError(
+            f"`{name}` is the imported module `{binding.module}` — apply a "
+            f"spec on it: `{name}.<spec>(...)`",
+            loc,
+        )
+    return _symbol_spec_call(binding.module, binding.attr, name, node, ctx, loc)
+
+
 def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
-    """`name(arg, …)` where `name` is a same-module `@pa.spec`/`@pa.lemma`
-    emitted name -> a `specref` PROP node rendered as `name args…`."""
+    """`name(arg, …)` where `name` is a `@pa.spec`/`@pa.lemma` — same-
+    module, `from m import name`, or `m.name` — or a record constructor
+    -> a `specref` PROP node / record literal."""
     loc = Loc.from_node(node)
-    name = node.func.id  # type: ignore[union-attr]
     if node.keywords:
+        name = node.func.id if isinstance(node.func, ast.Name) else ast.unparse(node.func)
         raise PyanttError(
             f"`{name}(...)` takes only positional arguments", loc
         )
@@ -855,34 +1039,27 @@ def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
                 "`*args` unpacking is not supported in spec applications",
                 Loc.from_node(a),
             )
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        mod = (
+            ctx.pkg.index.module_expr(func.value, ctx.imports)
+            if ctx.pkg is not None
+            else None
+        )
+        if mod is not None:
+            return _symbol_spec_call(mod, func.attr, f"{mod}.{func.attr}", node, ctx, loc)
+        raise PyanttError(_CALLABLE, loc)
+    name = func.id  # type: ignore[union-attr]
     if name in ctx.specs:
         params = ctx.specs[name]
-        if len(node.args) != len(params):
-            raise PyanttError(
-                f"`{name}` takes {len(params)} argument(s), got {len(node.args)}",
-                loc,
-            )
-        args: list[Expr] = []
-        for i, (a, p) in enumerate(zip(node.args, params)):
-            e = _translate(a, ctx)
-            if e.ty is not None and not tys_compatible(e.ty, p.ty):
-                promoted = promote_int_literal(e) if p.ty is Ty.FLOAT else None
-                if promoted is None or not tys_compatible(promoted.ty, p.ty):
-                    raise PyanttError(
-                        f"`{name}` argument {i + 1} has type {e.ty.value}, "
-                        f"expected {p.ty.value}",
-                        Loc.from_node(a),
-                    )
-                e = promoted
-            args.append(e)
-        return Expr("specref", Sort.PROP, value=name, children=tuple(args), loc=loc)
-    if name in ctx.imported:
-        raise PyanttError(
-            f"`{name}` is imported — @pa.spec/@pa.lemma applications must "
-            "name a spec declared in this module (cross-module specs are "
-            "not supported)",
-            loc,
+        ref = CalleeRef(ctx.module, name)
+        return Expr(
+            "specref", Sort.PROP, value=ref,
+            children=_spec_args(name, params, node, ctx, loc), loc=loc,
         )
+    binding = ctx.imports.get(name)
+    if binding is not None:
+        return _bound_spec_call(name, binding, node, ctx, loc)
     if name == "isinstance":
         raise PyanttError(
             "`isinstance` is not supported — PyAnTT types are checked "
@@ -900,8 +1077,8 @@ def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
             lambda a, _fty: _translate(a, ctx), loc,
         )
     raise PyanttError(
-        f"unknown contract call `{name}(...)` — only same-module "
-        "@pa.spec/@pa.lemma names, record constructors and `pa.*` "
+        f"unknown contract call `{name}(...)` — only @pa.spec/@pa.lemma "
+        "names (same-module or imported), record constructors and `pa.*` "
         "combinators can be applied",
         loc,
     )
@@ -931,7 +1108,26 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
                 loc,
             )
         return _translate_spec_call(node, ctx)
-    if not (isinstance(func, ast.Attribute) and _is_module(func.value, ctx)):
+    if isinstance(func, ast.Attribute) and not _is_module(func.value, ctx):
+        # `m.f(...)` where `m` is an imported package module — a spec
+        # application or record constructor, handled like a bare call.
+        if ctx.pkg is not None:
+            b = (
+                ctx.imports.get(func.value.id)
+                if isinstance(func.value, ast.Name)
+                else None
+            )
+            if b is not None and b.kind == "outside":
+                raise PyanttError(
+                    f"`{func.value.id}` comes from `import {b.module}` — "
+                    f"`{b.module}` is outside the checked root, so "
+                    f"`{ast.unparse(func)}(...)` can't be verified",
+                    loc,
+                )
+            if ctx.pkg.index.module_expr(func.value, ctx.imports) is not None:
+                return _translate_spec_call(node, ctx)
+        raise PyanttError(_CALLABLE, loc)
+    if not isinstance(func, ast.Attribute):
         raise PyanttError(_CALLABLE, loc)
     kind = func.attr
     if kind == "range":

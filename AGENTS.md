@@ -20,11 +20,15 @@ Read first, in order:
 
 ```
 src/pyantt/
-  frontend.py   AST -> IR entry point (parse_file, signature pass, alias
-                scan, clauses, call-graph cycle check)
+  frontend.py   AST -> IR entry point (parse_package/parse_file, _Package
+                unit loader, signature pass, alias scan, clauses,
+                call-graph cycle check)
+  imports.py    ModuleIndex + `scan_imports`: dotted names of `*.py`
+                under the root, `import`/`from` → name bindings
+                (module | symbol | outside), dep graph feeding `load`
   contracts.py  contract-expression AST -> PROP IR (`pa.var`, `old/all/any`)
   body.py       statement/expression bodies -> value IR (SSA-ish env merge,
-                `call` nodes for same-module contract functions)
+                `call` nodes for contract functions in the package)
   loops.py      `for i in range(…)` + `for x in xs` recognition —
                 affine-form engine (range) / spine-analysis (lists);
                 rejects everything the invariant synthesis cannot state
@@ -50,6 +54,7 @@ uv run pytest tests/ -q                  # full suite incl. real antt e2e
 uv run pyantt show examples/x.py       # dump IR for one file
 uv run pyantt emit f.py -o /tmp/out    # write the .antt project, inspect it
 uv run pyantt check f.py               # full pipeline (tempdir, cleaned)
+uv run pyantt check pkg/               # whole package (dir = checked root)
 ```
 
 - `check` exits 0 verified / 1 rejected / 2 usage-or-parse error.
@@ -147,7 +152,8 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `name`/`fields`; `name`/`fields` don't affect equality, so it *is*
   its `tuple[…]` — Python-faithful) and `@dataclass(frozen=True)` →
   `Ty.record` (a `record` `Ty`; equality is nominal — `(kind, name,
-  args)` — two same-fields records are not equal). The registry is
+  module, args)` — two same-fields records are not equal, and the same
+  class name in two modules is two types). The registry is
   `dict[str, Ty | str]`: usable names map to `Ty`s, unusable class
   shapes (non-frozen dataclass, field defaults, `InitVar`) to the
   rejection message raised when they are named in an annotation.
@@ -163,6 +169,23 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   bodies and contracts, `==`/`!=` on records reuse the fieldwise
   `_eq_decider`. `isinstance`, `dataclasses.replace`/`fields`, and
   ordering on records are rejected.
+- Since Stage E8 the unit of checking is a **package**: `check`/`emit`
+  take files or a directory; every `*.py` under the single checked root
+  (a dir arg is the root; file args contribute their parent — all roots
+  must agree) is a module named by its relative path (`sub/x.py` →
+  `sub.x`, `sub/__init__.py` → `sub`, root `__init__.py` → `__init__`).
+  `imports.scan_imports` binds each top-level `import`/`from` name to
+  `module`/`symbol`/`outside`; `_Package.load` parses modules on demand
+  in dependency order (a name already on the stack → "circular
+  import"). Bodies resolve `mod.f(…)` via `ModuleIndex.module_expr` +
+  `_Package.resolve_symbol` (which also chases re-exports — `deep.Point`
+  where `deep` did `from core import Point`); contracts resolve
+  `m.spec(…)` and `m.Record` annotations through the same table.
+  `from m import *`, calling a module, non-contract callees, and *using*
+  an `outside` binding are rejected — an unused stdlib import is fine.
+  `CalleeRef` keys every backend name table; `Ty` and helper `id`s
+  carry the module; record decls are emitted once, in their home
+  module's `.antt`.
 - Tuple/Option lowering: `t[<literal>]` → `proj`, `a, b = f()` → `proj`
   binds, `None`/`Some`/implicit `some` wrap only where an expected ty is
   known (return/AnnAssign/call args), `is None`/`== None` → `isnone`
@@ -206,15 +229,19 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   decls, `f_size` decrease decls, and `while` `_pres`/`_dec` (facts =
   invariant + cond binders); `tactics=` text scanning registers
   `positive`/`monotone` ruleset imports.
-- Bodies may call other same-module `@contract` functions (`call` IR
-  node, `value` = callee python name): `parse_file` does a signature
-  pass first (forward refs OK), `BodyCompiler` gets `symbols`/`self_name`
-  (cycles of length ≥ 2 → "mutual recursion"). The backend topologically
-  sorts emission (callees first) and the caller's spec proof is a
-  `let`-script: `let rq : <instantiated requires> = first_of(…)`
-  subgoals, then `let en : <instantiated ensures×goal> = <callee>_spec
-  args rq…` — let-bound facts are in scope for tactics automatically,
-  `×`-ensures need no projections.
+- Bodies may call other `@contract` functions in the checked package
+  (`call` IR node, `value` = `CalleeRef(module, name)` — python dotted
+  module + name): `parse_package` loads each module's signatures first
+  (forward refs OK), `BodyCompiler` gets `symbols`/`imports`/`pkg` and
+  resolves `mod.f(…)`/`f(…)` through the import bindings (cycles of
+  length ≥ 2 → "mutual recursion"). The backend emits every unit's
+  decls as `pub` into one `src/<mod>.antt` per module (`sub.x` →
+  `sub__x`), a `use pyantt.<foreign>` header per imported module, and
+  topologically sorts emission (callees first, per module). The
+  caller's spec proof is a `let`-script: `let rq : <instantiated
+  requires> = first_of(…)` subgoals, then `let en : <instantiated
+  ensures×goal> = <mod>.<callee>_spec args rq…` — let-bound facts are
+  in scope for tactics automatically, `×`-ensures need no projections.
 - Self-recursion lands via `decreases=<int expr>` on `@contract`
   (`Function.decreases`; auto-defaults to the first `int` param;
   `pa.var.result` is out of scope in the measure). The backend emits

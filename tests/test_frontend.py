@@ -7,7 +7,7 @@ import pytest
 from pyantt import backend
 from pyantt.errors import PyanttError
 from pyantt.frontend import parse_file
-from pyantt.ir import ListLoopHelper, Sort, Ty, WhileLoopHelper
+from pyantt.ir import CalleeRef, ListLoopHelper, Sort, Ty, WhileLoopHelper
 
 
 def write(tmp_path, source: str, name: str = "example.py"):
@@ -649,10 +649,10 @@ def quad(x: int) -> int:
 """))
     quad = next(f for f in fns if f.name == "quad")
     outer = quad.body
-    assert outer.kind == "call" and outer.value == "twice" and outer.sort is Sort.INT
+    assert outer.kind == "call" and outer.value == CalleeRef("example", "twice") and outer.sort is Sort.INT
     inner = outer.children[0]
-    assert inner.kind == "call" and inner.value == "twice" and inner.sort is Sort.INT
-    assert quad.calls == ("twice",)
+    assert inner.kind == "call" and inner.value == CalleeRef("example", "twice") and inner.sort is Sort.INT
+    assert quad.calls == (CalleeRef("example", "twice"),)
 
 
 def test_call_forward_reference(tmp_path):
@@ -683,7 +683,7 @@ def f(x: int) -> int:
 
 
 def test_call_uncontracted_def_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="only same-module @pyantt.contract"):
+    with pytest.raises(PyanttError, match="is not a @pyantt.contract function"):
         parse_file(write(tmp_path, """
 import pyantt as pa
 
@@ -920,7 +920,7 @@ def f(x: int) -> int:
 
 
 def test_call_attribute_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="only calls to same-module"):
+    with pytest.raises(PyanttError, match="only calls to @pyantt.contract functions in the checked package"):
         parse_file(write(tmp_path, """
 import pyantt as pa
 
@@ -1827,7 +1827,7 @@ def g(x: int) -> int:
     proj = fns[1].body
     # `a` binds to `(f x).0`
     assert proj.kind == "proj" and proj.value == 0
-    assert proj.children[0].kind == "call" and proj.children[0].value == "f"
+    assert proj.children[0].kind == "call" and proj.children[0].value == CalleeRef("example", "f")
     assert proj.ty.value == "int"
 
 
@@ -3371,8 +3371,8 @@ def f(x: int) -> int:
     return x + 1
 """))
     fn = next(d for d in decls if not isinstance(d, SpecDecl))
-    assert fn.requires[0].kind == "specref" and fn.requires[0].value == "nonneg"
-    assert fn.ensures[0].kind == "specref" and fn.ensures[0].value == "nonneg"
+    assert fn.requires[0].kind == "specref" and fn.requires[0].value == CalleeRef("example", "nonneg")
+    assert fn.ensures[0].kind == "specref" and fn.ensures[0].value == CalleeRef("example", "nonneg")
 
 
 def test_pa_spec_forward_reference(tmp_path):
@@ -3407,7 +3407,7 @@ def big_pos(x: int):
 """))
     specs = [d for d in decls if isinstance(d, SpecDecl)]
     assert len(specs) == 2
-    assert specs[1].deps == ("pos",)
+    assert specs[1].deps == (CalleeRef("example", "pos"),)
     assert specs[1].body.children[0].kind == "specref"
 
 
@@ -3471,8 +3471,8 @@ def b(x: int):
 """))
 
 
-def test_pa_spec_cross_module_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="cross-module specs"):
+def test_pa_spec_outside_import_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="outside the checked root"):
         parse_file(write(tmp_path, """
 import pyantt as pa
 from other import helper
@@ -3509,7 +3509,7 @@ def f(y: int) -> int:
     spec = next(d for d in decls if isinstance(d, SpecDecl))
     assert spec.name == "big"
     fn = next(d for d in decls if not isinstance(d, SpecDecl))
-    assert fn.ensures[0].kind == "specref" and fn.ensures[0].value == "big"
+    assert fn.ensures[0].kind == "specref" and fn.ensures[0].value == CalleeRef("example", "big")
 
 
 def test_pa_spec_arity_rejected(tmp_path):
@@ -4328,3 +4328,534 @@ def f(a: Account) -> int:
     return a.balance
 """))
     assert fns[0].params[0].ty.kind == "record"
+
+
+# -- cross-module imports (Stage E8) ----------------------------------------
+
+
+def write_pkg(tmp_path, files: dict[str, str]) -> None:
+    for name, source in files.items():
+        p = tmp_path / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(source)
+
+
+CALLEE = """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def twice(x: int) -> int:
+    return x + x
+"""
+
+
+def test_import_module_call(tmp_path):
+    """`import helper; helper.twice(x)` — a `call` on CalleeRef(helper,
+    twice); the imported module's own decls are parsed along."""
+    write_pkg(tmp_path, {
+        "helper.py": CALLEE,
+        "top.py": """
+import pyantt as pa
+import helper
+
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
+def quad(x: int) -> int:
+    return helper.twice(helper.twice(x))
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    quad = next(f for f in fns if f.name == "quad")
+    assert quad.body.kind == "call"
+    assert quad.body.value == CalleeRef("helper", "twice")
+    assert quad.calls == (CalleeRef("helper", "twice"),)
+    assert any(f.module == "helper" and f.name == "twice" for f in fns)
+
+
+def test_from_import_call(tmp_path):
+    """`from helper import twice; twice(x)` binds the callee directly."""
+    write_pkg(tmp_path, {
+        "helper.py": CALLEE,
+        "top.py": """
+import pyantt as pa
+from helper import twice
+
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
+def quad(x: int) -> int:
+    return twice(twice(x))
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    quad = next(f for f in fns if f.name == "quad")
+    assert quad.body.value == CalleeRef("helper", "twice")
+
+
+def test_import_aliases_call(tmp_path):
+    """`import helper as h` / `from helper import twice as t` aliases."""
+    write_pkg(tmp_path, {
+        "helper.py": CALLEE,
+        "a.py": """
+import pyantt as pa
+import helper as h
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def fa(x: int) -> int:
+    return h.twice(x)
+""",
+        "b.py": """
+import pyantt as pa
+from helper import twice as t
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def fb(x: int) -> int:
+    return t(x)
+""",
+    })
+    for entry, name in (("a.py", "fa"), ("b.py", "fb")):
+        fns = parse_file(tmp_path / entry)
+        f = next(f for f in fns if f.name == name)
+        assert f.body.value == CalleeRef("helper", "twice")
+
+
+def test_subpackage_attr_chain_call(tmp_path):
+    """`import sub.mod; sub.mod.twice(x)` navigates the package chain."""
+    write_pkg(tmp_path, {
+        "sub/mod.py": CALLEE,
+        "top.py": """
+import pyantt as pa
+import sub.mod
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def quad(x: int) -> int:
+    return sub.mod.twice(x)
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    quad = next(f for f in fns if f.name == "quad")
+    assert quad.body.value == CalleeRef("sub.mod", "twice")
+
+
+def test_from_subpackage_imports(tmp_path):
+    """`from sub.mod import twice` and `from sub import mod; mod.twice`."""
+    write_pkg(tmp_path, {
+        "sub/mod.py": CALLEE,
+        "a.py": """
+import pyantt as pa
+from sub.mod import twice
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def fa(x: int) -> int:
+    return twice(x)
+""",
+        "b.py": """
+import pyantt as pa
+from sub import mod
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def fb(x: int) -> int:
+    return mod.twice(x)
+""",
+    })
+    for entry, name in (("a.py", "fa"), ("b.py", "fb")):
+        fns = parse_file(tmp_path / entry)
+        f = next(f for f in fns if f.name == name)
+        assert f.body.value == CalleeRef("sub.mod", "twice")
+
+
+def test_relative_imports(tmp_path):
+    """`from .mod import …`, `from . import mod`, `from ..core import …`."""
+    write_pkg(tmp_path, {
+        "core.py": CALLEE,
+        "sub/mod.py": """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x + 1)
+def inc(x: int) -> int:
+    return x + 1
+""",
+        "sub/user.py": """
+import pyantt as pa
+from . import mod
+from ..core import twice
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x + 1)
+def go(x: int) -> int:
+    return mod.inc(twice(x))
+""",
+    })
+    # entry at root so `sub` is in the checked package
+    write_pkg(tmp_path, {"top.py": """
+import pyantt as pa
+import sub.user
+
+@pa.contract(ensures=True)
+def top(x: int) -> int:
+    return sub.user.go(x)
+"""})
+    fns = parse_file(tmp_path / "top.py")
+    go = next(f for f in fns if f.name == "go")
+    assert go.body.kind == "call" and go.body.value == CalleeRef("sub.mod", "inc")
+    inner = go.body.children[0]
+    assert inner.kind == "call" and inner.value == CalleeRef("core", "twice")
+
+
+def test_init_py_declarations(tmp_path):
+    """`from pkg import zero` where `zero` lives in `pkg/__init__.py`."""
+    write_pkg(tmp_path, {
+        "pkg/__init__.py": """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == 0)
+def zero() -> int:
+    return 0
+""",
+        "top.py": """
+import pyantt as pa
+from pkg import zero
+
+@pa.contract(ensures=pa.var.result == 0)
+def f() -> int:
+    return zero()
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    f = next(f for f in fns if f.name == "f")
+    assert f.body.value == CalleeRef("pkg", "zero")
+
+
+def test_cross_module_record(tmp_path):
+    """`from core import Point` — record annotation, ctor, field access."""
+    write_pkg(tmp_path, {
+        "core.py": """
+import pyantt as pa
+from typing import NamedTuple
+
+class Point(NamedTuple):
+    x: int
+    y: int
+
+@pa.contract(ensures=pa.var.result == pa.var.p.x)
+def getx(p: Point) -> int:
+    return p.x
+""",
+        "top.py": """
+import pyantt as pa
+from core import Point, getx
+
+@pa.contract(ensures=pa.var.result == 1)
+def f() -> int:
+    p = Point(1, 2)
+    return getx(p)
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    f = next(f for f in fns if f.name == "f")
+    assert f.calls == (CalleeRef("core", "getx"),)
+
+
+def test_cross_module_record_via_module_attr(tmp_path):
+    """`import core; core.Point` in an annotation; `deep.Point` chases
+    `deep`'s own `from core import Point` re-export."""
+    write_pkg(tmp_path, {
+        "core.py": """
+import pyantt as pa
+from typing import NamedTuple
+
+class Point(NamedTuple):
+    x: int
+    y: int
+""",
+        "deep.py": """
+from core import Point
+""",
+        "top.py": """
+import pyantt as pa
+import core
+import deep
+
+@pa.contract(ensures=True)
+def f(p: core.Point, q: deep.Point) -> int:
+    return p.x + q.y
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    f = fns[0] if fns[0].name == "f" else fns[-1]
+    tys = [p.ty for p in f.params]
+    assert all(t.name == "Point" and t.module == "core" for t in tys)
+
+
+def test_cross_module_spec_in_contract(tmp_path):
+    """`from specs import nonneg` and `specs.nonneg(…)` in a clause →
+    specref on CalleeRef(specs, nonneg)."""
+    write_pkg(tmp_path, {
+        "specs.py": """
+import pyantt as pa
+
+@pa.spec
+def nonneg(x: int):
+    return pa.var.x >= 0
+""",
+        "a.py": """
+import pyantt as pa
+from specs import nonneg
+
+@pa.contract(requires=nonneg(pa.var.x), ensures=pa.var.result >= 0)
+def fa(x: int) -> int:
+    return x
+""",
+        "b.py": """
+import pyantt as pa
+import specs
+
+@pa.contract(requires=specs.nonneg(pa.var.x), ensures=pa.var.result >= 0)
+def fb(x: int) -> int:
+    return x
+""",
+    })
+    for entry in ("a.py", "b.py"):
+        fns = parse_file(tmp_path / entry)
+        f = next(f for f in fns if f.name.startswith("f"))
+        assert f.requires[0].kind == "specref"
+        assert f.requires[0].value == CalleeRef("specs", "nonneg")
+
+
+def test_cross_module_emit_uses_and_pub(tmp_path):
+    """Emission: `pub` decls, `use pyantt.helper` header, qualified call."""
+    write_pkg(tmp_path, {
+        "helper.py": CALLEE,
+        "sub/deep.py": """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x + 1)
+def inc(x: int) -> int:
+    return x + 1
+""",
+        "top.py": """
+import pyantt as pa
+import helper
+import sub.deep
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x + 1)
+def f(x: int) -> int:
+    return sub.deep.inc(helper.twice(x))
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    top = files["src/top.antt"]
+    assert "use pyantt.helper" in top
+    assert "use pyantt.sub__deep" in top
+    assert "sub__deep.inc (helper.twice x)" in top
+    assert "pub twice :" in files["src/helper.antt"]
+    assert "pub inc :" in files["src/sub__deep.antt"]
+
+
+def test_module_object_call_rejected(tmp_path):
+    """`import h; h(x)` — modules aren't callable."""
+    write_pkg(tmp_path, {
+        "h.py": CALLEE,
+        "top.py": """
+import pyantt as pa
+import h
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return h(x)
+""",
+    })
+    with pytest.raises(PyanttError, match="modules aren't callable"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_outside_import_used_rejected(tmp_path):
+    """`import os; os.f(x)` — outside imports reject on use."""
+    write_pkg(tmp_path, {"top.py": """
+import pyantt as pa
+import os
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return os.f(x)
+"""})
+    with pytest.raises(PyanttError, match="outside the checked root"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_outside_attr_chain_rejected(tmp_path):
+    """`os.path.join(x)` — the leftmost name's binding explains it."""
+    write_pkg(tmp_path, {"top.py": """
+import pyantt as pa
+import os
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return os.path.join(x)
+"""})
+    with pytest.raises(PyanttError, match="`os` comes from `import os`"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_from_outside_import_used_rejected(tmp_path):
+    write_pkg(tmp_path, {"top.py": """
+import pyantt as pa
+from os import path
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return path.join(x)
+"""})
+    with pytest.raises(PyanttError, match="outside the checked root"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_outside_import_unused_ok(tmp_path):
+    """A stdlib import that's never *used* doesn't block checking."""
+    write_pkg(tmp_path, {"top.py": """
+import pyantt as pa
+import os
+
+@pa.contract(ensures=pa.var.result == pa.var.x)
+def f(x: int) -> int:
+    return x
+"""})
+    fns = parse_file(tmp_path / "top.py")
+    assert len(fns) == 1
+
+
+def test_star_import_rejected(tmp_path):
+    write_pkg(tmp_path, {
+        "m.py": CALLEE,
+        "top.py": """
+import pyantt as pa
+from m import *
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return twice(x)
+""",
+    })
+    with pytest.raises(PyanttError, match="import \\*"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_circular_import_rejected(tmp_path):
+    write_pkg(tmp_path, {
+        "a.py": """
+import pyantt as pa
+import b
+
+@pa.contract(ensures=True)
+def fa(x: int) -> int:
+    return b.fb(x)
+""",
+        "b.py": """
+import pyantt as pa
+import a
+
+@pa.contract(ensures=True)
+def fb(x: int) -> int:
+    return a.fa(x)
+""",
+    })
+    with pytest.raises(PyanttError, match="circular import"):
+        parse_file(tmp_path / "a.py")
+
+
+def test_cross_module_noncontract_call_rejected(tmp_path):
+    write_pkg(tmp_path, {
+        "h.py": """
+def plain(x: int) -> int:
+    return x
+""",
+        "top.py": """
+import pyantt as pa
+import h
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return h.plain(x)
+""",
+    })
+    with pytest.raises(PyanttError, match="not a @pyantt.contract function"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_cross_module_unknown_attr_rejected(tmp_path):
+    write_pkg(tmp_path, {
+        "h.py": CALLEE,
+        "top.py": """
+import pyantt as pa
+import h
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return h.nope(x)
+""",
+    })
+    with pytest.raises(PyanttError, match="has no `nope`"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_spec_called_in_body_rejected(tmp_path):
+    """`h.nonneg(x)` in a body — specs apply inside contracts only."""
+    write_pkg(tmp_path, {
+        "specs.py": """
+import pyantt as pa
+
+@pa.spec
+def nonneg(x: int):
+    return pa.var.x >= 0
+""",
+        "top.py": """
+import pyantt as pa
+import specs
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return specs.nonneg(x)
+""",
+    })
+    with pytest.raises(PyanttError, match="applies inside contracts, not bodies"):
+        parse_file(tmp_path / "top.py")
+
+
+def test_escaping_relative_import_rejected(tmp_path):
+    """`from ..ghost import f` — `..` lands at the root but `ghost`
+    isn't there → outside; using it rejects."""
+    write_pkg(tmp_path, {
+        "sub/u.py": """
+import pyantt as pa
+from ..ghost import f
+
+@pa.contract(ensures=True)
+def u(x: int) -> int:
+    return f(x)
+""",
+    })
+    with pytest.raises(PyanttError, match="outside the checked root"):
+        parse_file(tmp_path / "sub" / "u.py")
+
+
+def test_transitive_deps_loaded(tmp_path):
+    """top → mid → core: parsing `top` loads the whole chain."""
+    write_pkg(tmp_path, {
+        "core.py": CALLEE,
+        "mid.py": """
+import pyantt as pa
+import core
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def mid(x: int) -> int:
+    return core.twice(x)
+""",
+        "top.py": """
+import pyantt as pa
+import mid
+
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
+def top(x: int) -> int:
+    return mid.mid(x)
+""",
+    })
+    fns = parse_file(tmp_path / "top.py")
+    names = {(f.module, f.name) for f in fns}
+    assert names == {("top", "top"), ("mid", "mid"), ("core", "twice")}

@@ -21,9 +21,11 @@ Supported subset (everything else is rejected with a source location):
 Every path must end in ``return``. There is no ``while`` without
 invariants, attribute or
 subscript targets, ``try``, ``with``, walrus, or comprehensions.
-Calls to other same-module ``@pyantt.contract`` functions are supported;
-cross-module and uncontracted calls are rejected. Self-recursion needs a
-``decreases=`` measure on the contract (see `frontend.py`).
+Calls to other ``@pyantt.contract`` functions in the checked package are
+supported — same-module, ``mod.f(...)`` through an import, or ``f(...)``
+through ``from mod import f``; uncontracted calls are rejected.
+Self-recursion needs a ``decreases=`` measure on the contract (see
+`frontend.py`).
 """
 
 from __future__ import annotations
@@ -47,7 +49,9 @@ from .contracts import (
     _translate,
 )
 from .errors import Loc, PyanttError
+from .imports import Import
 from .ir import (
+    CalleeRef,
     Expr,
     ListLoopHelper,
     LoopHelper,
@@ -105,6 +109,10 @@ class BodyCompiler:
         while_specs: list[tuple[str, ast.expr, ast.expr | None]] | None = None,
         contract_kwargs: dict | None = None,
         records: "dict[str, Ty | str] | None" = None,
+        imports: "dict[str, Import] | None" = None,
+        module: str = "",
+        defs: set[str] | None = None,
+        pkg=None,
     ) -> None:
         self.return_ty = return_ty
         self.params = params
@@ -114,6 +122,14 @@ class BodyCompiler:
         self.symbols = symbols if symbols is not None else {}
         self.self_name = self_name
         self.allow_recursion = allow_recursion
+        # Import bindings (`mod`/`f` names) and the package resolver for
+        # cross-module calls; `module` is this function's own module name.
+        self.imports = imports if imports is not None else {}
+        self.module = module
+        # the module's own top-level names (diagnostics — a known but
+        # uncontracted def gets a better message than "unknown function")
+        self.defs = defs if defs is not None else set()
+        self.pkg = pkg
         # `while` annotations in source order: (label, invariant AST,
         # measure AST|None) — one entry consumed per `while` statement.
         self.while_specs = list(while_specs or ())
@@ -266,6 +282,8 @@ class BodyCompiler:
             f"variable `{stmt.target.id}`",
             Loc.from_node(stmt.annotation),
             self.records,
+            self.imports,
+            self.pkg,
         )
         term = self._value_in(
             stmt.value, env, declared,
@@ -550,8 +568,10 @@ class BodyCompiler:
             True,
             self.contract_kwargs["base_dir"],
             specs=self.contract_kwargs.get("specs"),
-            imported=self.contract_kwargs.get("imported", frozenset()),
+            imports=self.imports,
             records=self.records,
+            module=self.module,
+            pkg=self.pkg,
         )
         invariant = translate_contract(inv_ast, ctx)
         measure = _translate(measure_ast, ctx)
@@ -573,7 +593,7 @@ class BodyCompiler:
             )
         )
         helper = WhileLoopHelper(
-            id=f"{self.self_name}#while{self.while_index}",
+            id=f"{self.module}.{self.self_name}#while{self.while_index}",
             owner=str(self.self_name),
             index=self.while_index,
             label=label,
@@ -897,8 +917,8 @@ class BodyCompiler:
         raise PyanttError(f"unsupported expression: {type(node).__name__}", loc)
 
     def _call(self, node: ast.Call, env: dict[str, Expr], expected: Ty | None = None) -> Expr:
-        """A call to another same-module @pyantt.contract function —
-        or `Some(v)`, the subset's Option-injection surface syntax.
+        """A call to another @pyantt.contract function in the checked
+        package — or `Some(v)`, the subset's Option-injection surface.
 
         The callee's signature (collected by the frontend's signature pass)
         fixes the arity, argument sorts and the result sort; the backend
@@ -907,107 +927,231 @@ class BodyCompiler:
         """
         loc = Loc.from_node(node)
         func = node.func
-        if not isinstance(func, ast.Name):
+        if isinstance(func, ast.Attribute):
+            if self.pkg is not None:
+                mod = self.pkg.index.module_expr(func.value, self.imports)
+                if mod is not None:
+                    return self._module_call(mod, func.attr, node, env, loc)
+                # leftmost name of the `a.b.c` chain — its import
+                # binding explains the failure (`import os; os.path.join`)
+                v = func.value
+                while isinstance(v, ast.Attribute):
+                    v = v.value
+                b = self.imports.get(v.id) if isinstance(v, ast.Name) else None
+                if b is not None and b.kind == "outside":
+                    raise PyanttError(
+                        f"`{v.id}` comes from `import {b.module}` — "
+                        f"`{b.module}` is outside the checked root, so "
+                        f"`{ast.unparse(func)}(...)` can't be verified",
+                        loc,
+                    )
             raise PyanttError(
-                "only calls to same-module @pyantt.contract functions are "
-                "supported — method and module-attribute calls (including "
+                "only calls to @pyantt.contract functions in the checked "
+                "package are supported — method calls and attribute calls "
+                "on non-imported values (including "
                 "`dataclasses.replace`/`fields`) are not",
                 loc,
             )
+        if not isinstance(func, ast.Name):
+            raise PyanttError(
+                "only calls to @pyantt.contract functions in the checked "
+                "package are supported — method and attribute calls "
+                "(including `dataclasses.replace`/`fields`) are not",
+                loc,
+            )
         name = func.id
-        if name == self.self_name and not self.allow_recursion:
+        sig = self.symbols.get(name)
+        if sig is not None:
+            return self._contract_call(
+                CalleeRef(self.module, name), sig, name, node, env, loc
+            )
+        binding = self.imports.get(name)
+        if binding is not None:
+            return self._bound_call(name, binding, node, env, loc)
+        rec = self.records.get(name)
+        if rec is not None:
+            if isinstance(rec, str):
+                raise PyanttError(rec, loc)
+            return record_literal(
+                name, rec, node.args, node.keywords,
+                lambda a, fty: self._value_in(
+                    a, env, fty, desc=f"field of `{name}` expects "
+                ),
+                loc,
+            )
+        if name == "len":
+            if len(node.args) != 1 or node.keywords or any(
+                isinstance(a, ast.Starred) for a in node.args
+            ):
+                raise PyanttError("`len` takes exactly one argument", loc)
+            inner = self._value(node.args[0], env)
+            if inner.ty is not None and inner.ty.kind == "tuple":
+                return Expr.const(len(inner.ty.args), loc=loc)
+            if inner.sort is not Sort.LIST:
+                raise PyanttError(
+                    "`len` requires a list (or tuple) operand", loc
+                )
+            return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+        if name == "isinstance":
+            raise PyanttError(
+                "`isinstance` is not supported — PyAnTT types are "
+                "checked statically, and records are the only "
+                "user-defined types",
+                loc,
+            )
+        if name in ("abs", "min", "max"):
+            if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
+                raise PyanttError(
+                    f"`{name}` takes positional arguments only", loc
+                )
+            return num_builtin(
+                name, [self._value(a, env) for a in node.args], loc
+            )
+        if name != "Some":
+            if name in self.defs:
+                raise PyanttError(
+                    f"`{name}` is not a @pyantt.contract function — only "
+                    "contract functions compose in bodies",
+                    loc,
+                )
+            raise PyanttError(
+                f"unknown function `{name}`: only @pyantt.contract functions in "
+                "the checked package can be called (plus `Some(v)`, `len(…)` and "
+                "`abs`/`min`/`max`)",
+                loc,
+            )
+        if len(node.args) != 1 or node.keywords or any(
+            isinstance(a, ast.Starred) for a in node.args
+        ):
+            raise PyanttError("`Some` takes exactly one argument", loc)
+        inner_expected = (
+            expected.args[0]
+            if expected is not None and expected.kind == "option" and expected.args
+            else None
+        )
+        inner = self._value_in(node.args[0], env, inner_expected)
+        return Expr.some(
+            inner,
+            ty=expected if expected is not None and expected.kind == "option" else None,
+            loc=loc,
+        )
+
+    def _bound_call(
+        self, name: str, binding: Import, node: ast.Call, env: dict[str, Expr], loc: Loc
+    ) -> Expr:
+        """`name(...)` where `name` was bound by `import`/`from … import`."""
+        if binding.kind == "outside":
+            raise PyanttError(
+                f"`{name}` comes from `import {binding.module}` — "
+                f"`{binding.module}` is outside the checked root, so the "
+                "call can't be verified",
+                loc,
+            )
+        if binding.kind == "module":
+            raise PyanttError(
+                f"`{name}` is the imported module `{binding.module}` — "
+                f"modules aren't callable; call a function on it: "
+                f"`{name}.<fn>(...)`",
+                loc,
+            )
+        return self._symbol_call(binding.module, binding.attr, name, node, env, loc)
+
+    def _module_call(
+        self, mod: str, attr: str, node: ast.Call, env: dict[str, Expr], loc: Loc
+    ) -> Expr:
+        """`mod.attr(...)` where `mod` resolves to a checked module."""
+        return self._symbol_call(mod, attr, f"{mod}.{attr}", node, env, loc)
+
+    def _symbol_call(
+        self, mod: str, attr: str, display: str, node: ast.Call,
+        env: dict[str, Expr], loc: Loc,
+    ) -> Expr:
+        """A call to `attr` of module `mod` — contract function, record
+        constructor, or a clear rejection for the other symbol kinds."""
+        kind, payload = self.pkg.resolve_symbol(mod, attr)
+        if kind == "fn":
+            ref, sig = payload
+            return self._contract_call(ref, sig, display, node, env, loc)
+        if kind == "record":
+            return record_literal(
+                display, payload, node.args, node.keywords,
+                lambda a, fty: self._value_in(
+                    a, env, fty, desc=f"field of `{display}` expects "
+                ),
+                loc,
+            )
+        if kind == "badrecord":
+            raise PyanttError(payload, loc)
+        if kind == "spec":
+            raise PyanttError(
+                f"`{display}` is a @pa.spec/@pa.lemma proposition — it "
+                "applies inside contracts, not bodies",
+                loc,
+            )
+        if kind == "module":
+            raise PyanttError(
+                f"`{display}` is a module — modules aren't callable", loc
+            )
+        if kind == "noncontract":
+            raise PyanttError(
+                f"`{display}` is not a @pyantt.contract function — only "
+                "contract functions compose across modules",
+                loc,
+            )
+        if kind == "outside":
+            raise PyanttError(
+                f"`{display}` comes from `import {payload}` — "
+                f"`{payload}` is outside the checked root, so the "
+                "call can't be verified",
+                loc,
+            )
+        raise PyanttError(f"module `{mod}` has no `{attr}`", loc)
+
+    def _contract_call(
+        self, ref: CalleeRef, sig: Signature, display: str,
+        node: ast.Call, env: dict[str, Expr], loc: Loc,
+    ) -> Expr:
+        """Arity/sort-check a contract call and emit the `call` node."""
+        if (
+            ref.name == self.self_name
+            and ref.module == self.module
+            and not self.allow_recursion
+        ):
             raise PyanttError(
                 "recursion needs a decreasing measure — pass "
                 "`decreases=pa.var.<param>` to @pyantt.contract "
                 "(an int-sorted expression over the parameters)",
                 loc,
             )
-        sig = self.symbols.get(name)
-        if sig is None:
-            rec = self.records.get(name)
-            if rec is not None:
-                if isinstance(rec, str):
-                    raise PyanttError(rec, loc)
-                return record_literal(
-                    name, rec, node.args, node.keywords,
-                    lambda a, fty: self._value_in(
-                        a, env, fty, desc=f"field of `{name}` expects "
-                    ),
-                    loc,
-                )
-            if name == "len":
-                if len(node.args) != 1 or node.keywords or any(
-                    isinstance(a, ast.Starred) for a in node.args
-                ):
-                    raise PyanttError("`len` takes exactly one argument", loc)
-                inner = self._value(node.args[0], env)
-                if inner.ty is not None and inner.ty.kind == "tuple":
-                    return Expr.const(len(inner.ty.args), loc=loc)
-                if inner.sort is not Sort.LIST:
-                    raise PyanttError(
-                        "`len` requires a list (or tuple) operand", loc
-                    )
-                return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
-            if name == "isinstance":
-                raise PyanttError(
-                    "`isinstance` is not supported — PyAnTT types are "
-                    "checked statically, and records are the only "
-                    "user-defined types",
-                    loc,
-                )
-            if name in ("abs", "min", "max"):
-                if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
-                    raise PyanttError(
-                        f"`{name}` takes positional arguments only", loc
-                    )
-                return num_builtin(
-                    name, [self._value(a, env) for a in node.args], loc
-                )
-            if name != "Some":
-                raise PyanttError(
-                    f"unknown function `{name}`: only same-module @pyantt.contract "
-                    "functions can be called (plus `Some(v)`, `len(…)` and "
-                    "`abs`/`min`/`max`)",
-                    loc,
-                )
-            if len(node.args) != 1 or node.keywords or any(
-                isinstance(a, ast.Starred) for a in node.args
-            ):
-                raise PyanttError("`Some` takes exactly one argument", loc)
-            inner_expected = (
-                expected.args[0]
-                if expected is not None and expected.kind == "option" and expected.args
-                else None
-            )
-            inner = self._value_in(node.args[0], env, inner_expected)
-            return Expr.some(
-                inner,
-                ty=expected if expected is not None and expected.kind == "option" else None,
-                loc=loc,
-            )
         if node.keywords:
-            raise PyanttError(f"keyword arguments are not supported (call to `{name}`)", loc)
+            raise PyanttError(
+                f"keyword arguments are not supported (call to `{display}`)", loc
+            )
         if any(isinstance(a, ast.Starred) for a in node.args):
-            raise PyanttError(f"`*args` unpacking is not supported (call to `{name}`)", loc)
+            raise PyanttError(
+                f"`*args` unpacking is not supported (call to `{display}`)", loc
+            )
         if len(node.args) != len(sig.params):
             raise PyanttError(
-                f"`{name}` takes {len(sig.params)} argument(s), got {len(node.args)}", loc
+                f"`{display}` takes {len(sig.params)} argument(s), "
+                f"got {len(node.args)}",
+                loc,
             )
         args: list[Expr] = []
         for arg_node, param in zip(node.args, sig.params):
             arg = self._value_in(
                 arg_node, env, param.ty,
-                desc=f"argument `{param.name}` of `{name}` expects ",
+                desc=f"argument `{param.name}` of `{display}` expects ",
             )
             if arg.sort is not param.ty.sort or not tys_compatible(arg.ty, param.ty):
                 raise PyanttError(
-                    f"argument `{param.name}` of `{name}` expects {param.ty.value}, "
+                    f"argument `{param.name}` of `{display}` expects {param.ty.value}, "
                     f"got {arg.ty.value if arg.ty else arg.sort.value}",
                     Loc.from_node(arg_node),
                 )
             args.append(arg)
         return Expr(
-            "call", sig.return_ty.sort, children=tuple(args), value=name,
+            "call", sig.return_ty.sort, children=tuple(args), value=ref,
             loc=loc, ty=sig.return_ty,
         )
 
