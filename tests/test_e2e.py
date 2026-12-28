@@ -1044,6 +1044,130 @@ def f(xs: list[int]) -> int:
     assert result.returncode == 1
 
 
+# -- bounded quantification: all(... for i in pa.range(...)) ------------------
+
+
+def test_forall_index_domain_verifies(tmp_path):
+    """`all(P for i in pa.range(hi))` — a pure-arithmetic quantified goal
+    that omega closes after intro-ing the binders."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=all(v.result >= i for i in pa.range(v.result)),
+)
+def ident(n: int) -> int:
+    return n
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_forall_list_payload_verifies(tmp_path):
+    """`xs[i]` under the bound index is the `get_or` element payload —
+    `∀ i < len xs. xs[i] ≡ xs[i]` discharges by the `elements` ruleset."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=all(v.xs[i] == v.xs[i] for i in pa.range(pa.len(v.xs))),
+)
+def selfeq(xs: list[int]) -> int:
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_forall_element_form_verifies(tmp_path):
+    """`all(P for x in xs)` — the element form desugars to the same
+    `get_or` payload quantification."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=all(v.x == v.x for v.x in v.xs),
+)
+def selfeq(xs: list[int]) -> int:
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_forall_in_requires_verifies(tmp_path):
+    """A quantified `requires` is a pi-typed hypothesis — stateable and
+    checkable; the tactics don't instantiate it automatically."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=all(v.xs[i] >= 0 for i in pa.range(pa.len(v.xs))),
+    ensures=v.result == 0,
+)
+def f(xs: list[int]) -> int:
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_forall_list_clone_verifies(tmp_path):
+    """`result[i] ≡ xs[i]` for a `++`-only clone verifies: the loop's
+    `en` fact rewrites the helper to `[] ++ xs` and `elements` closes
+    `get_or ([] ++ xs) (up i) ≡ get_or xs (up i)`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=all(v.result[i] == v.xs[i] for i in pa.range(pa.len(v.xs))),
+)
+def ident(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x]
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_forall_shadowed_builder_unprovable(tmp_path):
+    """`∀ i. result[i] ≥ 0` where `result` is built by an
+    element-dependent delta (`x * x`) is true — squares are nonneg —
+    but discharging it needs an induction over the shadow spec-function
+    `E_j`, beyond the omega/grind cascade. This is the documented
+    automation boundary: such goals go through `?` holes, `tactics=`,
+    `@pa.lemma` or `pa.antt` (the manual channel)."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=all(v.result[i] >= 0 for i in pa.range(pa.len(v.result))),
+)
+def nonneg(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x * x]
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
 # -- pa.antt: external .antt declaration references ---------------------------
 
 

@@ -328,10 +328,14 @@ def sign(x: int) -> int | None:                    # → Option ℤ
   functions `E` — the element-sum/element-map — and the loop spec is a
   proved clause-style induction per accumulator. Contracts get
   `pa.len(xs)`, `xs[i]` (`get_elem?`, an `Option`), and list literals.
-  **Still open (6b):** per-element facts of a shadow (`E xs ≥ 0`,
-  `length (E xs) ≡ length xs`) are real list inductions the generated
-  specs don't emit — `E` stays opaque to the caller — and nothing like
-  quantification over elements exists. `native.List`'s `lengths`/
+  Bounded element quantification has since landed (Stage E4):
+  `all(P for i in pa.range(...))` / `all(P for x in v.xs)` in contracts
+  lower to a dependent product over the index domain, with bound-index
+  reads lowered to `get_or` payloads. **Still open (6b):** per-element
+  facts of a shadow (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are real
+  list inductions the generated specs don't emit — `E` stays opaque to
+  the caller — so quantified goals over `E`-built results exceed the
+  cascade (plain `++` clones do verify). `native.List`'s `lengths`/
   `elements` rulesets cover the lemma-library gap for the emitted
   proofs; richer element-wise specs want user-provable generated
   lemmas or the manual channel.

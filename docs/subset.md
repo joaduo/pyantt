@@ -144,7 +144,34 @@ v = pa.var  # optional alias, module level, before the def
   `v.xs[0] == 5` compares `Option`-wise: the plain side is implicitly
   `some`-wrapped, matching `pa.some(5)`. List literals in contracts
   (`v.result == [1, 2]`) work element-type-checked. Ordering ops on
-  lists stay rejected; there is no quantification over elements (§3.1).
+  lists stay rejected; bounded element quantification is `all(...)`
+  with a generator expression (next bullet).
+- **Bounded quantification — `all(<prop> for <i> in <domain>)`**: a
+  generator expression as the single argument to `all`/`pa.all` lowers
+  to the dependent product `(i : ℤ) → (lo ≤ i) → (i < hi) → P`.
+  Domains: `pa.range(hi)` / `pa.range(lo, hi)` (1–2 `int` bounds, no
+  step — the bound `i` is an `int` on the index domain) or `for x in
+  v.xs` element form, which desugars to `pa.range(0, pa.len(v.xs))`
+  with `x` bound to the `get_or` *payload* of `v.xs` at index `i` —
+  so `all(v.x >= 0 for v.x in v.xs)` means "every element ≥ 0", no
+  `Option` in sight. The element form's target accepts `x` or
+  `v.x` (and `v` alias) interchangeably. Under a bound index `i`,
+  `v.xs[i]` reads the element payload too (`get_or`, INT-sorted) —
+  *not* `get_elem?` — so `v.xs[i] == 5` is a plain `int` comparison,
+  unlike the un-bound `v.xs[i]` which stays `Option`-sorted. The
+  binder must be a fresh name (no shadowing params or `result`), and
+  `for` clauses are single (`for i in … for j in …` is rejected);
+  nested `all` genexps work. Restrictions: no `if` clauses, no
+  `async`, the body must be a proposition, and `any(...)` genexps are
+  rejected (no existentials). The tactics intro the pi-binders, so
+  linear goals under the bound index close via `omega`; same-list
+  element facts close via `elements`. The quantified `result[i]`
+  pattern over `++`-built lists verifies when the loop's `en` fact
+  reduces the helper (`v.result[i] == v.xs[i]` on `out += [x]`
+  clones); element-dependent builders (`out += [x * x]` — the shadow
+  `E` functions) stay beyond the cascade and go to the manual channel
+  (`?` holes, `tactics=`, `@pa.lemma`, `pa.antt`). See
+  `examples/bounded_forall.py`.
 - **`pa.abs` / `pa.min` / `pa.max` in contracts**: same lowering as the
   bare builtins in bodies — `ite` chains on `ℤ` or `RattleIeee.Float`
   (n-ary `pa.min`/`pa.max` fold left-to-right). Note `pa.abs(v.x)` on a
@@ -387,8 +414,9 @@ Two consequences worth stating plainly:
 - **PyAnTT is a strict subset of what Rattle can even express.** There
   is no way to state "the output is a permutation of the input", "this
   loop preserves `i ≤ len`", or a `while` variant — the IR has lists
-  but no heap, no quantifiers, and no unbounded loops (self-recursion
-  does verify, via `decreases=` measures).
+  and single-binder `all` quantification but no heap, no existentials,
+  and no unbounded loops (self-recursion does verify, via `decreases=`
+  measures).
 - **Rattle's answer to a hard goal is "prove it yourself".** Rattle
   generates open goals with the facts in scope and expects the user to
   discharge them with lemmas and tactics. PyAnTT emits one fixed tactic
@@ -409,21 +437,24 @@ situations with different fixes.
 The contract language only sees parameters, `result`, `old`, `all`,
 `any`, arithmetic, comparisons and the logical connectives. Consequently:
 
-- No quantification: "for all `i`, `result[i] == x[i]`" cannot be
-  said (list elements are reachable only one literal index at a time).
+- Quantification is bounded and universal-only: `all(P for i in
+  pa.range(...))` and the `for x in v.xs` element form cover
+  "for all `i`, `result[i] == xs[i]`"-style statements (§1), but
+  existentials (`any(...)` genexps), multi-generator nests, and
+  filtered (`if`) comprehensions cannot be said.
 - No calling *functions* in contracts: a contract cannot mention another
   contract function, so `ensures` of `f` cannot name `g` (bodies may
   call `g` — the caller reasons through `g`'s contract, never its
   body). The exception is `@pa.spec`/`@pa.lemma` propositions, which are
   transparent abbreviations — `requires=my_spec(pa.var.x)` works (§1).
-- No quantification over list elements: `list[T]` values exist and
-  `pa.len`/literal indexing (`v.xs[i]`, an `Option`) are contract-level,
-  but "for all `i`, `xs[i] ≥ 0`" cannot be said — per-element facts of
-  a loop's shadow `E` (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are
-  real list inductions that the generated specs do not emit (the
+- Quantified per-element facts of a loop's shadow `E` stay unprovable
+  automatically: `all(v.result[i] >= 0 ...)` can now be *said*, and it
+  verifies when the loop's `en` fact rewrites the helper away (the
+  `out += [x]` clone), but `E`-summarized builders (`out += [x * x]`)
+  need real list inductions the generated specs do not emit (the
   element-delta spec stops at `a_final ≡ a₀ + E xs`, with `E` opaque to
-  the caller). Records and enums do not exist either — nothing
-  user-defined.
+  the caller) — the manual channel covers them. Records and enums do
+  not exist either — nothing user-defined.
 - No state: nothing like Rattle's `now`/`old`/`new`, so frame and
   mutation properties do not exist here.
 - `pa.old` is a no-op (parameters are immutable), so it cannot express

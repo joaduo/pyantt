@@ -26,7 +26,7 @@ import ast
 from pathlib import Path
 
 from .errors import Loc, PyanttError
-from .ir import AnttRef, Expr, Sort, Ty, promote_int_literal, tys_compatible
+from .ir import AnttRef, Expr, Sort, Ty, dead_expr, promote_int_literal, tys_compatible
 
 INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
 FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
@@ -154,7 +154,11 @@ class ContractContext:
     `imported` holds names brought in by ordinary `import`/`from … import`
     statements — using one as a call is a cross-module spec application,
     which is rejected. `in_spec` marks translation of a spec's own body:
-    `pa.var.result` has no call-site meaning there and is rejected."""
+    `pa.var.result` has no call-site meaning there and is rejected.
+    `bound` holds the bound variables of enclosing `all(...)` generators —
+    each name maps to the term it stands for: an index `var` node for a
+    `pa.range(...)` domain, or a `getor` element payload for a list
+    domain."""
 
     def __init__(
         self,
@@ -177,6 +181,7 @@ class ContractContext:
         self.specs = specs if specs is not None else {}
         self.imported = imported
         self.in_spec = in_spec
+        self.bound: dict[str, Expr] = {}
 
 
 def translate_contract(node: ast.expr, ctx: ContractContext) -> Expr:
@@ -278,6 +283,22 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                     "(`xs[i]` is `get_elem? xs (up i)` — `up` clamps at 0)",
                     Loc.from_node(node.slice),
                 )
+            if (
+                idx.kind == "var"
+                and str(idx.value) in ctx.bound
+                and inner.ty.args
+            ):
+                # `xs[i]` under a bounded quantifier whose `i` is bound:
+                # the domain guard `lo ≤ i < hi` is meant to keep the
+                # index in range, so the element itself is what's being
+                # talked about — read the `get_or` payload (a dead value
+                # where out of range) rather than `get_elem?`'s `Option`.
+                elem_ty = inner.ty.args[0]
+                return Expr(
+                    "getor", elem_ty.sort,
+                    children=(inner, idx, dead_expr(elem_ty)), loc=loc,
+                    ty=elem_ty,
+                )
             elem = inner.ty.args[0] if inner.ty.args else None
             return Expr(
                 "getelem", Sort.OPTION, children=(inner, idx), loc=loc,
@@ -292,8 +313,12 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         return Expr.proj(inner, tuple_index(node.slice, inner.ty, loc), loc=loc)
 
     if isinstance(node, ast.Name):
+        bound = ctx.bound.get(node.id)
+        if bound is not None:
+            return bound
         raise PyanttError(
-            "bare names are not allowed in contracts; use `pa.var.<parameter>`", loc
+            "bare names are not allowed in contracts; use `pa.var.<parameter>` "
+            "(bound variables of `all(...)` generators are the exception)", loc
         )
 
     if isinstance(node, ast.Attribute):
@@ -307,6 +332,13 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
 
     if isinstance(node, ast.Call):
         return _translate_call(node, ctx)
+
+    if isinstance(node, ast.GeneratorExp):
+        raise PyanttError(
+            "generator expressions are only supported as the single argument "
+            "of `all(...)`: `all(<prop> for i in pa.range(...))`",
+            loc,
+        )
 
     if isinstance(node, ast.Compare):
         return _translate_compare(node, ctx)
@@ -534,7 +566,8 @@ def promote_pair(left: Expr, right: Expr, loc: Loc) -> tuple[Expr, Expr]:
 
 
 def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
-    """`pa.var.<name>` / `<alias>.<name>`: parameters and `result`."""
+    """`pa.var.<name>` / `<alias>.<name>`: parameters, `result` and the
+    bound variables of enclosing `all(...)` generators."""
     if attr == "result":
         if ctx.in_requires:
             raise PyanttError("`pa.var.result` cannot be used in `requires`", loc)
@@ -545,6 +578,9 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
                 loc,
             )
         return Expr.result(ctx.return_ty, loc=loc)
+    bound = ctx.bound.get(attr)
+    if bound is not None:
+        return bound
     if attr in ctx.params:
         return Expr.var(attr, ctx.params[attr], loc=loc)
     raise PyanttError(
@@ -556,7 +592,7 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
 def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     if attr in (
         "old", "all", "any", "some", "is_some", "is_none", "len",
-        "abs", "min", "max",
+        "abs", "min", "max", "range",
     ):
         raise PyanttError(f"`pa.{attr}` must be called: `pa.{attr}(...)`", loc)
     if attr == "antt":
@@ -576,7 +612,7 @@ def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     raise PyanttError(
         f"unknown contract symbol `pa.{attr}`; expected `var`, `old`, `all`, `any`, "
         "`some`, `is_some`, `is_none`, `none`, `len`, `abs`, `min`, `max`, `antt`, "
-        "`requires` or `ensures` — parameters live under `pa.var`",
+        "`range`, `requires` or `ensures` — parameters live under `pa.var`",
         loc,
     )
 
@@ -735,16 +771,39 @@ def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
     )
 
 
+def _genexp_arg(node: ast.Call) -> ast.GeneratorExp | None:
+    """The sole `GeneratorExp` argument of a call, or None."""
+    if node.keywords or len(node.args) != 1:
+        return None
+    arg = node.args[0]
+    return arg if isinstance(arg, ast.GeneratorExp) else None
+
+
 def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
     loc = Loc.from_node(node)
     func = node.func
     if isinstance(func, ast.Call):
         return _translate_antt_ref(node, ctx)
     if isinstance(func, ast.Name):
+        genexp = _genexp_arg(node)
+        if func.id == "all" and genexp is not None:
+            return _translate_forall(genexp, ctx)
+        if func.id == "any" and genexp is not None:
+            raise PyanttError(
+                "bounded `any` (existential quantification) is not supported — "
+                "only `all(...)` generators",
+                loc,
+            )
         return _translate_spec_call(node, ctx)
     if not (isinstance(func, ast.Attribute) and _is_module(func.value, ctx)):
         raise PyanttError(_CALLABLE, loc)
     kind = func.attr
+    if kind == "range":
+        raise PyanttError(
+            "`pa.range(...)` is only valid as the iterable of an `all(...)` "
+            "generator: `all(<prop> for i in pa.range(hi))`",
+            loc,
+        )
     if kind == "antt":
         _antt_ref(node, ctx)  # validates path/decl so the error is precise
         raise PyanttError(
@@ -798,11 +857,129 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
             raise PyanttError("`pa.old` applies to values (int or bool), not propositions", loc)
         return Expr.old(inner, loc=loc)
     if kind in ("all", "any"):
+        genexp = _genexp_arg(node)
+        if genexp is not None:
+            if kind == "any":
+                raise PyanttError(
+                    "bounded `pa.any` (existential quantification) is not "
+                    "supported — only `all(...)` generators",
+                    loc,
+                )
+            return _translate_forall(genexp, ctx)
         if node.keywords:
             raise PyanttError(f"`pa.{kind}` takes only positional arguments", loc)
         args = tuple(as_prop(_translate(a, ctx), ctx) for a in node.args)
         return Expr.all_of(args, loc=loc) if kind == "all" else Expr.any_of(args, loc=loc)
     raise PyanttError(f"unsupported contract call `pa.{kind}(...)`", loc)
+
+
+def _pa_range_bounds(node: ast.Call, ctx: ContractContext) -> tuple[Expr, Expr]:
+    """`pa.range(hi)` / `pa.range(lo, hi)` -> the `lo ≤ i < hi` domain
+    bounds (INT-sorted)."""
+    loc = Loc.from_node(node)
+    if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
+        raise PyanttError("`pa.range` takes positional arguments only", loc)
+    if len(node.args) not in (1, 2):
+        raise PyanttError(
+            "`pa.range` takes one or two arguments: `pa.range(hi)` or "
+            "`pa.range(lo, hi)` (a `step` is not supported)",
+            loc,
+        )
+    bounds = [_translate(a, ctx) for a in node.args]
+    for b, a in zip(bounds, node.args):
+        if b.sort is not Sort.INT:
+            raise PyanttError(
+                "`pa.range` bounds must be int", Loc.from_node(a)
+            )
+    lo = bounds[0] if len(bounds) == 2 else Expr.const(0, loc=loc)
+    hi = bounds[-1]
+    return lo, hi
+
+
+def _is_pa_range(node: ast.expr, ctx: ContractContext) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "range"
+        and _is_module(node.func.value, ctx)
+    )
+
+
+def _translate_forall(gen: ast.GeneratorExp, ctx: ContractContext) -> Expr:
+    """`all(<prop> for <target> in <domain>)` -> a `forall` PROP node.
+
+    The domain is `pa.range(hi)`/`pa.range(lo, hi)` (index quantification
+    — the binder is a fresh ℤ variable, and `xs[i]` inside the body reads
+    the element payload) or a `list[T]` expression (element
+    quantification — the binder stands for the `get_or` payload
+    `xs[i]`, desugared to `pa.range(0, len xs)`).
+    """
+    loc = Loc.from_node(gen)
+    if len(gen.generators) != 1:
+        raise PyanttError(
+            "quantified generators support exactly one `for` clause", loc
+        )
+    comp = gen.generators[0]
+    if comp.is_async:
+        raise PyanttError(
+            "`async for` is not supported in contracts", Loc.from_node(comp.target)
+        )
+    if comp.ifs:
+        raise PyanttError(
+            "`if` clauses are not supported in quantified generators",
+            Loc.from_node(comp.ifs[0]),
+        )
+    target = comp.target
+    if isinstance(target, ast.Name):
+        name = target.id
+    elif isinstance(target, ast.Attribute) and _is_var_ns(target.value, ctx):
+        name = target.attr
+    else:
+        raise PyanttError(
+            "the `for` target must be a name or `pa.var.<name>`",
+            Loc.from_node(target),
+        )
+    if name == "result" or name in ctx.params:
+        raise PyanttError(
+            f"the `for` target `{name}` is not a fresh variable — bound "
+            "variables may not reuse `result` or a parameter name",
+            Loc.from_node(target),
+        )
+
+    it = comp.iter
+    if _is_pa_range(it, ctx):
+        lo, hi = _pa_range_bounds(it, ctx)
+        bound: Expr = Expr.var(name, Ty.INT, loc=Loc.from_node(target))
+    else:
+        src = _translate(it, ctx)
+        if src.ty is None or src.ty.kind != "list" or not src.ty.args:
+            raise PyanttError(
+                "the iterated domain must be `pa.range(...)` or a `list[T]` "
+                f"value (got {src.ty.value if src.ty is not None else src.sort.value})",
+                Loc.from_node(it),
+            )
+        elem_ty = src.ty.args[0]
+        lo = Expr.const(0, loc=loc)
+        hi = Expr("len", Sort.INT, children=(src,), loc=loc, ty=Ty.INT)
+        bound = Expr(
+            "getor", elem_ty.sort,
+            children=(
+                src,
+                Expr.var(name, Ty.INT, loc=Loc.from_node(target)),
+                dead_expr(elem_ty),
+            ),
+            loc=loc, ty=elem_ty,
+        )
+    prev = ctx.bound.get(name)
+    ctx.bound[name] = bound
+    try:
+        body = as_prop(_translate(gen.elt, ctx), ctx)
+    finally:
+        if prev is None:
+            del ctx.bound[name]
+        else:
+            ctx.bound[name] = prev
+    return Expr.forall(name, lo, hi, body, loc=loc)
 
 
 def _operand_sort(left: Expr, right: Expr, loc: Loc) -> Sort:

@@ -2195,6 +2195,339 @@ def f(xs: list[int]) -> int:
     assert "some" in antt
 
 
+# -- bounded quantification: all(... for i in pa.range(...)) ------------------
+
+
+def test_forall_parses_range_domain(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] >= 0 for i in pa.range(pa.len(v.xs))))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    q = fns[0].ensures[0]
+    assert q.kind == "forall" and q.sort is Sort.PROP and q.value == "i"
+    lo, hi, body = q.children
+    assert lo.kind == "const" and lo.value == 0
+    assert hi.kind == "len"
+    assert body.kind == "cmp" and body.value == ">="
+    # `xs[i]` under the bound index reads the element payload, not `get_elem?`
+    elem = body.children[0]
+    assert elem.kind == "getor" and elem.sort is Sort.INT
+    assert elem.children[1].kind == "var" and elem.children[1].value == "i"
+
+
+def test_forall_two_arg_range(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] >= 0 for i in pa.range(1, pa.len(v.xs))))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    q = fns[0].ensures[0]
+    lo, hi, _ = q.children
+    assert lo.kind == "const" and lo.value == 1
+    assert hi.kind == "len"
+
+
+def test_forall_pa_all_form(tmp_path):
+    """`pa.all(<genexp>)` lowers the same way as bare `all(...)`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=pa.all(v.xs[i] >= 0 for i in pa.range(3)))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    q = fns[0].ensures[0]
+    assert q.kind == "forall"
+    assert q.children[1].kind == "const" and q.children[1].value == 3
+
+
+def test_forall_element_form(tmp_path):
+    """`all(P for x in xs)` desugars to `pa.range(0, len xs)` with `x`
+    bound to the `get_or` payload."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.x >= 0 for v.x in v.xs))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    q = fns[0].ensures[0]
+    assert q.kind == "forall" and q.value == "x"
+    lo, hi, body = q.children
+    assert lo.kind == "const" and lo.value == 0
+    assert hi.kind == "len"
+    elem = body.children[0]
+    assert elem.kind == "getor"
+    assert elem.children[1].kind == "var" and elem.children[1].value == "x"
+
+
+def test_forall_element_form_bare_target(tmp_path):
+    """The element target may also be a bare name."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(x >= 0 for x in v.xs))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    assert fns[0].ensures[0].kind == "forall"
+
+
+def test_forall_in_requires(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=all(v.xs[i] >= 0 for i in pa.range(pa.len(v.xs))),
+    ensures=v.result == 0,
+)
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    assert fns[0].requires[0].kind == "forall"
+
+
+def test_forall_nested(tmp_path):
+    """Enclosing bound variables stay usable inside a nested `all`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=all(all(v.xs[i] >= j for j in pa.range(3)) for i in pa.range(pa.len(v.xs))),
+)
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    outer = fns[0].ensures[0]
+    assert outer.kind == "forall" and outer.value == "i"
+    inner = outer.children[2]
+    assert inner.kind == "forall" and inner.value == "j"
+
+
+def test_forall_rejects_param_binder(tmp_path):
+    with pytest.raises(PyanttError, match="fresh variable"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[xs] >= 0 for xs in pa.range(3)))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_result_binder(tmp_path):
+    with pytest.raises(PyanttError, match="result"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(result >= 0 for result in pa.range(3)))
+def f(x: int) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_multiple_fors(tmp_path):
+    with pytest.raises(PyanttError, match="exactly one `for` clause"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(i + j >= 0 for i in pa.range(3) for j in pa.range(3)))
+def f(x: int) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_if_clause(tmp_path):
+    with pytest.raises(PyanttError, match="`if` clauses"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] >= 0 for i in pa.range(3) if i > 0))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_tuple_target(tmp_path):
+    with pytest.raises(PyanttError, match="`for` target"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(a >= 0 for (a, b) in v.xs))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_step_and_extra_args(tmp_path):
+    with pytest.raises(PyanttError, match="one or two arguments"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] >= 0 for i in pa.range(0, 3, 1)))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_non_int_bound(tmp_path):
+    with pytest.raises(PyanttError, match="bounds must be int"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] >= 0 for i in pa.range(v.xs)))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_non_list_iter(tmp_path):
+    with pytest.raises(PyanttError, match="`pa.range\\(\\.\\.\\.\\)` or a `list\\[T\\]`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(i >= 0 for i in v.n))
+def f(n: int) -> int:
+    return 0
+"""))
+
+
+def test_forall_rejects_unknown_list_elem_ty(tmp_path):
+    with pytest.raises(PyanttError, match="`list\\[T\\]`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(x >= 0 for x in []))
+def f(n: int) -> int:
+    return 0
+"""))
+
+
+def test_forall_pa_range_outside_generator(tmp_path):
+    with pytest.raises(PyanttError, match="only valid as the iterable"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=pa.range(3) == 3)
+def f(n: int) -> int:
+    return 0
+"""))
+
+
+def test_bare_genexp_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="only supported as the single argument"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=(v.xs[i] >= 0 for i in pa.range(3)))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_any_genexp_rejected(tmp_path):
+    for fn_ in ("any", "pa.any"):
+        with pytest.raises(PyanttError, match="existential"):
+            parse_file(write(tmp_path, f"""
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures={fn_}(v.xs[i] >= 0 for i in pa.range(3)))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_forall_render_smoke(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] >= 0 for i in pa.range(pa.len(v.xs))))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "(i : ℤ)" in antt
+    assert "≤ i" in antt and "i <" in antt
+    assert "lget_or" in antt and "up" in antt
+
+
+def test_forall_result_under_binder(tmp_path):
+    """`v.result` renders `f <params>` — the bound `i` must not leak in."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.result[i] == i for i in pa.range(pa.len(v.result))))
+def f(n: int) -> list[int]:
+    return []
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "of_nat (length (f n))" in antt
+    assert "f n i" not in antt
+
+
+def test_forall_binder_avoids_fn_name(tmp_path):
+    """A binder named like the function must be renamed, not shadow it."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.result[f] == f for f in pa.range(pa.len(v.result))))
+def f(n: int) -> list[int]:
+    return []
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "(f_1 : ℤ)" in antt
+    assert "(f : ℤ)" not in antt
+
+
 # -- pa.antt: external .antt declaration references ---------------------------
 
 

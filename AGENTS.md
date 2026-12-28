@@ -219,6 +219,17 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   is rejected (a proposition, not a value read — use `for x in xs`);
   `==`/`!=` on lists is rejected — no Bool decider (tuples/Options
   do have one).
+- Bounded quantification: `all(<prop> for i in pa.range(lo, hi))` and
+  `all(<prop> for x in v.xs)` (bare `all` or `pa.all`, single generator,
+  no `if`) → `forall` IR node, rendered `(i : ℤ) → lo ≤ i → i < hi → P`.
+  Element form desugars to the index domain `0 ≤ i < len xs` with `x`
+  bound to the `get_or` payload; under a bound index `i`, `v.xs[i]` is
+  also `get_or` (INT), not `get_elem?`. Bound vars live in
+  `ctx.bound`; `result` renders via `ctx.result_args` (separate from
+  `param_names`, which forall binders temporarily join). `any` genexps
+  and bare genexps are rejected. Cascade closes linear/same-list goals
+  under the binder; shadow-`E` builder quantification is the documented
+  boundary → manual channel.
 - `pa.antt(path, decl)(args…)` in requires/ensures is the escape hatch
   for hand-written AnTT: `contracts.py` validates the call shape (both
   args literal strings, path relative to the checked file, `.antt`

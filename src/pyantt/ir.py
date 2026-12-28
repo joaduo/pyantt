@@ -172,6 +172,13 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   pnot     children: (e,)            propositional not (¬)
 #   iff      children: (l, r)          propositional equality of props (↔)
 #   coerce   children: (e,)            Bool -> Prop coercion (`e ≡ true`)
+#   forall   value: str binder name, children: (lo, hi, body) — bounded
+#            universal quantification `all(body for i in pa.range(lo,
+#            hi))`, rendered as the dependent product `(i : ℤ) → lo ≤ i →
+#            i < hi → body`; the binder is a fresh name (never a
+#            parameter). The element form `all(P for x in xs)` desugars
+#            to the same node over `pa.range(0, len xs)` with `x` bound
+#            to the `getor` payload `lget_or xs (up i) <dead>`.
 #   anttref  value: AnttRef(path, decl), children: arg Exprs —
 #            `pa.antt(path, decl)(args)`: a declaration in an external
 #            `.antt` file, emitted verbatim (`decl args…`); sort PROP
@@ -285,6 +292,10 @@ class Expr:
     @staticmethod
     def anttref(ref: "AnttRef", args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
         return Expr("anttref", Sort.PROP, children=args, value=ref, loc=loc)
+
+    @staticmethod
+    def forall(binder: str, lo: "Expr", hi: "Expr", body: "Expr", loc: Loc | None = None) -> "Expr":
+        return Expr("forall", Sort.PROP, children=(lo, hi, body), value=binder, loc=loc)
 
 
 def promote_int_literal(e: Expr) -> Expr | None:

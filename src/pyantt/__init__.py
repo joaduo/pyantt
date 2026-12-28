@@ -49,6 +49,11 @@ class _Symbol:
     __neg__ = __pos__ = _op
     __getitem__ = _op
 
+    def __iter__(self):
+        # `all(... for i in pa.range(...))` evaluates at import: iterating
+        # a symbol yields nothing, so `all`/`any` see an empty domain.
+        return iter(())
+
 
 class _PaModule:
     """The ``pa`` namespace: attribute access yields contract symbols."""

@@ -143,6 +143,9 @@ class _RenderCtx:
     self_pyname: str = ""  # python name of the recursive function
     worker_name: str = ""  # antt name of its fuel-taking worker `f_rec`
     fuel_name: str = ""  # antt name of the fuel binder in scope ("" = none)
+    # `result` renders `f <params>` — the param binders only (forall
+    # binders pushed into `param_names` during rendering must not leak in).
+    result_args: str = ""
 
     def use(self, antt_name: str) -> None:
         if antt_name in _IMPORT_ALIAS:
@@ -242,7 +245,7 @@ class _Renderer:
             self.ctx.use("of_nat")
             return f"of_nat ({self.render(e.children[0])})"
         if kind == "result":
-            args = " ".join(self.ctx.param_names.values())
+            args = self.ctx.result_args
             if self.ctx.fuel_name:
                 # worker spec: `result` means `f_rec <fuel> <params>`
                 args = f"{self.ctx.fuel_name} {args}".rstrip()
@@ -363,6 +366,31 @@ class _Renderer:
             self.ctx.use("◌≡◌")
             self.ctx.use("true")
             return f"({self.render(e.children[0])} ≡ true)"
+        if kind == "forall":
+            # `all(P for i in pa.range(lo, hi))` — bounded quantification
+            # is a dependent product: `(i : ℤ) → lo ≤ i → i < hi → P`.
+            # The binder scopes over `body` only — lo/hi render in the
+            # enclosing scope.
+            lo, hi, body = e.children
+            key = str(e.value)
+            ctx = self.ctx
+            lo_s, hi_s = self.render(lo), self.render(hi)
+            b = sanitize(key or "i", self._binder_taken())
+            old = ctx.param_names.get(key)
+            ctx.param_names[key] = b
+            try:
+                body_s = self.render(body)
+            finally:
+                if old is None:
+                    del ctx.param_names[key]
+                else:
+                    ctx.param_names[key] = old
+            ctx.use("ℤ")
+            ctx.use("◌≤◌")
+            ctx.use("◌<◌")
+            return (
+                f"(({b} : ℤ) → ({lo_s} ≤ {b}) → ({b} < {hi_s}) → ({body_s}))"
+            )
         if kind == "all":
             parts = [self.render(c) for c in e.children]
             if not parts:
@@ -378,6 +406,26 @@ class _Renderer:
                 acc = f"({p} ⊎ {acc})"
             return acc
         raise PyanttError(f"cannot render IR node {kind!r}", e.loc)
+
+    def _binder_taken(self) -> set[str]:
+        """Names a `forall` binder must not shadow: everything in scope —
+        params, enclosing binders and every emitted decl name (the
+        function's own name included: `result` renders as `f args`)."""
+        ctx = self.ctx
+        assert ctx is not None
+        taken = set(ctx.param_names.values())
+        for m in (
+            ctx.antt_names,
+            ctx.spec_names,
+            ctx.loop_names,
+            ctx.loop_spec_names,
+            ctx.spec_abbrev_names,
+        ):
+            taken.update(m.values())
+        taken.update(ctx.shadow_names.values())
+        taken.update((ctx.fn_name, ctx.worker_name))
+        taken.discard("")
+        return taken
 
     def _app_args(self, children: tuple[Expr, ...]) -> str:
         """Function-application arguments, space-separated.
@@ -519,6 +567,7 @@ class _Renderer:
         (earlier lemmas are available to it as tactic entries)."""
         assert self.ctx is not None
         self.ctx.param_names = param_names
+        self.ctx.result_args = " ".join(param_names.values())
         lines: list[str] = []
         if decl.loc:
             lines.append(f"-- {decl.module}.py:{decl.loc.line} @pa.{decl.kind}")
@@ -591,6 +640,7 @@ class _Renderer:
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
+        self.ctx.result_args = " ".join(param_names.values())
         self.ctx.self_pyname = ""
         self.ctx.fuel_name = ""
 
@@ -670,6 +720,7 @@ class _Renderer:
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
+        self.ctx.result_args = " ".join(param_names.values())
         self.ctx.self_pyname = ""
         self.ctx.fuel_name = ""
         f_name = param_names[LOOP_FUEL]
@@ -805,6 +856,7 @@ class _Renderer:
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
+        self.ctx.result_args = " ".join(param_names.values())
         self.ctx.self_pyname = ""
         self.ctx.fuel_name = ""
 
@@ -987,6 +1039,7 @@ class _Renderer:
         ctx = self.ctx
         ctx.fn_name = antt_name
         ctx.param_names = param_names
+        ctx.result_args = " ".join(param_names.values())
         ctx.self_pyname = fn.name
         ctx.worker_name = worker_name
         ctx.fuel_name = ""
@@ -1171,6 +1224,7 @@ class _Renderer:
         assert ctx is not None
         ctx.fn_name = name
         ctx.param_names = param_names
+        ctx.result_args = " ".join(param_names.values())
         ctx.self_pyname = ""
         ctx.fuel_name = ""
         goal = _bool_prop(cond, True)
