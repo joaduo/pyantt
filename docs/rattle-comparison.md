@@ -36,7 +36,10 @@ def max_of(x: int, y: int) -> int:
 Same shape: pure function, `if`, comparison postcondition. Differences
 already visible: Rattle's `u8` wraps at 255 (specs must reason about
 overflow or use `wrapping_add`); PyAnTT's `int` is unbounded `ℤ`, which
-is *closer to Python* and avoids overflow goals entirely.
+is *closer to Python* and avoids overflow goals entirely. Since Stage
+E13 an opt-in fixed-width analogue exists — `class U8(int)` carrying
+`__pa_bounds__ = (0, 256)` — but it keeps the no-wraparound model:
+out-of-range results are *verification failures*, not wraps.
 
 ## 2. Function calls and composition — ✅ landed
 
@@ -379,6 +382,7 @@ covered. `nonlocal`/`global` stay rejected.
 | `raise` / exceptions | `Result`, panics (`#[never_panics]`) | Map `-> T` + `raise` paths to partiality; `ensures` already means "if it returns" |
 | `&`, `|`, `^`, `<<`, `>>` on ints | `bit_and`, `x * 2^k`, `native.Bits` | Two's-complement on unbounded `ℤ` is messy for negatives — restrict to `requires` nonneg or reject |
 | `str`, f-strings | `&str` → byte `List` | Landed (E12): `str`/`bytes` → `List ℤ` code points; f-strings still out |
+| `u8`/`i32` fixed-width ints | Rattle's native width types | Landed (E13): `class X(int)` + `__pa_bounds__` — `ℤ` values, bounds as generated contract clauses (no wraparound; overflow = rejection). `dict`/`set` wrappers deferred |
 | `min`/`max`/`abs` builtins | `native.Int` has `max`/`min`/`abs` | **Cheap win**: map builtins to library names |
 | `range`, `len` | — | `range` only inside the §3 bounded-`for` translation |
 | `print`/IO | `#[unconfined]`, IO contracts | Out of scope — verification-only tool |

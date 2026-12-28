@@ -136,16 +136,20 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `str`/`bytes` → `List ℤ` (code points — `Ty.STR`/`Ty.BYTES` are
   `list`-sorted `Ty`s carrying an element `Ty.INT`; `ty.listish`
   covers all three), `tuple[…]` → flat `×`, `Optional`/`T | None` →
-  `Option`, `list[T]` → `List T`. Semantic deltas (`//`/`%` Euclidean vs Python floor,
+  `Option`, `list[T]` → `List T`, `class X(int)` with `__pa_bounds__`
+  → `ℤ` plus generated `lo ≤ ·`/`· < hi` boundary clauses (`Ty.bounded`
+  / `bint`). Semantic deltas (`//`/`%` Euclidean vs Python floor,
   `x//0 == 0`, `**` literal-ℕ exponent, implicit `some` wrap in
-  `-> T | None`) are documented in `docs/subset.md` §3.3 — keep them
+  `-> T | None`, `bint` bound-as-certificate semantics) are documented
+  in `docs/subset.md` §3.3 — keep them
   accurate when adding features.
-- `Ty` is a frozen dataclass `Ty(kind, args, name, fields)` with custom
+- `Ty` is a frozen dataclass `Ty(kind, args, name, fields, module,
+  bounds)` with custom
   `__eq__`/`__hash__` — scalar singletons
   `Ty.INT`/`Ty.BOOL`/`Ty.FLOAT` survive as `ClassVar`s (so `ty is
   Ty.INT` still works) and `Ty.tuple(*a)`/`Ty.option(a)`/`Ty.list(a)`
   build the parameterized kinds; `Sort` gains
-  `TUPLE`/`OPTION`/`LIST`/`RECORD`.
+  `TUPLE`/`OPTION`/`LIST`/`RECORD` (`bint` keeps `INT`).
   `Expr.ty` is the
   frontend's refined type (PROP nodes leave it `None`) — compare via
   `tys_compatible`, which lets the frontend reject
@@ -176,6 +180,22 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   bodies and contracts, `==`/`!=` on records reuse the fieldwise
   `_eq_decider`. `isinstance`, `dataclasses.replace`/`fields`, and
   ordering on records are rejected.
+- Since Stage E13 `class X(int)` with a `__pa_bounds__ = (lo, hi)`
+  class-var registers a `bint` `Ty` (`Ty.bounded` — nominal like a
+  record: `(kind, name, module, args, bounds)`; missing/malformed
+  bounds register the rejection message). Values are `ℤ`-sorted — the
+  half-open range becomes generated contract clauses:
+  `contracts.bound_clauses` walks the ty (direct `lo ≤ x`/`x < hi`,
+  `.j`/`attr` components, `(o ≡ none) ⊎ …` payloads, `∀ i ∈ [0, len)`
+  list elements via `getor`) and `_extract_function` prepends them to
+  `requires` and appends them to `ensures`. `X(e)` lowers through
+  `contracts.bounded_literal` (one int arg, literal range-checked);
+  `int`↔`bint` interconvert via `tys_compatible` (int-family +
+  elementwise `tuple`/`option`/`list`) with `_expect` retyping the
+  term and eagerly rejecting out-of-range literals — the certificate
+  is only re-verified at boundaries, never tracked through arithmetic.
+  `bint` params count as `decreases=` auto-measures; `dict`/`set`
+  wrappers are deferred (no assoc-list encoding).
 - Since Stage E8 the unit of checking is a **package**: `check`/`emit`
   take files or a directory; every `*.py` under the single checked root
   (a dir arg is the root; file args contribute their parent — all roots

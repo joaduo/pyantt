@@ -2439,3 +2439,160 @@ def sub(x: Fraction, y: Fraction) -> Fraction:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
+
+
+# ---------------------------------------------------------------------------
+# Stage E13: bounded-int wrappers — `class X(int)` with `__pa_bounds__`
+# ---------------------------------------------------------------------------
+
+_BINT_E2E = """
+import pyantt as pa
+v = pa.var
+
+class U8(int):
+    __pa_bounds__ = (0, 256)
+
+class I8(int):
+    __pa_bounds__ = (-128, 128)
+"""
+
+
+def test_bint_add_verifies(tmp_path):
+    """Generated bound requires feed the `-> U8` ensures."""
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract(requires=v.a + v.b < 256)
+def add(a: U8, b: U8) -> U8:
+    return a + b
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_saturating_verifies(tmp_path):
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def saturating_add(a: U8, b: U8) -> U8:
+    s = a + b
+    if s > 255:
+        return 255
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_halve_division_verifies(tmp_path):
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def halve(x: U8) -> U8:
+    return x // 2
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_signed_bounds_verify(tmp_path):
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def shift(p: I8) -> int:
+    return p + 128
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_call_site_bounds_discharged(tmp_path):
+    """Calling `add` with constructor-wrapped literals discharges both the
+    generated bound requires and the user clause."""
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract(requires=v.a + v.b < 256)
+def add(a: U8, b: U8) -> U8:
+    return a + b
+
+@pa.contract()
+def use() -> int:
+    return add(U8(3), U8(250))
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_call_site_bound_rejected(tmp_path):
+    """`add(U8(200), U8(200))` — the user clause `a + b < 256` fails."""
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract(requires=v.a + v.b < 256)
+def add(a: U8, b: U8) -> U8:
+    return a + b
+
+@pa.contract()
+def use() -> int:
+    return add(U8(200), U8(200))
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_bint_unbounded_arg_rejected(tmp_path):
+    """`-> U8` wrapping an unbounded int cannot prove the ensures."""
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def mk(x: int) -> U8:
+    return U8(x)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_bint_guarded_wrap_verifies(tmp_path):
+    """The checked-conversion pattern: bounds proved under the else path."""
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def mk_ok(x: int) -> U8:
+    if x < 0 or x > 255:
+        return 0
+    return U8(x)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_option_param_verifies(tmp_path):
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def ident_opt(x: U8 | None) -> U8 | None:
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_list_return_verifies(tmp_path):
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def zeroes() -> list[U8]:
+    return [0, 0, 0]
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_recursion_auto_measure_verifies(tmp_path):
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def countdown(n: U8) -> U8:
+    if n == 0:
+        return 0
+    return countdown(U8(n - 1))
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bint_tuple_component_bounds_verify(tmp_path):
+    src = _src(tmp_path, _BINT_E2E + """
+@pa.contract()
+def pair(x: U8) -> tuple[U8, int]:
+    return (x, x + 300)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr

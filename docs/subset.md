@@ -15,6 +15,7 @@ lowers contract-annotated functions to a small verification IR, renders
 | Python | AnTT |
 |---|---|
 | `int` (unbounded) | `ℤ`, the integers as a quotient of `ℕ × ℕ` pairs |
+| `class X(int)` with `__pa_bounds__` | `ℤ` + generated `lo ≤ x < hi` boundary clauses |
 | `bool` | `Bool` (a datatype, *not* a proposition) |
 | `float` | `RattleIeee.Float` (exact IEEE-754 binary64) |
 | `fractions.Fraction` | `native.Rat`'s `ℚ` (exact rationals) |
@@ -129,6 +130,26 @@ lowers contract-annotated functions to a small verification IR, renders
     literal `frozen=True`; every other keyword is rejected.
     `isinstance`, `dataclasses.replace`/`fields`/…, methods,
     `match`/`enum` sum types stay out of scope.
+- **Bounded-int wrappers**: a module-level
+  `class U8(int): __pa_bounds__ = (0, 256)` is a usable annotation —
+  a nominal fixed-width *newtype* whose values are still `ℤ` but whose
+  half-open range `lo ≤ x < hi` (two **int literals**, `lo < hi`;
+  negative `lo` is fine) surfaces as generated boundary clauses:
+  parameters gain `lo ≤ x`/`x < hi` `requires`, a `-> X` return gains
+  the matching `ensures`, and every caller discharges them per
+  argument. Nested positions contribute accessor-level clauses —
+  `tuple[X, …]` components, `Optional[X]` payloads
+  (`(x ≡ none) ⊎ …`), `list[X]` elements (a `∀ i ∈ [0, len)` bound —
+  statable like `all(…)` requires; goals that need to *use* it go to
+  the manual channel, see §3.2). `X(e)` narrows an int term to the
+  wrapper — a no-op at runtime (the bound is *verified* at boundaries,
+  never checked); a literal must already be in range
+  (`U8(300)` is a compile error). `int` and `X` interconvert freely —
+  arithmetic on a wrapper is plain int arithmetic (`x + 1 : int`),
+  so `x: U8 = x + 1` re-wraps. A `ℤ`-sorted param doubles as the
+  default `decreases=` measure, so `countdown(n: U8)` recurses without
+  one. Naming an `int` subclass **without** `__pa_bounds__` in an
+  annotation is rejected.
 - **`fractions.Fraction`**: `+ - * /`, unary `-`, comparisons
   (`== != < <= > >=`), `abs`/`min`/`max`, and `**` with an **int
   literal** exponent (`x ** 2` → `rpow x 2`; `x ** -1` → `1 / x`,
@@ -575,8 +596,9 @@ subscripts, body-level list subscripts `xs[i]` (a proposition — use
 `for x in xs`), 1-tuples, `tuple[int, ...]` (ellipsis), bare `Optional`/
 `-> None`, bare `list` (no element type), unions other than `| None`,
 strings, non-frozen `@dataclass`es and any
-other class shape (no methods/inheritance — only `NamedTuple` fields
-and `@dataclass(frozen=True)` become record types), `isinstance`,
+other class shape (no methods/inheritance — only `NamedTuple` fields,
+`@dataclass(frozen=True)` records and `int` subclasses carrying
+`__pa_bounds__` become types), `isinstance`,
 `dataclasses.replace`/`fields`, field access on non-record values,
 `try`/`with`/walrus, `raise` outside a `T | None` return or inside a
 loop body, module-level `assert` (only statement-level
@@ -794,6 +816,25 @@ Concrete failures this produces:
   arbitrary ints likewise (Python's code-point range isn't enforced).
   `"é"` lowers to `[233]` — multi-byte encodings, normalization and
   locale concerns are all out of scope.
+- Bounded-int wrappers (`class U8(int): __pa_bounds__ = (0, 256)`)
+  have **no wrap-around and no runtime checks**: a `U8` value is just
+  `ℤ`, and `x + y` never wraps — instead, producing a `U8` that might
+  exceed `255` *fails to verify* unless the contract proves
+  `x + y < 256` (no overflow = compile-time rejection, the opposite of
+  C-style wraparound). The bound is a contract-level certificate
+  attached at annotation boundaries — params, returns, annotations —
+  not tracked through intermediate expressions: `x: U8` followed by
+  `x = x + 1` re-checks at the next `-> U8`/call boundary, where the
+  generated `ensures`/`requires` must hold. `U8(e)` is also no-op:
+  unlike a real `int` subclass constructor it does not call
+  `int.__new__`, it just re-labels the term — matching how Python's
+  own `U8(x)` would produce a `U8` whose bound the caller asserts.
+  `Optional[U8]`/`list[U8]` bounds are per-payload/per-element
+  (`(x ≡ none) ⊎ …` / `∀ i ∈ [0, len)`); goals needing to instantiate
+  the quantified element fact are automation-gap territory (§3.2), same
+  as user-written `all(…)` requires. `dict`/`set` wrappers remain out
+  of scope — there is no cheap assoc-list encoding yet (see the E13
+  plan notes).
 
 ### 3.4 The escape hatch: manual proofs
 
