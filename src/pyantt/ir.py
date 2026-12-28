@@ -9,6 +9,7 @@ and AnTT's surface syntax. Expressions are tagged nodes carrying a *sort*:
 - ``Sort.TUPLE`` — AnTT's ``×`` (flat n-ary product)
 - ``Sort.OPTION`` — ``std.Option``
 - ``Sort.LIST``  — ``std.List.List`` (native-ℕ index/length functions)
+- ``Sort.RECORD`` — an AnTT ``record`` (a frozen ``@dataclass``)
 - ``Sort.PROP``  — a proposition (a ``Type`` that is a proposition)
 
 The frontend produces well-sorted IR; the backend renders it to AnTT text.
@@ -32,9 +33,10 @@ class Sort(Enum):
     TUPLE = "tuple"
     OPTION = "option"
     LIST = "list"
+    RECORD = "record"
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class Ty:
     """A first-class type of the subset.
 
@@ -44,14 +46,39 @@ class Ty:
     built with ``Ty.tuple(t1, t2, …)`` / ``Ty.option(inner)``;
     ``Ty.option()`` with no argument is ``Optional[?]`` (bare ``none``
     whose element type is unknown — it never equals a fully-known option).
+
+    User record types carry metadata: a ``NamedTuple`` class is a
+    ``"tuple"`` ``Ty`` plus ``name``/``fields`` (Python-faithful — a
+    ``NamedTuple`` *is* its ``tuple[…]`` and compares equal to it), while
+    a ``@dataclass(frozen=True)`` is a ``"record"`` ``Ty`` whose identity
+    is the class name (two records with the same fields are *not* equal —
+    ``Point`` never satisfies an ``Account`` parameter).
     """
 
-    kind: str  # "int" | "bool" | "float" | "tuple" | "option" | "list"
+    kind: str  # "int" | "bool" | "float" | "tuple" | "option" | "list" | "record"
     args: tuple["Ty", ...] = ()
+    name: str = ""  # record/namedtuple class name ("" for plain types)
+    fields: tuple[str, ...] = ()  # field names in declaration order
 
     INT: ClassVar["Ty"]
     BOOL: ClassVar["Ty"]
     FLOAT: ClassVar["Ty"]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Ty):
+            return NotImplemented
+        if self.kind == "record" or other.kind == "record":
+            return (
+                self.kind == other.kind
+                and self.name == other.name
+                and self.args == other.args
+            )
+        return self.kind == other.kind and self.args == other.args
+
+    def __hash__(self) -> int:
+        if self.kind == "record":
+            return hash((self.kind, self.name, self.args))
+        return hash((self.kind, self.args))
 
     @property
     def sort(self) -> Sort:
@@ -62,11 +89,14 @@ class Ty:
             "tuple": Sort.TUPLE,
             "option": Sort.OPTION,
             "list": Sort.LIST,
+            "record": Sort.RECORD,
         }[self.kind]
 
     @property
     def value(self) -> str:
         """Python-style display name for messages (`tuple[int, bool]`)."""
+        if self.name:
+            return self.name
         if self.kind == "tuple":
             return "tuple[" + ", ".join(a.value for a in self.args) + "]"
         if self.kind == "option":
@@ -80,6 +110,16 @@ class Ty:
     @staticmethod
     def tuple(*args: "Ty") -> "Ty":
         return Ty("tuple", tuple(args))
+
+    @staticmethod
+    def namedtuple(name: str, fields: tuple[str, ...], *args: "Ty") -> "Ty":
+        """A `class X(NamedTuple)` — a ``tuple`` ``Ty`` with field names."""
+        return Ty("tuple", tuple(args), name=name, fields=tuple(fields))
+
+    @staticmethod
+    def record(name: str, fields: tuple[str, ...], *args: "Ty") -> "Ty":
+        """A ``@dataclass(frozen=True)`` class — an AnTT ``record``."""
+        return Ty("record", tuple(args), name=name, fields=tuple(fields))
 
     @staticmethod
     def option(inner: "Ty | None" = None) -> "Ty":
@@ -142,6 +182,10 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #            function application; children: (source, *cap args)
 #   proj     value: int index, children: (tuple-sorted e,) — `.j`
 #            projection (tuple subscripts, unpacking, multi-acc loopcalls)
+#   attr     value: str field name, children: (record-sorted e,) — `.f`
+#            named projection on an AnTT `record` (frozen dataclass)
+#   record   value: str record name, children: field exprs in declaration
+#            order — an AnTT `record { f = e; … }` literal
 #   tuple    children: element exprs — an n-ary `×` literal (n >= 2)
 #   list     children: element exprs — a list literal `[e, …]`; children
 #            empty is `[]`; ty LIST(inner) or LIST() when unknown
@@ -257,6 +301,22 @@ class Expr:
             ty = inner.ty.args[index]
         sort = ty.sort if ty is not None else Sort.INT
         return Expr("proj", sort, children=(inner,), value=index, loc=loc, ty=ty)
+
+    @staticmethod
+    def attr(inner: "Expr", field: str, loc: Loc | None = None) -> "Expr":
+        if inner.ty is not None and inner.ty.kind == "record":
+            i = inner.ty.fields.index(field)
+            if inner.kind == "record":
+                # `.f` of a `record { … }` literal collapses at IR level.
+                return inner.children[i]
+            ty = inner.ty.args[i]
+            return Expr("attr", ty.sort, children=(inner,), value=field, loc=loc, ty=ty)
+        return Expr("attr", Sort.INT, children=(inner,), value=field, loc=loc)
+
+    @staticmethod
+    def record(ty: Ty, children: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
+        """A `record { f = e; … }` literal; `ty` is a ``record`` ``Ty``."""
+        return Expr("record", Sort.RECORD, children=children, value=ty.name, loc=loc, ty=ty)
 
     @staticmethod
     def list(children: tuple["Expr", ...], ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
@@ -472,6 +532,8 @@ def dead_expr(ty: Ty) -> Expr:
         return Expr.tuple(tuple(dead_expr(a) for a in ty.args), ty=ty)
     if ty.kind == "list":
         return Expr.list((), ty=ty)
+    if ty.kind == "record":
+        return Expr.record(ty, tuple(dead_expr(a) for a in ty.args))
     raise PyanttError(f"cannot make a dead value of type kind {ty.kind!r}")
 
 
@@ -499,6 +561,9 @@ class Function:
     tactics: str | None = None
     loc: Loc | None = None
     module: str = ""
+    # The module's usable record types (`NamedTuple`/`@dataclass(frozen=True)`
+    # classes): python class name -> `Ty` (`tuple` resp. `record` kind).
+    records: dict[str, "Ty"] = dataclasses.field(default_factory=dict)
 
     @property
     def recursive(self) -> bool:
@@ -533,3 +598,5 @@ class SpecDecl:
     deps: tuple[str, ...] = ()  # spec names applied inside `body` (topo key)
     loc: Loc | None = None
     module: str = ""
+    # The module's usable record types (see `Function.records`).
+    records: dict[str, "Ty"] = dataclasses.field(default_factory=dict)

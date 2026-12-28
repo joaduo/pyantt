@@ -35,11 +35,13 @@ from .contracts import (
     FLOAT_ARITH_OPS,
     ContractContext,
     annotation_ty,
+    field_access,
     float_arith,
     is_none_literal,
     num_builtin,
     power_expr,
     promote_pair,
+    record_literal,
     translate_contract,
     tuple_index,
     _translate,
@@ -102,9 +104,13 @@ class BodyCompiler:
         allow_recursion: bool = False,
         while_specs: list[tuple[str, ast.expr, ast.expr | None]] | None = None,
         contract_kwargs: dict | None = None,
+        records: "dict[str, Ty | str] | None" = None,
     ) -> None:
         self.return_ty = return_ty
         self.params = params
+        # User record classes (NamedTuple/frozen dataclass): name -> Ty
+        # (usable) or rejection message (unusable).
+        self.records = records if records is not None else {}
         self.symbols = symbols if symbols is not None else {}
         self.self_name = self_name
         self.allow_recursion = allow_recursion
@@ -259,6 +265,7 @@ class BodyCompiler:
             stmt.annotation,
             f"variable `{stmt.target.id}`",
             Loc.from_node(stmt.annotation),
+            self.records,
         )
         term = self._value_in(
             stmt.value, env, declared,
@@ -544,6 +551,7 @@ class BodyCompiler:
             self.contract_kwargs["base_dir"],
             specs=self.contract_kwargs.get("specs"),
             imported=self.contract_kwargs.get("imported", frozenset()),
+            records=self.records,
         )
         invariant = translate_contract(inv_ast, ctx)
         measure = _translate(measure_ast, ctx)
@@ -705,7 +713,7 @@ class BodyCompiler:
             return self._lookup(node.id, env, loc)
 
         if isinstance(node, ast.Attribute):
-            raise PyanttError("attribute access is not supported", loc)
+            return field_access(self._value(node.value, env), node.attr, loc)
 
         if isinstance(node, ast.Tuple):
             if len(node.elts) < 2:
@@ -901,7 +909,9 @@ class BodyCompiler:
         func = node.func
         if not isinstance(func, ast.Name):
             raise PyanttError(
-                "only calls to same-module @pyantt.contract functions are supported",
+                "only calls to same-module @pyantt.contract functions are "
+                "supported — method and module-attribute calls (including "
+                "`dataclasses.replace`/`fields`) are not",
                 loc,
             )
         name = func.id
@@ -914,6 +924,17 @@ class BodyCompiler:
             )
         sig = self.symbols.get(name)
         if sig is None:
+            rec = self.records.get(name)
+            if rec is not None:
+                if isinstance(rec, str):
+                    raise PyanttError(rec, loc)
+                return record_literal(
+                    name, rec, node.args, node.keywords,
+                    lambda a, fty: self._value_in(
+                        a, env, fty, desc=f"field of `{name}` expects "
+                    ),
+                    loc,
+                )
             if name == "len":
                 if len(node.args) != 1 or node.keywords or any(
                     isinstance(a, ast.Starred) for a in node.args
@@ -927,6 +948,13 @@ class BodyCompiler:
                         "`len` requires a list (or tuple) operand", loc
                     )
                 return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+            if name == "isinstance":
+                raise PyanttError(
+                    "`isinstance` is not supported — PyAnTT types are "
+                    "checked statically, and records are the only "
+                    "user-defined types",
+                    loc,
+                )
             if name in ("abs", "min", "max"):
                 if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
                     raise PyanttError(
@@ -1037,6 +1065,28 @@ class BodyCompiler:
                     loc=loc, ty=Ty.BOOL,
                 )
             return acc
+        if left.sort is Sort.RECORD:
+            # `dataclass` generates `__eq__` — fieldwise equality, same
+            # shape as the tuple decider but with named projections.
+            if ty is None or ty.kind != "record":
+                raise PyanttError(
+                    "cannot decide `==` on a record of unknown type", loc
+                )
+            parts = [
+                self._eq_decider(
+                    Expr.attr(left, f, loc=loc),
+                    Expr.attr(right, f, loc=loc),
+                    loc,
+                )
+                for f in ty.fields
+            ]
+            acc = parts[-1]
+            for p in reversed(parts[:-1]):
+                acc = Expr(
+                    "binop", Sort.BOOL, value="&&", children=(p, acc),
+                    loc=loc, ty=Ty.BOOL,
+                )
+            return acc
         if left.sort is Sort.OPTION:
             if ty is None or ty.kind != "option" or not ty.args:
                 raise PyanttError(
@@ -1130,11 +1180,11 @@ class BodyCompiler:
                 )
             if left.sort is Sort.BOOL and op in ORDER_OPS:
                 raise PyanttError("ordering comparisons are not supported on bools", loc)
-            if left.sort in (Sort.TUPLE, Sort.OPTION, Sort.LIST):
+            if left.sort in (Sort.TUPLE, Sort.OPTION, Sort.LIST, Sort.RECORD):
                 if op in ORDER_OPS:
                     raise PyanttError(
                         "ordering comparisons are not supported on tuples, "
-                        "Optionals and lists",
+                        "records, Optionals and lists",
                         loc,
                     )
                 dec = self._eq_decider(left, right, loc)

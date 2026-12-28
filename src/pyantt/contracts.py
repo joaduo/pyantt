@@ -32,36 +32,42 @@ INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", 
 FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
 CONTRACT_CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
 
-_ANNOTATION_WHAT = "`int`, `float`, `bool`, `tuple[T, …]`, `list[T]` or `Optional[T]`/`T | None`"
+_ANNOTATION_WHAT = (
+    "`int`, `float`, `bool`, `tuple[T, …]`, `list[T]`, "
+    "`Optional[T]`/`T | None`, a `NamedTuple` or a frozen dataclass"
+)
 
 
-def is_none_literal(node: ast.expr) -> bool:
-    """Whether an AST node is the literal `None`."""
-    return isinstance(node, ast.Constant) and node.value is None
-
-
-def _union_parts(node: ast.expr) -> list[ast.expr]:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return [*_union_parts(node.left), *_union_parts(node.right)]
-    return [node]
-
-
-def annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
+def annotation_ty(
+    node: ast.expr | None,
+    what: str,
+    loc: Loc,
+    records: "dict[str, Ty | str] | None" = None,
+) -> Ty:
     """Parse a parameter/return/variable annotation into a `Ty`.
 
-    Scalar names, `tuple[T1, T2, …]` (arity ≥ 2), `list[T]`, `Optional[T]`
-    and `T | None` are supported; `None`, bare unions and `tuple[…, …]`
-    ellipses are rejected.
+    Scalar names, `tuple[T1, T2, …]` (arity ≥ 2), `list[T]`, `Optional[T]`,
+    `T | None` and user record classes are supported; `None`, bare unions
+    and `tuple[…, …]` ellipses are rejected. `records` maps a recognized
+    record class name to its `Ty` — or to a rejection message, raised
+    when the unusable class is named in an annotation.
     """
     if node is None:
         raise PyanttError(
             f"{what} lacks a type annotation (only {_ANNOTATION_WHAT} are supported)",
             loc,
         )
+    if records is None:
+        records = {}
     if isinstance(node, ast.Name):
         ty = {"int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT}.get(node.id)
         if ty is not None:
             return ty
+        rec = records.get(node.id)
+        if rec is not None:
+            if isinstance(rec, str):
+                raise PyanttError(rec, loc)
+            return rec
         if node.id in ("list", "List"):
             raise PyanttError(
                 f"bare `list` for {what} needs an element type — write `list[T]`",
@@ -76,6 +82,11 @@ def annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
             ty = {"int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT}.get(node.value)
             if ty is not None:
                 return ty
+            rec = records.get(node.value)
+            if rec is not None:
+                if isinstance(rec, str):
+                    raise PyanttError(rec, loc)
+                return rec
             raise PyanttError(
                 f"unsupported type `{node.value}` for {what}: only {_ANNOTATION_WHAT} are supported",
                 loc,
@@ -94,7 +105,7 @@ def annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
             )
             if len(list_elts) != 1:
                 raise PyanttError("`list` takes exactly one type argument", loc)
-            return Ty.list(annotation_ty(list_elts[0], what, loc))
+            return Ty.list(annotation_ty(list_elts[0], what, loc, records))
         if not isinstance(base, ast.Name) or base.id not in ("tuple", "Optional", "Tuple"):
             raise PyanttError(
                 f"unsupported annotation for {what}: only {_ANNOTATION_WHAT} are supported",
@@ -106,20 +117,121 @@ def annotation_ty(node: ast.expr | None, what: str, loc: Loc) -> Ty:
         if base.id == "Optional":
             if len(elts) != 1:
                 raise PyanttError("`Optional` takes exactly one type argument", loc)
-            return Ty.option(annotation_ty(elts[0], what, loc))
+            return Ty.option(annotation_ty(elts[0], what, loc, records))
         if len(elts) < 2:
             raise PyanttError("1-tuples are not supported — `tuple` needs at least 2 elements", loc)
-        return Ty.tuple(*(annotation_ty(e, what, loc) for e in elts))
+        return Ty.tuple(*(annotation_ty(e, what, loc, records) for e in elts))
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         parts = _union_parts(node)
         non_none = [p for p in parts if not is_none_literal(p)]
         if len(parts) - len(non_none) == 1 and len(non_none) == 1:
-            return Ty.option(annotation_ty(non_none[0], what, loc))
+            return Ty.option(annotation_ty(non_none[0], what, loc, records))
         raise PyanttError(
             "unions other than `T | None` are not supported (only `Optional[T]`)",
             loc,
         )
     raise PyanttError(f"unsupported annotation for {what}: only {_ANNOTATION_WHAT} are supported", loc)
+
+
+def field_access(inner: Expr, attr: str, loc: Loc) -> Expr:
+    """`e.<field>` on a record- or NamedTuple-typed value.
+
+    A `NamedTuple` field lowers to a `proj` at the field's tuple index; a
+    frozen-dataclass field lowers to an `attr` named projection.
+    """
+    ty = inner.ty
+    if ty is not None and ty.fields:
+        if attr not in ty.fields:
+            raise PyanttError(
+                f"`{ty.value}` has no field `{attr}` "
+                f"(fields: {', '.join(ty.fields)})",
+                loc,
+            )
+        i = ty.fields.index(attr)
+        if ty.kind == "record":
+            return Expr.attr(inner, attr, loc=loc)
+        return Expr.proj(inner, i, loc=loc)
+    raise PyanttError(
+        f"attribute access `.{attr}` is only supported on `NamedTuple` "
+        "and frozen `@dataclass` fields",
+        loc,
+    )
+
+
+def record_literal(
+    name: str,
+    ty: Ty,
+    args: list[ast.expr],
+    keywords: list[ast.keyword],
+    translate: "Callable[[ast.expr, Ty], Expr]",
+    loc: Loc,
+) -> Expr:
+    """A record constructor call `Point(e1, e2)` / `Account(f=…, …)`.
+
+    Positional arguments fill the fields in declaration order; keyword
+    arguments name their field. `translate(arg_node, field_ty)` compiles
+    one argument expression (bodies pass an expected-typed translation;
+    contracts a plain one). The result is a `tuple` literal for a
+    `NamedTuple`, a `record` literal for a frozen dataclass.
+    """
+    fields, field_tys = ty.fields, ty.args
+    if len(args) > len(fields):
+        raise PyanttError(
+            f"`{name}` takes {len(fields)} argument(s), got {len(args)}", loc
+        )
+    bound: dict[str, ast.expr] = {}
+    for i, a in enumerate(args):
+        if isinstance(a, ast.Starred):
+            raise PyanttError(
+                f"`*args` unpacking is not supported (call to `{name}`)",
+                Loc.from_node(a),
+            )
+        bound[fields[i]] = a
+    for kw in keywords:
+        if kw.arg is None:
+            raise PyanttError(
+                f"`**kwargs` is not supported (call to `{name}`)",
+                Loc.from_node(kw.value),
+            )
+        if kw.arg in bound:
+            raise PyanttError(
+                f"`{name}` got multiple values for field `{kw.arg}`",
+                Loc.from_node(kw.value),
+            )
+        if kw.arg not in fields:
+            raise PyanttError(
+                f"`{name}` has no field `{kw.arg}`", Loc.from_node(kw.value)
+            )
+        bound[kw.arg] = kw.value
+    missing = [f for f in fields if f not in bound]
+    if missing:
+        raise PyanttError(
+            f"`{name}` needs a value for field(s) {', '.join(missing)}", loc
+        )
+    children: list[Expr] = []
+    for f, fty in zip(fields, field_tys):
+        child = translate(bound[f], fty)
+        if not tys_compatible(child.ty, fty):
+            raise PyanttError(
+                f"field `{f}` of `{name}` expects {fty.value}, got "
+                f"{child.ty.value if child.ty is not None else child.sort.value}",
+                Loc.from_node(bound[f]),
+            )
+        children.append(child)
+    if ty.kind == "record":
+        return Expr.record(ty, tuple(children), loc=loc)
+    return Expr.tuple(tuple(children), ty=ty, loc=loc)
+
+
+def is_none_literal(node: ast.expr) -> bool:
+    """Whether an AST node is the literal `None`."""
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _union_parts(node: ast.expr) -> list[ast.expr]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return [*_union_parts(node.left), *_union_parts(node.right)]
+    return [node]
 
 
 def tuple_index(node: ast.expr, ty: Ty, loc: Loc) -> int:
@@ -158,7 +270,8 @@ class ContractContext:
     `bound` holds the bound variables of enclosing `all(...)` generators —
     each name maps to the term it stands for: an index `var` node for a
     `pa.range(...)` domain, or a `getor` element payload for a list
-    domain."""
+    domain. `records` maps a user record class name to its `Ty` (or to a
+    rejection message) so `Point(a, b)` builds a literal in contracts."""
 
     def __init__(
         self,
@@ -171,6 +284,7 @@ class ContractContext:
         specs: dict[str, tuple] | None = None,
         imported: frozenset[str] = frozenset(),
         in_spec: bool = False,
+        records: "dict[str, Ty | str] | None" = None,
     ) -> None:
         self.params = params
         self.return_ty = return_ty
@@ -181,6 +295,7 @@ class ContractContext:
         self.specs = specs if specs is not None else {}
         self.imported = imported
         self.in_spec = in_spec
+        self.records = records if records is not None else {}
         self.bound: dict[str, Expr] = {}
 
 
@@ -243,7 +358,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         children = []
         for elt in node.elts:
             child = _translate(elt, ctx)
-            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST):
+            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST, Sort.RECORD):
                 raise PyanttError(
                     "tuple elements must be values, not propositions",
                     Loc.from_node(elt),
@@ -255,7 +370,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         children = []
         for elt in node.elts:
             child = _translate(elt, ctx)
-            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST):
+            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST, Sort.RECORD):
                 raise PyanttError(
                     "list elements must be values, not propositions",
                     Loc.from_node(elt),
@@ -326,9 +441,13 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
             return _translate_var_attr(node.attr, loc, ctx)
         if _is_module(node.value, ctx):
             return _translate_module_attr(node.attr, loc, ctx)
-        raise PyanttError(
-            f"unsupported attribute access `{ast.unparse(node)}` in contracts", loc
-        )
+        if isinstance(node.value, ast.Name) and node.value.id not in ctx.bound:
+            raise PyanttError(
+                f"unsupported attribute access `{ast.unparse(node)}` in contracts",
+                loc,
+            )
+        inner = _translate(node.value, ctx)
+        return field_access(inner, node.attr, loc)
 
     if isinstance(node, ast.Call):
         return _translate_call(node, ctx)
@@ -764,9 +883,26 @@ def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
             "not supported)",
             loc,
         )
+    if name == "isinstance":
+        raise PyanttError(
+            "`isinstance` is not supported — PyAnTT types are checked "
+            "statically, and records are the only user-defined types",
+            loc,
+        )
+    rec = ctx.records.get(name)
+    if rec is not None:
+        if isinstance(rec, str):
+            raise PyanttError(rec, loc)
+        # `Point(a, b)` / `Account(f=…, …)` — a record literal (a `×`
+        # literal for a NamedTuple) inside a contract.
+        return record_literal(
+            name, rec, node.args, node.keywords,
+            lambda a, _fty: _translate(a, ctx), loc,
+        )
     raise PyanttError(
         f"unknown contract call `{name}(...)` — only same-module "
-        "@pa.spec/@pa.lemma names and `pa.*` combinators can be applied",
+        "@pa.spec/@pa.lemma names, record constructors and `pa.*` "
+        "combinators can be applied",
         loc,
     )
 

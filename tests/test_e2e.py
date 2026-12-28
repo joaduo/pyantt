@@ -1681,3 +1681,63 @@ def mul_mono(a: int, b: int, c: int) -> int:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_namedtuple_verifies(tmp_path):
+    """`class Point(NamedTuple)` — field access lowers to `.0`/`.1`."""
+    src = _src(tmp_path, """
+from typing import NamedTuple
+import pyantt as pa
+
+class Point(NamedTuple):
+    x: int
+    y: int
+
+@pa.contract(ensures=pa.var.result == pa.var.p.x + pa.var.p.y)
+def norm(p: Point) -> int:
+    return p.x + p.y
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_frozen_dataclass_verifies(tmp_path):
+    """`@dataclass(frozen=True)` — record literal + named projection,
+    in bodies and in contracts."""
+    src = _src(tmp_path, """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass(frozen=True)
+class Account:
+    balance: int
+    frozen: bool
+
+@pa.contract(
+    requires=pa.var.acc.balance >= 0,
+    ensures=pa.var.result.balance >= 0,
+)
+def credit(acc: Account, amt: int) -> Account:
+    return Account(acc.balance + abs(amt), acc.frozen)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_dataclass_ctor_literal_in_ensures(tmp_path):
+    """A record literal in `ensures` compares `≡` against the result."""
+    src = _src(tmp_path, """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass(frozen=True)
+class Account:
+    balance: int
+    frozen: bool
+
+@pa.contract(ensures=pa.var.result == Account(0, True))
+def mk() -> Account:
+    return Account(balance=0, frozen=True)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr

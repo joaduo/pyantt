@@ -128,10 +128,12 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `x//0 == 0`, `**` literal-ℕ exponent, implicit `some` wrap in
   `-> T | None`) are documented in `docs/subset.md` §3.3 — keep them
   accurate when adding features.
-- `Ty` is a frozen dataclass `Ty(kind, args)` — scalar singletons
+- `Ty` is a frozen dataclass `Ty(kind, args, name, fields)` with custom
+  `__eq__`/`__hash__` — scalar singletons
   `Ty.INT`/`Ty.BOOL`/`Ty.FLOAT` survive as `ClassVar`s (so `ty is
   Ty.INT` still works) and `Ty.tuple(*a)`/`Ty.option(a)`/`Ty.list(a)`
-  build the parameterized kinds; `Sort` gains `TUPLE`/`OPTION`/`LIST`.
+  build the parameterized kinds; `Sort` gains
+  `TUPLE`/`OPTION`/`LIST`/`RECORD`.
   `Expr.ty` is the
   frontend's refined type (PROP nodes leave it `None`) — compare via
   `tys_compatible`, which lets the frontend reject
@@ -139,6 +141,28 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   error. `Expr.proj` on a `tuple`-literal child collapses to the
   element at IR level — AnTT refuses `(lit).j` ("a tuple or record
   literal needs a type").
+- Since Stage E7 modules may declare record types:
+  `frontend._record_types` scans module-level classes —
+  `class X(NamedTuple)` → `Ty.namedtuple` (a `tuple` `Ty` plus
+  `name`/`fields`; `name`/`fields` don't affect equality, so it *is*
+  its `tuple[…]` — Python-faithful) and `@dataclass(frozen=True)` →
+  `Ty.record` (a `record` `Ty`; equality is nominal — `(kind, name,
+  args)` — two same-fields records are not equal). The registry is
+  `dict[str, Ty | str]`: usable names map to `Ty`s, unusable class
+  shapes (non-frozen dataclass, field defaults, `InitVar`) to the
+  rejection message raised when they are named in an annotation.
+  `NamedTuple` lowers onto tuple machinery (`p.x` → `Expr.proj` at the
+  field index, `X(...)` → `tuple` literal, unpacking works); records
+  get `Expr.attr` (named projection — collapses `.f` of a `record`
+  literal at IR level, same as `proj`) and `Expr.record` literals
+  (`record { f = e; … }` — `value` is the python class name, children
+  in declaration order), emitted as `pub record Name : Type 0 where
+  pub <f> : <ty>` decls ahead of the spec abbrevs;
+  `contracts.field_access`/`contracts.record_literal` share the
+  field/ctor logic between
+  bodies and contracts, `==`/`!=` on records reuse the fieldwise
+  `_eq_decider`. `isinstance`, `dataclasses.replace`/`fields`, and
+  ordering on records are rejected.
 - Tuple/Option lowering: `t[<literal>]` → `proj`, `a, b = f()` → `proj`
   binds, `None`/`Some`/implicit `some` wrap only where an expected ty is
   known (return/AnnAssign/call args), `is None`/`== None` → `isnone`

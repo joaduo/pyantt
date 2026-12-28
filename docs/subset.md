@@ -86,6 +86,24 @@ lowers contract-annotated functions to a small verification IR, renders
   `== None` / `!= None` spellings) are Bool tests via `Option-elim`;
   `if x is None:` works. Bare `x = None` with no annotation is
   rejected — the `Option` element type cannot be inferred.
+- **User-defined records**: module-level `class Point(NamedTuple)`
+  and `@dataclass(frozen=True)` class definitions become usable types
+  for annotations (they may nest inside `tuple`/`Optional`/`list` and
+  each other, in declaration order).
+  - A `NamedTuple` *is* its tuple type: `Point` ≡ `tuple[int, int]`,
+    `p.x` lowers to the `.0` projection at the field's index,
+    `Point(a, b)` lowers to a tuple literal, and `x, y = p` unpacks.
+  - A frozen `@dataclass` is a nominal AnTT `record`: `p.balance` is a
+    named projection, `Account(v, f=True)` (positional or keyword
+    fields — all required, no `*args`/`**kwargs`) is a `record { … }`
+    literal, and `==`/`!=` decide fieldwise like the tuple decider.
+    Two records with identical fields are still different types —
+    `Point` never satisfies an `Account` parameter.
+  - Fields must be plain `name: T` annotations — no defaults, no
+    `InitVar` (`ClassVar`s are ignored). `@dataclass` must carry a
+    literal `frozen=True`; every other keyword is rejected.
+    `isinstance`, `dataclasses.replace`/`fields`/…, methods,
+    `match`/`enum` sum types stay out of scope.
 
 ### Floats: semantic deltas
 
@@ -138,6 +156,13 @@ v = pa.var  # optional alias, module level, before the def
   `pa.is_some(v.o)` / `v.o is not None` mean `¬ (o ≡ none)`. `pa.some(e)`
   builds an `Option` for comparisons (`v.result == pa.some(5)`).
   Ordering ops (`<`, `<=`, …) on tuples/options stay rejected.
+- **Records in contracts**: field access chains through `pa.var` —
+  `v.p.x` (a `NamedTuple` field, `proj` under the hood) and
+  `v.a.balance` (a frozen-dataclass field, a named projection).
+  Constructor calls are record/tuple literals: `v.result ==
+  Account(0, True)` or `v.p == Point(1, 2)`; fields may be given
+  positionally or by keyword, in declaration order. `==`/`!=` compare
+  `≡`; ordering ops are rejected.
 - **Lists in contracts**: parameters/results may be `list[T]`.
   `pa.len(v.xs)` is `of_nat (length xs)` — an `int`. `v.xs[i]` (any
   `int` index expression) is `get_elem? xs (up i)` — an `Option`, so
@@ -422,11 +447,15 @@ same-module contract function or `@pa.spec`/`@pa.lemma` name —
 builtins other than `len`/`abs`/`min`/`max`, uncontracted `def`s,
 `obj.m()`, cross-module
 names — keyword or `*args` call arguments, mutation of parameters,
-attribute access, non-literal or negative or out-of-range tuple
+attribute access other than `NamedTuple`/`@dataclass(frozen=True)`
+fields, non-literal or negative or out-of-range tuple
 subscripts, body-level list subscripts `xs[i]` (a proposition — use
 `for x in xs`), 1-tuples, `tuple[int, ...]` (ellipsis), bare `Optional`/
 `-> None`, bare `list` (no element type), unions other than `| None`,
-strings, dataclasses,
+strings, non-frozen `@dataclass`es and any
+other class shape (no methods/inheritance — only `NamedTuple` fields
+and `@dataclass(frozen=True)` become record types), `isinstance`,
+`dataclasses.replace`/`fields`, field access on non-record values,
 `try`/`with`/walrus, module-level `assert` (only statement-level
 `assert` inside contract bodies is meaningful), comprehensions,
 `*args`/`**kwargs`/keyword-

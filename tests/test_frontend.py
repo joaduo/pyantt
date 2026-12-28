@@ -3895,3 +3895,436 @@ def tri(n: int) -> int:
 """))
     antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
     assert "nlinarith (over ℤ_linear" in antt
+
+
+# ---------------------------------------------------------------------------
+# Stage E7: user-defined records — NamedTuple and frozen dataclass
+# ---------------------------------------------------------------------------
+
+_NT_SRC = """
+from typing import NamedTuple
+import pyantt as pa
+
+class Point(NamedTuple):
+    x: int
+    y: int
+"""
+
+_DC_SRC = """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass(frozen=True)
+class Account:
+    balance: int
+    frozen: bool
+"""
+
+
+def test_namedtuple_param_is_tuple_ty(tmp_path):
+    fns = parse_file(write(tmp_path, _NT_SRC + """
+@pa.contract(ensures=pa.var.result == pa.var.p.x + pa.var.p.y)
+def norm(p: Point) -> int:
+    return p.x + p.y
+"""))
+    fn = fns[0]
+    pty = fn.params[0].ty
+    assert pty.kind == "tuple" and pty.args == (Ty.INT, Ty.INT)
+    assert pty.name == "Point" and pty.fields == ("x", "y")
+    # a NamedTuple *is* its tuple type
+    assert pty == Ty.tuple(Ty.INT, Ty.INT)
+
+
+def test_namedtuple_field_access_is_proj(tmp_path):
+    fns = parse_file(write(tmp_path, _NT_SRC + """
+@pa.contract(ensures=True)
+def norm(p: Point) -> int:
+    return p.x + p.y
+"""))
+    add = fns[0].body
+    assert add.children[0].kind == "proj" and add.children[0].value == 0
+    assert add.children[1].kind == "proj" and add.children[1].value == 1
+
+
+def test_namedtuple_ctor_lowers_to_tuple_literal(tmp_path):
+    fns = parse_file(write(tmp_path, _NT_SRC + """
+@pa.contract(ensures=True)
+def mk(a: int, b: int) -> Point:
+    return Point(a, b)
+"""))
+    body = fns[0].body
+    assert body.kind == "tuple" and len(body.children) == 2
+    assert body.ty.name == "Point"
+
+
+def test_namedtuple_ctor_keywords(tmp_path):
+    fns = parse_file(write(tmp_path, _NT_SRC + """
+@pa.contract(ensures=True)
+def mk(a: int, b: int) -> Point:
+    return Point(y=b, x=a)
+"""))
+    body = fns[0].body
+    assert body.kind == "tuple"
+    # children come out in declaration order regardless of kwarg order
+    assert body.children[0].value == "a" and body.children[1].value == "b"
+
+
+def test_namedtuple_unpacking(tmp_path):
+    fns = parse_file(write(tmp_path, _NT_SRC + """
+@pa.contract(ensures=True)
+def norm(p: Point) -> int:
+    x, y = p
+    return x + y
+"""))
+    add = fns[0].body
+    assert all(c.kind == "proj" for c in add.children)
+
+
+def test_frozen_dataclass_param_is_record_ty(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def bal(a: Account) -> int:
+    return a.balance
+"""))
+    ty = fns[0].params[0].ty
+    assert ty.kind == "record" and ty.name == "Account"
+    assert ty.fields == ("balance", "frozen")
+    assert ty.sort is Sort.RECORD
+
+
+def test_dataclass_field_access_is_attr(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def bal(a: Account) -> int:
+    return a.balance
+"""))
+    node = fns[0].body
+    assert node.kind == "attr" and node.value == "balance"
+    assert node.sort is Sort.INT
+
+
+def test_dataclass_ctor_is_record_literal(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def mk(b: int) -> Account:
+    return Account(b, frozen=True)
+"""))
+    body = fns[0].body
+    assert body.kind == "record" and body.value == "Account"
+    assert len(body.children) == 2
+
+
+def test_dataclass_field_access_contract(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(
+    requires=pa.var.a.balance >= 0,
+    ensures=pa.var.result.balance >= 0,
+)
+def credit(a: Account) -> Account:
+    return Account(a.balance + 1, a.frozen)
+"""))
+    fn = fns[0]
+    assert len(fn.requires) == 1 and len(fn.ensures) == 1
+
+
+def test_dataclass_ctor_literal_in_contract(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=pa.var.result == Account(0, True))
+def mk() -> Account:
+    return Account(0, True)
+"""))
+    cmp_ = fns[0].ensures[0]
+    assert cmp_.children[1].kind == "record"
+
+
+def test_dataclass_eq_decider(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def same(a: Account, b: Account) -> bool:
+    return a == b
+"""))
+    assert fns[0].body.sort is Sort.BOOL
+
+
+def test_two_records_same_fields_not_equal(tmp_path):
+    with pytest.raises(PyanttError, match="Point"):
+        parse_file(write(tmp_path, """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+@dataclass(frozen=True)
+class Account:
+    x: int
+    y: int
+
+@pa.contract(ensures=True)
+def f(a: Account) -> Account:
+    return Point(1, 2)
+"""))
+
+
+def test_non_frozen_dataclass_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="frozen"):
+        parse_file(write(tmp_path, """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass
+class Account:
+    balance: int
+
+@pa.contract(ensures=True)
+def f(a: Account) -> int:
+    return a.balance
+"""))
+
+
+def test_dataclass_missing_frozen_true_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="frozen"):
+        parse_file(write(tmp_path, """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass(eq=True)
+class Account:
+    balance: int
+
+@pa.contract(ensures=True)
+def f(a: Account) -> int:
+    return a.balance
+"""))
+
+
+def test_dataclass_field_default_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="default"):
+        parse_file(write(tmp_path, """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass(frozen=True)
+class Account:
+    balance: int = 0
+
+@pa.contract(ensures=True)
+def f(a: Account) -> int:
+    return a.balance
+"""))
+
+
+def test_isinstance_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="isinstance"):
+        parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def f(a: Account) -> int:
+    if isinstance(a, Account):
+        return a.balance
+    return 0
+"""))
+
+
+def test_dataclasses_replace_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="dataclasses"):
+        parse_file(write(tmp_path, """
+import dataclasses
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass(frozen=True)
+class Account:
+    balance: int
+
+@pa.contract(ensures=True)
+def f(a: Account) -> Account:
+    return dataclasses.replace(a, balance=0)
+"""))
+
+
+def test_record_field_missing_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="missing|needs a value"):
+        parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def mk(b: int) -> Account:
+    return Account(b)
+"""))
+
+
+def test_record_unknown_field_kwarg_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="no field"):
+        parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def mk(b: int, f: bool) -> Account:
+    return Account(b, flag=f)
+"""))
+
+
+def test_record_wrong_field_ty_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="int|bool"):
+        parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def mk(b: bool) -> Account:
+    return Account(b, True)
+"""))
+
+
+def test_record_unknown_attr_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="no field"):
+        parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def f(a: Account) -> int:
+    return a.count
+"""))
+
+
+def test_record_attr_on_scalar_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="attribute"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return x.y
+"""))
+
+
+def test_record_unpacking_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="unpacking|tuple"):
+        parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def f(a: Account) -> int:
+    b, f_ = a
+    return b
+"""))
+
+
+def test_record_ordering_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="ordering"):
+        parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def f(a: Account, b: Account) -> bool:
+    return a < b
+"""))
+
+
+def test_record_unused_class_ok(tmp_path):
+    """An unusable record class that is never named is ignored."""
+    fns = parse_file(write(tmp_path, """
+from dataclasses import dataclass
+import pyantt as pa
+
+@dataclass
+class Mutable:
+    x: int
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return x
+"""))
+    assert len(fns) == 1
+
+
+def test_record_decl_emission(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=pa.var.result.balance >= 0)
+def bal(a: Account) -> Account:
+    return a
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "pub record Account : Type 0 where" in antt
+    assert "pub balance : ℤ" in antt
+    assert "pub frozen : Bool" in antt
+    assert "(bal a).balance" in antt
+
+
+def test_namedtuple_no_record_decl(tmp_path):
+    fns = parse_file(write(tmp_path, _NT_SRC + """
+@pa.contract(ensures=True)
+def f(p: Point) -> int:
+    return p.x
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "pub record" not in antt
+    assert "(ℤ × ℤ)" in antt
+
+
+def test_record_literal_emission(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def mk(b: int) -> Account:
+    return Account(b, True)
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "record { balance = b; frozen = true }" in antt
+
+
+def test_record_nested_in_tuple(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.contract(ensures=True)
+def f(a: Account) -> tuple[Account, int]:
+    return (a, 0)
+"""))
+    assert fns[0].return_ty.kind == "tuple"
+    assert fns[0].return_ty.args[0].kind == "record"
+
+
+def test_record_field_of_record(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@dataclass(frozen=True)
+class Pair:
+    fst: Account
+    snd: Account
+
+@pa.contract(ensures=True)
+def f(p: Pair) -> int:
+    return p.fst.balance
+"""))
+    assert fns[0].body.kind == "attr" and fns[0].body.value == "balance"
+
+
+def test_record_in_spec(tmp_path):
+    fns = parse_file(write(tmp_path, _DC_SRC + """
+@pa.spec
+def positive(a: Account):
+    return pa.var.a.balance > 0
+
+@pa.contract(requires=positive(pa.var.a), ensures=True)
+def f(a: Account) -> int:
+    return a.balance
+"""))
+    assert len(fns) == 2
+
+
+def test_namedtuple_via_typing_attr(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import typing
+import pyantt as pa
+
+class Point(typing.NamedTuple):
+    x: int
+    y: int
+
+@pa.contract(ensures=True)
+def f(p: Point) -> int:
+    return p.x
+"""))
+    assert fns[0].params[0].ty.name == "Point"
+
+
+def test_dataclass_via_module_attr(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import dataclasses
+import pyantt as pa
+
+@dataclasses.dataclass(frozen=True)
+class Account:
+    balance: int
+
+@pa.contract(ensures=True)
+def f(a: Account) -> int:
+    return a.balance
+"""))
+    assert fns[0].params[0].ty.kind == "record"

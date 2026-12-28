@@ -204,6 +204,9 @@ class _RenderCtx:
     # helper id -> (preservation name, decrease name) for `while` helpers
     while_aux_names: dict[str, tuple[str, str]] = field(default_factory=dict)
     antt_ref_mods: dict[str, str] = field(default_factory=dict)  # resolved path -> qualified module
+    # user record types (@dataclass(frozen=True)) declared in this module:
+    record_names: dict[str, str] = field(default_factory=dict)  # py class name -> antt record name
+    record_fields: dict[str, dict[str, str]] = field(default_factory=dict)  # py class name -> {py field -> antt field}
     # @pa.spec/@pa.lemma decls of this module:
     spec_abbrev_names: dict[str, str] = field(default_factory=dict)  # spec emitted name -> abbrev antt name
     spec_bodies: dict[str, "SpecDecl"] = field(default_factory=dict)  # emitted name -> decl (specref chasing)
@@ -315,6 +318,22 @@ class _Renderer:
             return f"{name} {self._app_args(e.children)}"
         if kind == "proj":
             return f"({self.render(e.children[0])}).{e.value}"
+        if kind == "attr":
+            # `.f` on a `record` — the antt field name is scoped to the
+            # record type of the inner expression.
+            rty = e.children[0].ty
+            fname = self.ctx.record_fields[rty.name][str(e.value)]
+            return f"({self.render(e.children[0])}).{fname}"
+        if kind == "record":
+            # `record { f = e; … }` — children are in declaration order.
+            rname = str(e.value)
+            parts = []
+            for f, c in zip(e.ty.fields, e.children):
+                s = self.render(c)
+                if " " in s and not s.startswith("("):
+                    s = f"({s})"
+                parts.append(f"{self.ctx.record_fields[rname][f]} = {s}")
+            return "(record { " + "; ".join(parts) + " })"
         if kind == "tonat":
             self.ctx.use("up")
             return f"up ({self.render(e.children[0])})"
@@ -716,6 +735,8 @@ class _Renderer:
             if " " in inner and not inner.startswith("("):
                 inner = f"({inner})"
             return f"List {inner}"
+        if ty.kind == "record":
+            return self.ctx.record_names[ty.name]  # type: ignore[union-attr]
         raise PyanttError(f"cannot render type kind {ty.kind!r}")
 
     def render_function(
@@ -2844,6 +2865,23 @@ def render_project(
                     sanitize(f"{antt_names[fn.name]}_assert_{i + 1}", used_names)
                     for i in range(len(fn.asserts))
                 ]
+        # user record types — the registry is the same for every decl of
+        # the module; insertion order is already declaration order, which
+        # the frontend guarantees is dependency order (a record's fields
+        # may only name earlier records). NamedTuples live in the same
+        # registry but are plain `×`s — nothing to declare.
+        mod_records: dict[str, Ty] = {}
+        for d in mod_decls:
+            mod_records.update(
+                (n, t) for n, t in d.records.items() if t.kind == "record"
+            )
+        record_names = {
+            n: sanitize(n, used_names) for n in mod_records
+        }
+        record_fields: dict[str, dict[str, str]] = {}
+        for n, rty in mod_records.items():
+            f_used = {record_names[n]}
+            record_fields[n] = {f: sanitize(f, f_used) for f in rty.fields}
         renderer.ctx = _RenderCtx(
             fn_name="",
             param_names={},
@@ -2857,12 +2895,23 @@ def render_project(
             shadow_names=shadow_names,
             while_aux_names=while_aux_names,
             antt_ref_mods=ref_mods,
+            record_names=record_names,
+            record_fields=record_fields,
             spec_abbrev_names=spec_abbrev_names,
             spec_bodies=spec_bodies,
             solver_mod=solver_mod_qual,
         )
         chunks: list[str] = []
-        # spec/lemma abbrevs first (deps-ordered) — every later decl may
+        # record decls first — spec abbrev signatures and function
+        # signatures both name them
+        for n, rty in mod_records.items():
+            r_lines = [f"pub record {record_names[n]} : Type 0 where"]
+            for f, fty in zip(rty.fields, rty.args):
+                r_lines.append(
+                    f"  pub {record_fields[n][f]} : {renderer._ty(fty)}"
+                )
+            chunks.append("\n".join(r_lines))
+        # spec/lemma abbrevs next (deps-ordered) — every later decl may
         # apply them. A lemma registers its tactic entry after its own
         # proof renders, so only earlier lemmas are in scope for it.
         for d in spec_decls:

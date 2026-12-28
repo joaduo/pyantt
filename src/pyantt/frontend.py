@@ -27,6 +27,10 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
     module_name = path.stem
     module_aliases, contract_names, spec_names, lemma_names, tactics_names = _pyantt_names(tree)
     imported = _imported_names(tree)
+    # Record classes (`NamedTuple` / `@dataclass(frozen=True)`): usable
+    # names map to `Ty`s, unusable ones to rejection messages.
+    records = _record_types(tree)
+    usable = {n: t for n, t in records.items() if isinstance(t, Ty)}
 
     top_level_ids = {id(n) for n in tree.body}
     for node in ast.walk(tree):
@@ -63,7 +67,7 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if _contract_decorator(node, module_aliases, contract_names) is not None:
-            sigs[node.name] = _extract_signature(node)
+            sigs[node.name] = _extract_signature(node, records)
 
     # Spec signature pass: emitted name -> params, so `name(args)` calls
     # in contracts/specs resolve regardless of definition order.
@@ -81,7 +85,7 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
                 f"duplicate @pa.spec/@pa.lemma name `{emitted}`",
                 Loc.from_node(node),
             )
-        spec_sigs[emitted] = _spec_signature(node, kind)
+        spec_sigs[emitted] = _spec_signature(node, kind, records)
 
     # Ordered pass over module level: `v = pa.var` aliases accumulate and
     # must precede the functions that use them.
@@ -105,6 +109,7 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
                 _extract_function(
                     node, deco, module_name, module_aliases, frozenset(var_aliases),
                     sigs, spec_sigs, imported, tactics_names, path.parent,
+                    records, usable,
                 )
             )
             continue
@@ -115,6 +120,7 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
                 _extract_spec_decl(
                     node, kind, sdeco, module_name, module_aliases,
                     frozenset(var_aliases), spec_sigs, imported, path.parent,
+                    records, usable,
                 )
             )
     functions = [d for d in decls if isinstance(d, Function)]
@@ -123,19 +129,22 @@ def parse_file(path: str | Path) -> list[Function | SpecDecl]:
     return decls
 
 
-def _extract_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Signature:
+def _extract_signature(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    records: "dict[str, Ty | str]",
+) -> Signature:
     """Name + parameter/return types only — no contracts, no body."""
     loc = Loc.from_node(node)
     positional = list(node.args.posonlyargs) + list(node.args.args)
     params = tuple(
         Param(
             arg.arg,
-            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg)),
+            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records),
             Loc.from_node(arg),
         )
         for arg in positional
     )
-    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
+    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc, records)
     return Signature(params, return_ty)
 
 
@@ -228,6 +237,209 @@ def _pyantt_names(tree: ast.Module) -> tuple[
     )
 
 
+def _typing_names(
+    tree: ast.Module,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    """Names that refer to `typing.NamedTuple` and `dataclasses.dataclass`.
+
+    Returns (namedtuple names, `typing` module aliases, dataclass names,
+    `dataclasses` module aliases) so class bases/decorators can be
+    recognized syntactically — the module is never imported.
+    """
+    namedtuple_names: set[str] = set()
+    typing_aliases: set[str] = set()
+    dataclass_names: set[str] = set()
+    dataclasses_aliases: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "typing":
+                    typing_aliases.add(alias.asname or "typing")
+                elif alias.name == "dataclasses":
+                    dataclasses_aliases.add(alias.asname or "dataclasses")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "typing":
+                for alias in node.names:
+                    if alias.name == "NamedTuple":
+                        namedtuple_names.add(alias.asname or "NamedTuple")
+            elif node.module == "dataclasses":
+                for alias in node.names:
+                    if alias.name == "dataclass":
+                        dataclass_names.add(alias.asname or "dataclass")
+    return (
+        frozenset(namedtuple_names),
+        frozenset(typing_aliases),
+        frozenset(dataclass_names),
+        frozenset(dataclasses_aliases),
+    )
+
+
+def _is_namedtuple_base(
+    base: ast.expr, nt_names: frozenset[str], typing_aliases: frozenset[str]
+) -> bool:
+    if isinstance(base, ast.Name):
+        return base.id in nt_names
+    return (
+        isinstance(base, ast.Attribute)
+        and base.attr == "NamedTuple"
+        and isinstance(base.value, ast.Name)
+        and base.value.id in typing_aliases
+    )
+
+
+def _dataclass_decorator(
+    node: ast.ClassDef,
+    dc_names: frozenset[str],
+    dc_aliases: frozenset[str],
+) -> ast.expr | None:
+    """The `dataclass`/`dataclasses.dataclass` decorator node if present
+    (a call, or the bare decorator), else None."""
+    for deco in node.decorator_list:
+        target = deco.func if isinstance(deco, ast.Call) else deco
+        if isinstance(target, ast.Name):
+            if target.id in dc_names:
+                return deco
+        elif (
+            isinstance(target, ast.Attribute)
+            and target.attr == "dataclass"
+            and isinstance(target.value, ast.Name)
+            and target.value.id in dc_aliases
+        ):
+            return deco
+    return None
+
+
+def _collect_fields(
+    node: ast.ClassDef,
+    what: str,
+    records: "dict[str, Ty | str]",
+) -> "Ty | str":
+    """`name: T` field annotations of a record class -> its `Ty`, or a
+    rejection message when the class shape is out of scope (field
+    defaults, `InitVar`). Field types may name records defined earlier
+    in the file."""
+    fields: list[str] = []
+    tys: list[Ty] = []
+    for st in node.body:
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+            fname = st.target.id
+            if st.value is not None:
+                return (
+                    f"{what} `{node.name}` field `{fname}` has a default "
+                    "value — field defaults are not supported"
+                )
+            ann = st.annotation
+            base = ann.value if isinstance(ann, ast.Subscript) else ann
+            if isinstance(base, ast.Name) and base.id == "InitVar":
+                return (
+                    f"{what} `{node.name}` uses `InitVar` — only plain "
+                    "annotated fields are supported"
+                )
+            if isinstance(base, ast.Name) and base.id == "ClassVar":
+                continue  # a class variable, not a field
+            tys.append(
+                annotation_ty(
+                    ann, f"field `{node.name}.{fname}`",
+                    Loc.from_node(ann), records,
+                )
+            )
+            fields.append(fname)
+        elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
+            continue  # docstring
+        elif isinstance(st, (ast.Pass, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue  # methods can't be called anyway; `pass` is a no-op
+        elif isinstance(st, ast.Assign):
+            continue  # unannotated class attribute — not a field
+        else:
+            return (
+                f"{what} `{node.name}` has a member PyAnTT cannot read — "
+                "record classes need plain `name: T` fields only"
+            )
+    if not fields:
+        return f"{what} `{node.name}` has no annotated fields"
+    if what == "NamedTuple":
+        if len(fields) < 2:
+            return (
+                f"NamedTuple `{node.name}` has fewer than 2 fields — "
+                "1-tuples are not supported"
+            )
+        return Ty.namedtuple(node.name, tuple(fields), *tys)
+    return Ty.record(node.name, tuple(fields), *tys)
+
+
+def _record_types(
+    tree: ast.Module,
+) -> "dict[str, Ty | str]":
+    """Module-level record classes -> their `Ty`s (or rejection messages).
+
+    `class X(NamedTuple)` maps onto the tuple sort (`×`); a
+    `@dataclass(frozen=True)` class maps onto an AnTT `record`. Classes
+    decorated `@dataclass` without a literal `frozen=True` (and records
+    with field defaults/`InitVar`s) are kept as rejection entries so
+    naming them in an annotation reports a clear error; unrelated class
+    definitions are ignored.
+    """
+    nt_names, typing_aliases, dc_names, dc_aliases = _typing_names(tree)
+    out: dict[str, Ty | str] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        is_nt = any(
+            _is_namedtuple_base(b, nt_names, typing_aliases) for b in node.bases
+        )
+        dc = _dataclass_decorator(node, dc_names, dc_aliases)
+        if not is_nt and dc is None:
+            continue
+        if is_nt:
+            if len(node.bases) != 1 or node.keywords:
+                out[node.name] = (
+                    f"NamedTuple `{node.name}`: multiple bases and class "
+                    "keywords are not supported"
+                )
+            else:
+                out[node.name] = _collect_fields(node, "NamedTuple", out)
+            continue
+        # a @dataclass-decorated class
+        if not isinstance(dc, ast.Call):
+            out[node.name] = (
+                f"`@dataclass` on `{node.name}` is not supported — records "
+                "must be immutable: write `@dataclass(frozen=True)`"
+            )
+            continue
+        if dc.args:
+            out[node.name] = (
+                f"`@dataclass` on `{node.name}` takes keyword arguments "
+                "only (`frozen=True`)"
+            )
+            continue
+        frozen = False
+        bad_kw: str | None = None
+        for kw in dc.keywords:
+            if kw.arg == "frozen":
+                if isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    frozen = True
+                else:
+                    bad_kw = (
+                        f"`@dataclass` on `{node.name}` needs a literal "
+                        "`frozen=True` — records must be immutable"
+                    )
+            else:
+                bad_kw = (
+                    f"`@dataclass` argument `{kw.arg}` on `{node.name}` is "
+                    "not supported — only `frozen=True` is read"
+                )
+        if bad_kw is not None:
+            out[node.name] = bad_kw
+        elif not frozen:
+            out[node.name] = (
+                f"`@dataclass` on `{node.name}` is missing `frozen=True` — "
+                "records must be immutable (mutation is out of scope)"
+            )
+        else:
+            out[node.name] = _collect_fields(node, "dataclass", out)
+    return out
+
+
 def _imported_names(tree: ast.Module) -> frozenset[str]:
     """Names bound by non-pyantt `import`/`from … import …` — a contract
     call on one of these is a cross-module spec application."""
@@ -317,14 +529,16 @@ def _spec_kwargs(
 
 
 def _spec_signature(
-    node: ast.FunctionDef | ast.AsyncFunctionDef, kind: str
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    kind: str,
+    records: "dict[str, Ty | str]",
 ) -> tuple[Param, ...]:
     """Parameter list of a spec/lemma — signature only, no body."""
     positional = list(node.args.posonlyargs) + list(node.args.args)
     return tuple(
         Param(
             arg.arg,
-            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg)),
+            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records),
             Loc.from_node(arg),
         )
         for arg in positional
@@ -341,6 +555,8 @@ def _extract_spec_decl(
     spec_sigs: dict[str, tuple[Param, ...]],
     imported: frozenset[str],
     base_dir: Path,
+    records: "dict[str, Ty | str]",
+    usable: dict[str, Ty],
 ) -> SpecDecl:
     """`@pa.spec`/`@pa.lemma` -> a SpecDecl: `return <prop>` parsed with
     the contract grammar."""
@@ -372,7 +588,7 @@ def _extract_spec_decl(
                 "parameter name `result` is reserved (it is `pa.var.result` in contracts)",
                 Loc.from_node(arg),
             )
-        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg))
+        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records)
         params[arg.arg] = ty
         param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
 
@@ -402,7 +618,7 @@ def _extract_spec_decl(
         )
     ctx = ContractContext(
         params, Ty.BOOL, module_aliases, var_aliases, False, base_dir,
-        specs=spec_sigs, imported=imported, in_spec=True,
+        specs=spec_sigs, imported=imported, in_spec=True, records=records,
     )
     body_ir = translate_contract(stmts[0].value, ctx)
 
@@ -428,6 +644,7 @@ def _extract_spec_decl(
         deps=tuple(sorted(deps)),
         loc=loc,
         module=module_name,
+        records=usable,
     )
 
 
@@ -510,6 +727,8 @@ def _extract_function(
     imported: frozenset[str],
     tactics_names: frozenset[str],
     base_dir: Path,
+    records: "dict[str, Ty | str]",
+    usable: dict[str, Ty],
 ) -> Function:
     loc = Loc.from_node(node)
     if isinstance(node, ast.AsyncFunctionDef):
@@ -537,11 +756,11 @@ def _extract_function(
                 "parameter name `result` is reserved (it is `pa.var.result` in contracts)",
                 Loc.from_node(arg),
             )
-        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg))
+        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg), records)
         params[arg.arg] = ty
         param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
 
-    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
+    return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc, records)
 
     requires_asts, ensures_asts, decreases_ast, tactics, invariant_items, measure_ast = (
         _contract_args(deco, module_aliases, tactics_names, loc)
@@ -554,7 +773,7 @@ def _extract_function(
         # rejects `pa.var.result`.
         ctx = ContractContext(
             params, return_ty, module_aliases, var_aliases, True, base_dir,
-            specs=spec_sigs, imported=imported,
+            specs=spec_sigs, imported=imported, records=records,
         )
         decreases_ir = _translate(decreases_ast, ctx)
         if decreases_ir.sort is not Sort.INT:
@@ -612,7 +831,9 @@ def _extract_function(
             "base_dir": base_dir,
             "specs": spec_sigs,
             "imported": imported,
+            "records": records,
         },
+        records=records,
     )
     body = body_compiler.compile(node.body)
     if body_compiler.while_index < len(while_specs):
@@ -625,11 +846,11 @@ def _extract_function(
 
     requires_ir = _translate_clauses(
         requires_asts, params, return_ty, module_aliases, var_aliases,
-        base_dir, spec_sigs, imported, in_requires=True,
+        base_dir, spec_sigs, imported, records, in_requires=True,
     )
     ensures_ir = _translate_clauses(
         ensures_asts, params, return_ty, module_aliases, var_aliases,
-        base_dir, spec_sigs, imported, in_requires=False,
+        base_dir, spec_sigs, imported, records, in_requires=False,
     )
 
     calls: set[str] = set()
@@ -673,6 +894,7 @@ def _extract_function(
         tactics=tactics,
         loc=loc,
         module=module_name,
+        records=usable,
     )
 
 
@@ -685,6 +907,7 @@ def _translate_clauses(
     base_dir: Path,
     spec_sigs: dict[str, tuple[Param, ...]],
     imported: frozenset[str],
+    records: "dict[str, Ty | str]",
     *,
     in_requires: bool,
 ) -> tuple[Expr, ...]:
@@ -693,7 +916,7 @@ def _translate_clauses(
     for expr in asts:
         ctx = ContractContext(
             params, return_ty, module_aliases, var_aliases, in_requires, base_dir,
-            specs=spec_sigs, imported=imported,
+            specs=spec_sigs, imported=imported, records=records,
         )
         clause = translate_contract(expr, ctx)
         if clause.kind == "pconst" and clause.value:
