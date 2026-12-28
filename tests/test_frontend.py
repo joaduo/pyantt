@@ -942,7 +942,7 @@ def f(x: int) -> int:
 
 
 def test_call_in_contract_still_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="only `pa.old"):
+    with pytest.raises(PyanttError, match="unknown contract call `g"):
         parse_file(write(tmp_path, """
 import pyantt as pa
 
@@ -2695,4 +2695,352 @@ import pyantt as pa
 @pa.contract(ensures=True)
 def f(a: list[int] | None, b: list[int] | None) -> bool:
     return a == b
+"""))
+
+
+# --- @pa.spec / @pa.lemma / tactics= (Stage E3) ------------------------------
+
+from pyantt.ir import SpecDecl
+
+
+def test_pa_spec_decl(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def nonneg(x: int):
+    return pa.var.x >= 0
+"""))
+    assert len(decls) == 1
+    d = decls[0]
+    assert isinstance(d, SpecDecl)
+    assert d.kind == "spec" and d.name == "nonneg"
+    assert len(d.params) == 1 and d.params[0].ty.value == "int"
+    assert d.body.sort is Sort.PROP
+
+
+def test_pa_spec_application(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def nonneg(x: int):
+    return pa.var.x >= 0
+
+@pa.contract(requires=nonneg(pa.var.x), ensures=nonneg(pa.var.result))
+def f(x: int) -> int:
+    return x + 1
+"""))
+    fn = next(d for d in decls if not isinstance(d, SpecDecl))
+    assert fn.requires[0].kind == "specref" and fn.requires[0].value == "nonneg"
+    assert fn.ensures[0].kind == "specref" and fn.ensures[0].value == "nonneg"
+
+
+def test_pa_spec_forward_reference(tmp_path):
+    """A spec defined after the contract still resolves (AST-interpreted,
+    never executed — like contract function calls)."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=nonneg(pa.var.x), ensures=True)
+def f(x: int) -> int:
+    return x
+
+@pa.spec
+def nonneg(x: int):
+    return pa.var.x >= 0
+"""))
+    fn = next(d for d in decls if not isinstance(d, SpecDecl))
+    assert fn.requires[0].kind == "specref"
+
+
+def test_pa_spec_call_inside_spec(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def pos(x: int):
+    return pa.var.x > 0
+
+@pa.spec
+def big_pos(x: int):
+    return pos(pa.var.x) and pa.var.x > 100
+"""))
+    specs = [d for d in decls if isinstance(d, SpecDecl)]
+    assert len(specs) == 2
+    assert specs[1].deps == ("pos",)
+    assert specs[1].body.children[0].kind == "specref"
+
+
+def test_pa_spec_result_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="no meaning inside @pa.spec"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def s(x: int):
+    return pa.var.result > 0
+"""))
+
+
+def test_pa_spec_non_prop_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="expected a proposition"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def s(x: int):
+    return pa.var.x + 1
+"""))
+
+
+def test_pa_spec_multi_stmt_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="single `return"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def s(x: int):
+    y = pa.var.x + 1
+    return y > 0
+"""))
+
+
+def test_pa_spec_recursion_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="recursive @pa.spec"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def s(x: int):
+    return s(pa.var.x) or pa.var.x > 0
+"""))
+
+
+def test_pa_spec_cycle_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="recursive @pa.spec"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def a(x: int):
+    return b(pa.var.x)
+
+@pa.spec
+def b(x: int):
+    return a(pa.var.x)
+"""))
+
+
+def test_pa_spec_cross_module_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="cross-module specs"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+from other import helper
+
+@pa.spec
+def s(x: int):
+    return helper(pa.var.x)
+"""))
+
+
+def test_pa_spec_unknown_call(tmp_path):
+    with pytest.raises(PyanttError, match="unknown contract call `helper"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=helper(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_pa_spec_name_kwarg(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec(name="big")
+def small(a: int, b: int):
+    return pa.var.a > pa.var.b
+
+@pa.contract(ensures=big(pa.var.result, pa.var.y))
+def f(y: int) -> int:
+    return y + 1
+"""))
+    spec = next(d for d in decls if isinstance(d, SpecDecl))
+    assert spec.name == "big"
+    fn = next(d for d in decls if not isinstance(d, SpecDecl))
+    assert fn.ensures[0].kind == "specref" and fn.ensures[0].value == "big"
+
+
+def test_pa_spec_arity_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="takes 2 argument"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def two(a: int, b: int):
+    return pa.var.a > pa.var.b
+
+@pa.contract(ensures=two(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_pa_lemma_decl(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.lemma
+def sq_nonneg(x: int):
+    return pa.var.x * pa.var.x >= 0
+"""))
+    d = decls[0]
+    assert isinstance(d, SpecDecl) and d.kind == "lemma"
+    assert d.proof is None
+
+
+def test_pa_lemma_proof_kwarg(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.lemma(name="sq_nonneg", proof="lib/src/Proofs.antt#sq_nn")
+def ignored(x: int):
+    return pa.var.x * pa.var.x >= 0
+"""))
+    d = decls[0]
+    assert d.name == "sq_nonneg" and d.proof is not None
+    assert d.proof.decl == "sq_nn"
+    assert d.proof.path.endswith("Proofs.antt")
+
+
+def test_pa_lemma_proof_on_spec_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="only valid on @pa.lemma"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec(proof="x.antt#y")
+def s(x: int):
+    return pa.var.x > 0
+"""))
+
+
+def test_pa_lemma_proof_bad_shape(tmp_path):
+    with pytest.raises(PyanttError, match="file.antt#decl"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.lemma(proof="no_hash_here")
+def s(x: int):
+    return pa.var.x > 0
+"""))
+
+
+def test_spec_emission_abbrev_and_lemma_entries(tmp_path):
+    """abbrevs + proof decl + always-on lemma entries in the spec tactics."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def nonneg(x: int):
+    return pa.var.x >= 0
+
+@pa.lemma
+def sq_nonneg(x: int):
+    return pa.var.x * pa.var.x >= 0
+
+@pa.contract(requires=nonneg(pa.var.x), ensures=pa.var.result >= 0)
+def fourth(x: int) -> int:
+    return x * x * x * x
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "abbrev pub nonneg : ℤ → Type 0" in antt
+    assert "abbrev pub sq_nonneg : ℤ → Type 0" in antt
+    assert "pub sq_nonneg_proof : (x : ℤ) → sq_nonneg x" in antt
+    assert "(nonneg x)" in antt  # requires premise renders the applied abbrev
+    assert "first_of (omega (linear, sq_nonneg_proof), grind (linear, sq_nonneg_proof))" in antt
+
+
+def test_tactics_kwarg_emission(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0,
+             tactics=pa.tactics("grind (linear, sq_nonneg_proof)"))
+def f(x: int) -> int:
+    return x * x
+"""))
+    fn = decls[0]
+    assert fn.tactics == "grind (linear, sq_nonneg_proof)"
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_spec x = first_of (grind (linear, sq_nonneg_proof))" in antt
+
+
+def test_tactics_plain_string(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, tactics="omega (linear)")
+def f(x: int) -> int:
+    return x
+"""))
+    assert decls[0].tactics == "omega (linear)"
+
+
+def test_tactics_unbalanced_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="unbalanced parentheses"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, tactics=pa.tactics("omega (linear"))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_tactics_banned_char_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="forbidden character"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, tactics="omega (linear); evil")
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_tactics_on_recursion_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="not supported on recursive"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, decreases=pa.var.n, tactics="omega (linear)")
+def f(n: int) -> int:
+    if n <= 0:
+        return 0
+    return f(n - 1)
+"""))
+
+
+def test_pa_spec_docstring_ok(tmp_path):
+    decls = parse_file(write(tmp_path, '''
+import pyantt as pa
+
+@pa.spec
+def nonneg(x: int):
+    """x is non-negative."""
+    return pa.var.x >= 0
+'''))
+    assert isinstance(decls[0], SpecDecl) and decls[0].body.sort is Sort.PROP
+
+
+def test_pa_spec_return_annotation_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="returns a proposition"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def s(x: int) -> bool:
+    return pa.var.x > 0
 """))

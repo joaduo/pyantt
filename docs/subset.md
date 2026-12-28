@@ -169,6 +169,37 @@ v = pa.var  # optional alias, module level, before the def
   only caught by `antt check` (the generated `use` import fails to
   resolve). See `examples/external_antt.py` + `examples/specs/` for a
   working library skeleton.
+- **Named spec libraries — `@pa.spec`**: a `@pa.spec` function's body is
+  parsed with the contract grammar (a single `return <proposition>` —
+  optional docstring, typed parameters, no return annotation) and
+  emitted as `abbrev pub <name> : <param tys> → Type 0`. Contracts and
+  other specs apply it as a plain call: `requires=nonneg(pa.var.x)`.
+  `pa.var.result` is *not* in scope inside a spec body — the value under
+  test must be an explicit parameter (v1). `name=` renames the emitted
+  proposition. Specs may call other specs (dag only — recursion/cycles
+  are rejected), and may be defined after their use sites.
+  Cross-module spec applications are rejected.
+- **Lemmas — `@pa.lemma`**: a `@pa.spec` whose statement is also proven:
+  the backend emits the abbrev plus a `pub <name>_proof` decl discharged
+  by the default cascade, and registers that proof as an *always-on*
+  tactic entry in every generated proof of the module (function specs,
+  callee `let` subgoals, loop-helper and recursion proofs). This is the
+  payoff mechanism for goals the cascade can't close alone — e.g.
+  `x*x*x*x ≥ 0` is refused by `omega`/`grind` until `sq_nonneg(x): x*x
+  ≥ 0` is declared as a lemma, which `grind` then instantiates at
+  `x*x`. `proof="file.antt#decl"` registers an *existing* external
+  declaration instead of generating a proof (the file is mounted like a
+  `pa.antt` reference). A lemma sees only earlier-registered lemmas in
+  its own proof.
+- **Tactic override — `tactics=`**: `@pa.contract(tactics=pa.tactics(
+  "omega (linear)", "grind (linear, my_lemma_proof)"))` (or a plain
+  string) replaces the `first_of` argument list of that function's spec
+  proof verbatim — no hidden fallback to the default cascade. Bundled
+  ruleset/lemma names it mentions (`linear`, `division`, …) are
+  imported automatically; module lemmas can be named directly
+  (`<name>_proof`). Not supported on recursive functions (generated IH
+  entries must stay in the tactic list).
+  See `examples/spec_library.py` for all three in one file.
 
 ### `for i in range(…)` loops
 
@@ -306,7 +337,7 @@ Caveats:
 
 `while` loops, mutual recursion (a call cycle of length ≥ 2 —
 self-recursion verifies via `decreases=`), calls to anything but a
-same-module contract function —
+same-module contract function or `@pa.spec`/`@pa.lemma` name —
 builtins other than `len`/`abs`/`min`/`max`, uncontracted `def`s,
 `obj.m()`, cross-module
 names — keyword or `*args` call arguments, mutation of parameters,
@@ -324,6 +355,11 @@ inferable `Option` type), and body-level `==`/`!=` between two
 list values — no Bool decider exists for lists (element-wise
 equality is a proposition), so value equality on lists stays a
 contract-level `≡`; in bodies use `for x in xs` or `pa.len`.
+Spec-decl rejections: a `@pa.spec`/`@pa.lemma` body that isn't a single
+`return`, `pa.var.result` inside a spec body, recursive/cyclic spec
+applications, cross-module spec applications, `proof=` on `@pa.spec`,
+`name=` that isn't a valid identifier, and `tactics=` on recursive
+functions.
 Note that `bool` is *not* `int` here: `True + 1` is a sort error, where
 Python would compute `2`.
 
@@ -375,9 +411,11 @@ The contract language only sees parameters, `result`, `old`, `all`,
 
 - No quantification: "for all `i`, `result[i] == x[i]`" cannot be
   said (list elements are reachable only one literal index at a time).
-- No calling in contracts: a contract cannot mention another function,
-  so `ensures` of `f` cannot name `g` (bodies may call `g` — the caller
-  then reasons through `g`'s contract, never its body).
+- No calling *functions* in contracts: a contract cannot mention another
+  contract function, so `ensures` of `f` cannot name `g` (bodies may
+  call `g` — the caller reasons through `g`'s contract, never its
+  body). The exception is `@pa.spec`/`@pa.lemma` propositions, which are
+  transparent abbreviations — `requires=my_spec(pa.var.x)` works (§1).
 - No quantification over list elements: `list[T]` values exist and
   `pa.len`/literal indexing (`v.xs[i]`, an `Option`) are contract-level,
   but "for all `i`, `xs[i] ≥ 0`" cannot be said — per-element facts of
@@ -394,8 +432,10 @@ The contract language only sees parameters, `result`, `old`, `all`,
 ### 3.2 Automation gaps — the property is statable but the tactic fails
 
 Every spec is discharged by
-`first_of (omega (linear[, division]), grind (linear[, division]))`.
-Understanding exactly what those tactics read explains most failures.
+`first_of (omega (linear[, division]…), grind (linear[, division]…))`
+— plus any `@pa.lemma` proofs of the module as always-on entries, or
+a verbatim override via `tactics=` (§1). Understanding exactly what
+those tactics read explains most failures.
 
 **`omega` reads linear arithmetic.** With the `linear` ruleset it sees
 through the `ℤ` encoding (`up`, `down`, `of_nat`, `𝟘`, `𝟙`) and proves
@@ -464,8 +504,13 @@ Concrete failures this produces:
 
 Rattle's workflow is built around open goals: the checker prints the
 goal, the facts in scope (`known.loop-i.invariant`, `known.push.ensures`),
-and the user writes lemmas until `bazel build` is green. PyAnTT now
-exposes the same channel for goals beyond `omega`/`grind`:
+and the user writes lemmas until `bazel build` is green. PyAnTT exposes
+the same channel for goals beyond `omega`/`grind` — and since Stage E3
+there are two lighter-weight escapes first: a `@pa.lemma` registers a
+user fact into every generated proof's tactic list (its own proof is
+generated by the cascade, or points at a `proof="file.antt#decl"` decl),
+and `tactics=` hands a single spec's `first_of` list over verbatim. When
+even that is not enough, the spec files remain hand-editable:
 
 ```sh
 uv run pyantt emit prog.py -o build/        # or: check prog.py --holes -o build/

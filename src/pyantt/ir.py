@@ -440,6 +440,10 @@ class Function:
     # `(test, polarity)` enclosing the statement); discharged by generated
     # `f_assert_i` decls — asserts carry no runtime value.
     asserts: tuple[tuple[Expr, tuple[tuple[Expr, bool], ...]], ...] = ()
+    # `tactics=` on @pa.contract: the verbatim `first_of (...)` argument
+    # list replacing the default `omega (…), grind (…)` cascade in the
+    # function's public spec proof (None = default cascade).
+    tactics: str | None = None
     loc: Loc | None = None
     module: str = ""
 
@@ -447,3 +451,32 @@ class Function:
     def recursive(self) -> bool:
         """Whether `body` calls the function itself (needs `decreases`)."""
         return self.name in self.calls
+
+
+@dataclasses.dataclass(frozen=True)
+class SpecDecl:
+    """A `@pa.spec` / `@pa.lemma` declaration: a named, reusable contract
+    proposition.
+
+    The python function body is a contract-grammar `return <prop>` — it is
+    read from the AST, never executed — and the whole thing is emitted as
+    `abbrev pub <name> : <param tys> → Type 0` plus its clause
+    `<name> <binders> = <prop>`. Contracts and other specs apply it as
+    `name(arg, …)`, which becomes a `specref` Expr.
+
+    `kind` is `"spec"` for a plain proposition library or `"lemma"` when
+    the declaration should also be proven and registered as a tactic
+    entry in the module's generated proofs (a `<name>_proof` decl with the
+    same signature discharged by the cascade — or, when `proof` names an
+    external `path.antt#decl`, that existing decl is the registered entry
+    and no proof decl is generated).
+    """
+
+    name: str  # the application/emitted name (`name=` kwarg or python name)
+    kind: str  # "spec" | "lemma"
+    params: tuple[Param, ...]
+    body: Expr  # PROP-sorted proposition
+    proof: AnttRef | None = None  # lemma only: external `path.antt#decl`
+    deps: tuple[str, ...] = ()  # spec names applied inside `body` (topo key)
+    loc: Loc | None = None
+    module: str = ""

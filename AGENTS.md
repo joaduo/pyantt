@@ -149,9 +149,17 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `get_or <dead default>`); lists stay rejected. Contract `==` is
   `≡` and works on every ty. Contracts get `v.t[j]`, tuple literals,
   `x is None`, and `pa.is_some`/`pa.is_none`/`pa.some`/`pa.none`.
-- Proofs are a fixed cascade `first_of (omega (linear[, division]),
-  grind (linear[, division]))` — hand-fillable via `?` holes since the
-  Stage-1 manual-proofs overlay; still no rule-set extension.
+- Proofs default to the cascade `first_of (omega (linear[, division],
+  …), grind (linear[, division], …))` — hand-fillable via `?` holes
+  since the Stage-1 manual-proofs overlay. Since Stage E3 the rule-set
+  is extensible: `@pa.spec` emits `abbrev pub` propositions callable
+  from contracts (`specref` IR node); `@pa.lemma` additionally proves
+  its statement (`<name>_proof` decl, or `proof="file.antt#decl"` for an
+  external decl) and registers it as an always-on tactic entry in every
+  generated proof of the module; `@pa.contract(tactics=pa.tactics("…"))`
+  replaces a spec proof's `first_of` argument list verbatim (not
+  supported on recursive functions). See `docs/subset.md` §1 and
+  `examples/spec_library.py`.
 - Bodies may call other same-module `@contract` functions (`call` IR
   node, `value` = callee python name): `parse_file` does a signature
   pass first (forward refs OK), `BodyCompiler` gets `symbols`/`self_name`

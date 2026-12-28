@@ -8,7 +8,7 @@ interpreted as a logical formula, not evaluated.
 
 from __future__ import annotations
 
-__all__ = ["contract", "pa", "var", "requires", "ensures", "antt"]
+__all__ = ["contract", "pa", "var", "requires", "ensures", "antt", "spec", "lemma", "tactics"]
 __version__ = "0.1.0"
 
 
@@ -73,8 +73,48 @@ def contract(*args: object, **kwargs: object):
     return decorator
 
 
+def spec(func=None, **_kwargs):
+    """Decorator marking a reusable contract proposition (`@pa.spec`).
+
+    At runtime this is a no-op; the checker reads the function's `return`
+    expression from the AST and emits it as a named `abbrev pub`
+    proposition, callable from contracts and other specs.
+    """
+    if callable(func):
+        return func
+
+    def decorator(f):
+        return f
+
+    return decorator
+
+
+def lemma(func=None, **_kwargs):
+    """Decorator marking a `@pa.lemma` — a `@pa.spec` whose statement is
+    also proven and registered as a tactic entry in the module's
+    generated proofs. `proof="file.antt#decl"` names an existing external
+    declaration instead of generating a proof."""
+    if callable(func):
+        return func
+
+    def decorator(f):
+        return f
+
+    return decorator
+
+
+def tactics(*args: object, **_kwargs) -> _Symbol:
+    """`pa.tactics("omega (linear), grind (linear, my_lemma)")` — the
+    `first_of` argument list used instead of the default cascade for a
+    `@pa.contract(tactics=…)` spec proof."""
+    return _Symbol("pa.tactics(...)")
+
+
 pa = _PaModule()
 pa.contract = contract  # type: ignore[attr-defined]
+pa.spec = spec  # type: ignore[attr-defined]
+pa.lemma = lemma  # type: ignore[attr-defined]
+pa.tactics = tactics  # type: ignore[attr-defined]
 
 # `pa.var.<name>` / `v = pa.var` aliases and the `pa.requires(...)` /
 # `pa.ensures(...)` clause constructors must evaluate when the decorated

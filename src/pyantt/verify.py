@@ -12,7 +12,7 @@ from pathlib import Path
 from . import backend
 from .errors import PyanttError
 from .frontend import parse_file
-from .ir import Function
+from .ir import Function, SpecDecl
 
 
 def _bundled_dir() -> Path:
@@ -78,7 +78,7 @@ def resolve_antt_bin(explicit: str | None = None) -> str:
 
 @dataclass
 class VerifyResult:
-    functions: list[Function] = field(default_factory=list)
+    functions: list[Function | SpecDecl] = field(default_factory=list)
     project_dir: Path | None = None
     returncode: int | None = None
     stdout: str = ""
@@ -86,15 +86,15 @@ class VerifyResult:
     kept: bool = False
 
 
-def collect_functions(paths: list[str | Path]) -> list[Function]:
-    functions: list[Function] = []
+def collect_functions(paths: list[str | Path]) -> list[Function | SpecDecl]:
+    functions: list[Function | SpecDecl] = []
     for p in paths:
         functions.extend(parse_file(p))
     return functions
 
 
 def emit_project(
-    functions: list[Function],
+    functions: list[Function | SpecDecl],
     outdir: str | Path,
     antt_home: str | Path,
     holes: bool = False,

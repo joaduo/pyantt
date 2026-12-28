@@ -1243,3 +1243,80 @@ def pair_eq(a: tuple[int, int], b: tuple[int, int]) -> bool:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
+
+
+def test_pa_spec_in_contract_verifies(tmp_path):
+    """@pa.spec proposition applied in a contract."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.spec
+def nonneg(x: int):
+    return pa.var.x >= 0
+
+@pa.contract(requires=nonneg(pa.var.x), ensures=nonneg(pa.var.result))
+def bump(x: int) -> int:
+    return x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pa_lemma_payoff_verifies(tmp_path):
+    """The canonical lemma payoff: `0 ≤ x⁴` is a nonlinear-product goal
+    the fixed cascade cannot close; a one-line @pa.lemma gives `grind`
+    the rule it instantiates at `x*x`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.lemma
+def sq_nonneg(x: int):
+    return pa.var.x * pa.var.x >= 0
+
+@pa.contract(ensures=pa.var.result >= 0)
+def fourth(x: int) -> int:
+    return x * x * x * x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fourth_power_fails_without_lemma(tmp_path):
+    """Same goal, no lemma — the bare cascade is refused."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0)
+def fourth(x: int) -> int:
+    return x * x * x * x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_tactics_override_verifies(tmp_path):
+    """`tactics=` replaces the cascade — `omega (linear)` alone closes a
+    linear goal."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= pa.var.x, tactics=pa.tactics("omega (linear)"))
+def ident(x: int) -> int:
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_tactics_override_insufficient_rejected(tmp_path):
+    """A user cascade that cannot close the goal is refused — the
+    override is verbatim, no hidden fallback to the default cascade."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0, tactics=pa.tactics("omega (linear)"))
+def fourth(x: int) -> int:
+    return x * x * x * x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1

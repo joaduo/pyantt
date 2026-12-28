@@ -147,7 +147,14 @@ def tuple_index(node: ast.expr, ty: Ty, loc: Loc) -> int:
 
 
 class ContractContext:
-    """What a contract expression may refer to."""
+    """What a contract expression may refer to.
+
+    `specs` maps the emitted name of each same-module `@pa.spec`/`@pa.lemma`
+    to its parameters, so `name(arg, …)` calls resolve to `specref` nodes.
+    `imported` holds names brought in by ordinary `import`/`from … import`
+    statements — using one as a call is a cross-module spec application,
+    which is rejected. `in_spec` marks translation of a spec's own body:
+    `pa.var.result` has no call-site meaning there and is rejected."""
 
     def __init__(
         self,
@@ -157,6 +164,9 @@ class ContractContext:
         var_aliases: frozenset[str],
         in_requires: bool,
         base_dir: Path,
+        specs: dict[str, tuple] | None = None,
+        imported: frozenset[str] = frozenset(),
+        in_spec: bool = False,
     ) -> None:
         self.params = params
         self.return_ty = return_ty
@@ -164,6 +174,9 @@ class ContractContext:
         self.var_aliases = var_aliases
         self.in_requires = in_requires
         self.base_dir = base_dir
+        self.specs = specs if specs is not None else {}
+        self.imported = imported
+        self.in_spec = in_spec
 
 
 def translate_contract(node: ast.expr, ctx: ContractContext) -> Expr:
@@ -525,6 +538,12 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     if attr == "result":
         if ctx.in_requires:
             raise PyanttError("`pa.var.result` cannot be used in `requires`", loc)
+        if ctx.in_spec:
+            raise PyanttError(
+                "`pa.var.result` has no meaning inside @pa.spec/@pa.lemma — "
+                "make the checked value an explicit parameter instead",
+                loc,
+            )
         return Expr.result(ctx.return_ty, loc=loc)
     if attr in ctx.params:
         return Expr.var(attr, ctx.params[attr], loc=loc)
@@ -666,11 +685,63 @@ def _translate_antt_ref(node: ast.Call, ctx: ContractContext) -> Expr:
     return Expr.anttref(ref, tuple(args), loc=loc)
 
 
+def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
+    """`name(arg, …)` where `name` is a same-module `@pa.spec`/`@pa.lemma`
+    emitted name -> a `specref` PROP node rendered as `name args…`."""
+    loc = Loc.from_node(node)
+    name = node.func.id  # type: ignore[union-attr]
+    if node.keywords:
+        raise PyanttError(
+            f"`{name}(...)` takes only positional arguments", loc
+        )
+    for a in node.args:
+        if isinstance(a, ast.Starred):
+            raise PyanttError(
+                "`*args` unpacking is not supported in spec applications",
+                Loc.from_node(a),
+            )
+    if name in ctx.specs:
+        params = ctx.specs[name]
+        if len(node.args) != len(params):
+            raise PyanttError(
+                f"`{name}` takes {len(params)} argument(s), got {len(node.args)}",
+                loc,
+            )
+        args: list[Expr] = []
+        for i, (a, p) in enumerate(zip(node.args, params)):
+            e = _translate(a, ctx)
+            if e.ty is not None and not tys_compatible(e.ty, p.ty):
+                promoted = promote_int_literal(e) if p.ty is Ty.FLOAT else None
+                if promoted is None or not tys_compatible(promoted.ty, p.ty):
+                    raise PyanttError(
+                        f"`{name}` argument {i + 1} has type {e.ty.value}, "
+                        f"expected {p.ty.value}",
+                        Loc.from_node(a),
+                    )
+                e = promoted
+            args.append(e)
+        return Expr("specref", Sort.PROP, value=name, children=tuple(args), loc=loc)
+    if name in ctx.imported:
+        raise PyanttError(
+            f"`{name}` is imported — @pa.spec/@pa.lemma applications must "
+            "name a spec declared in this module (cross-module specs are "
+            "not supported)",
+            loc,
+        )
+    raise PyanttError(
+        f"unknown contract call `{name}(...)` — only same-module "
+        "@pa.spec/@pa.lemma names and `pa.*` combinators can be applied",
+        loc,
+    )
+
+
 def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
     loc = Loc.from_node(node)
     func = node.func
     if isinstance(func, ast.Call):
         return _translate_antt_ref(node, ctx)
+    if isinstance(func, ast.Name):
+        return _translate_spec_call(node, ctx)
     if not (isinstance(func, ast.Attribute) and _is_module(func.value, ctx)):
         raise PyanttError(_CALLABLE, loc)
     kind = func.attr

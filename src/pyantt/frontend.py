@@ -11,11 +11,12 @@ from pathlib import Path
 from .body import BodyCompiler
 from .contracts import ContractContext, annotation_ty, translate_contract, _translate
 from .errors import Loc, PyanttError
-from .ir import Expr, Function, Param, Signature, Sort, Ty
+from .ir import AnttRef, Expr, Function, Param, Signature, Sort, SpecDecl, Ty
 
 
-def parse_file(path: str | Path) -> list[Function]:
-    """Parse one Python file and return its contract-annotated functions."""
+def parse_file(path: str | Path) -> list[Function | SpecDecl]:
+    """Parse one Python file and return its contract-annotated functions
+    and `@pa.spec`/`@pa.lemma` declarations (module order preserved)."""
     path = Path(path)
     source = path.read_text(encoding="utf-8")
     try:
@@ -24,17 +25,22 @@ def parse_file(path: str | Path) -> list[Function]:
         raise PyanttError(f"cannot parse {path.name}: {e}", Loc(e.lineno or 0, e.offset or 0)) from e
 
     module_name = path.stem
-    module_aliases, contract_names = _pyantt_names(tree)
+    module_aliases, contract_names, spec_names, lemma_names, tactics_names = _pyantt_names(tree)
+    imported = _imported_names(tree)
 
     top_level_ids = {id(n) for n in tree.body}
     for node in ast.walk(tree):
         if (
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and id(node) not in top_level_ids
-            and _contract_decorator(node, module_aliases, contract_names) is not None
+            and (
+                _contract_decorator(node, module_aliases, contract_names) is not None
+                or _spec_decorator(node, module_aliases, spec_names, lemma_names) is not None
+            )
         ):
             raise PyanttError(
-                "@pyantt.contract is only supported on module-level functions",
+                "@pyantt.contract/@pa.spec/@pa.lemma are only supported on "
+                "module-level functions",
                 Loc.from_node(node),
             )
 
@@ -59,10 +65,28 @@ def parse_file(path: str | Path) -> list[Function]:
         if _contract_decorator(node, module_aliases, contract_names) is not None:
             sigs[node.name] = _extract_signature(node)
 
+    # Spec signature pass: emitted name -> params, so `name(args)` calls
+    # in contracts/specs resolve regardless of definition order.
+    spec_sigs: dict[str, tuple[Param, ...]] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        sd = _spec_decorator(node, module_aliases, spec_names, lemma_names)
+        if sd is None:
+            continue
+        kind, deco = sd
+        emitted, _ = _spec_kwargs(deco, kind, node.name)
+        if emitted in spec_sigs:
+            raise PyanttError(
+                f"duplicate @pa.spec/@pa.lemma name `{emitted}`",
+                Loc.from_node(node),
+            )
+        spec_sigs[emitted] = _spec_signature(node, kind)
+
     # Ordered pass over module level: `v = pa.var` aliases accumulate and
     # must precede the functions that use them.
     var_aliases: set[str] = set()
-    functions: list[Function] = []
+    decls: list[Function | SpecDecl] = []
     for node in tree.body:
         alias = _var_alias(node, module_aliases)
         if alias is not None:
@@ -76,16 +100,27 @@ def parse_file(path: str | Path) -> list[Function]:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         deco = _contract_decorator(node, module_aliases, contract_names)
-        if deco is None:
-            continue
-        functions.append(
-            _extract_function(
-                node, deco, module_name, module_aliases, frozenset(var_aliases),
-                sigs, path.parent,
+        if deco is not None:
+            decls.append(
+                _extract_function(
+                    node, deco, module_name, module_aliases, frozenset(var_aliases),
+                    sigs, spec_sigs, imported, tactics_names, path.parent,
+                )
             )
-        )
+            continue
+        sd = _spec_decorator(node, module_aliases, spec_names, lemma_names)
+        if sd is not None:
+            kind, sdeco = sd
+            decls.append(
+                _extract_spec_decl(
+                    node, kind, sdeco, module_name, module_aliases,
+                    frozenset(var_aliases), spec_sigs, imported, path.parent,
+                )
+            )
+    functions = [d for d in decls if isinstance(d, Function)]
     _check_call_cycles(functions)
-    return functions
+    _check_spec_cycles([d for d in decls if isinstance(d, SpecDecl)])
+    return decls
 
 
 def _extract_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Signature:
@@ -162,10 +197,16 @@ def _var_alias(node: ast.stmt, module_aliases: frozenset[str]) -> str | None:
     return None
 
 
-def _pyantt_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str]]:
-    """Names that refer to the pyantt module / its `contract` attribute."""
+def _pyantt_names(tree: ast.Module) -> tuple[
+    frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str]
+]:
+    """Names that refer to the pyantt module / its `contract`, `spec`,
+    `lemma` and `tactics` attributes."""
     module_aliases: set[str] = set()
     contract_names: set[str] = set()
+    spec_names: set[str] = set()
+    lemma_names: set[str] = set()
+    tactics_names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -175,7 +216,258 @@ def _pyantt_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str]]:
             for alias in node.names:
                 if alias.name == "contract":
                     contract_names.add(alias.asname or "contract")
-    return frozenset(module_aliases), frozenset(contract_names)
+                elif alias.name == "spec":
+                    spec_names.add(alias.asname or "spec")
+                elif alias.name == "lemma":
+                    lemma_names.add(alias.asname or "lemma")
+                elif alias.name == "tactics":
+                    tactics_names.add(alias.asname or "tactics")
+    return (
+        frozenset(module_aliases), frozenset(contract_names),
+        frozenset(spec_names), frozenset(lemma_names), frozenset(tactics_names),
+    )
+
+
+def _imported_names(tree: ast.Module) -> frozenset[str]:
+    """Names bound by non-pyantt `import`/`from … import …` — a contract
+    call on one of these is a cross-module spec application."""
+    out: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pyantt" or alias.name.startswith("pyantt."):
+                    continue
+                out.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "pyantt":
+                continue
+            for alias in node.names:
+                out.add(alias.asname or alias.name)
+    return frozenset(out)
+
+
+def _spec_decorator(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    module_aliases: frozenset[str],
+    spec_names: frozenset[str],
+    lemma_names: frozenset[str],
+) -> tuple[str, ast.expr] | None:
+    """`(kind, decorator node)` when `fn` is decorated with
+    `@pa.spec`/`@pa.lemma` (bare or called), else None."""
+    for deco in fn.decorator_list:
+        target = deco.func if isinstance(deco, ast.Call) else deco
+        kind: str | None = None
+        if isinstance(target, ast.Name):
+            if target.id in spec_names:
+                kind = "spec"
+            elif target.id in lemma_names:
+                kind = "lemma"
+        elif (
+            isinstance(target, ast.Attribute)
+            and target.attr in ("spec", "lemma")
+            and isinstance(target.value, ast.Name)
+            and target.value.id in module_aliases
+        ):
+            kind = target.attr
+        if kind is not None:
+            return kind, deco
+    return None
+
+
+def _spec_kwargs(
+    deco: ast.expr, kind: str, pyname: str
+) -> tuple[str, str | None]:
+    """`(emitted name, proof string or None)` from the decorator's
+    `name=`/`proof=` kwargs (`proof=` is `@pa.lemma`-only)."""
+    emitted = pyname
+    proof: str | None = None
+    if not isinstance(deco, ast.Call):
+        return emitted, proof
+    if deco.args:
+        raise PyanttError(
+            f"@pa.{kind} takes keyword arguments only (`name=`, `proof=`)",
+            Loc.from_node(deco.args[0]),
+        )
+    for kw in deco.keywords:
+        if kw.arg == "name":
+            if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)):
+                raise PyanttError("`name=` must be a string literal", Loc.from_node(kw))
+            emitted = kw.value.value
+            if not emitted.isidentifier():
+                raise PyanttError(
+                    f"`name=` must be a valid identifier — contracts apply it "
+                    f"as `{emitted}(...)`",
+                    Loc.from_node(kw),
+                )
+        elif kw.arg == "proof":
+            if kind != "lemma":
+                raise PyanttError("`proof=` is only valid on @pa.lemma", Loc.from_node(kw))
+            if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)):
+                raise PyanttError(
+                    "`proof=` must be a string literal: `file.antt#decl`",
+                    Loc.from_node(kw),
+                )
+            proof = kw.value.value
+        else:
+            raise PyanttError(
+                f"unknown @pa.{kind} argument `{kw.arg}` (expected `name=`/`proof=`)",
+                Loc.from_node(kw),
+            )
+    return emitted, proof
+
+
+def _spec_signature(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, kind: str
+) -> tuple[Param, ...]:
+    """Parameter list of a spec/lemma — signature only, no body."""
+    positional = list(node.args.posonlyargs) + list(node.args.args)
+    return tuple(
+        Param(
+            arg.arg,
+            annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg)),
+            Loc.from_node(arg),
+        )
+        for arg in positional
+    )
+
+
+def _extract_spec_decl(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    kind: str,
+    deco: ast.expr,
+    module_name: str,
+    module_aliases: frozenset[str],
+    var_aliases: frozenset[str],
+    spec_sigs: dict[str, tuple[Param, ...]],
+    imported: frozenset[str],
+    base_dir: Path,
+) -> SpecDecl:
+    """`@pa.spec`/`@pa.lemma` -> a SpecDecl: `return <prop>` parsed with
+    the contract grammar."""
+    loc = Loc.from_node(node)
+    if isinstance(node, ast.AsyncFunctionDef):
+        raise PyanttError("async functions are not supported", loc)
+    for d in node.decorator_list:
+        if d is not deco:
+            raise PyanttError(
+                f"unsupported decorator on `{node.name}`: only @pa.{kind} is allowed",
+                Loc.from_node(d),
+            )
+    args = node.args
+    if args.vararg or args.kwarg or args.kwonlyargs:
+        raise PyanttError(
+            "*args, **kwargs and keyword-only parameters are not supported", loc
+        )
+    if node.returns is not None:
+        raise PyanttError(
+            f"@pa.{kind} returns a proposition — remove the `->` return annotation",
+            Loc.from_node(node.returns),
+        )
+    positional = list(args.posonlyargs) + list(args.args)
+    params: dict[str, Ty] = {}
+    param_list: list[Param] = []
+    for arg in positional:
+        if arg.arg == "result":
+            raise PyanttError(
+                "parameter name `result` is reserved (it is `pa.var.result` in contracts)",
+                Loc.from_node(arg),
+            )
+        ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg))
+        params[arg.arg] = ty
+        param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
+
+    emitted, proof_str = _spec_kwargs(deco, kind, node.name)
+    if emitted != node.name and not emitted.isidentifier():
+        raise PyanttError(
+            f"`name=` must be a valid identifier (got {emitted!r})", loc
+        )
+
+    # body: optional docstring then exactly one `return <proposition>`
+    stmts = list(node.body)
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        stmts = stmts[1:]
+    if (
+        len(stmts) != 1
+        or not isinstance(stmts[0], ast.Return)
+        or stmts[0].value is None
+    ):
+        raise PyanttError(
+            f"@pa.{kind} body must be a single `return <proposition>` statement",
+            Loc.from_node(node),
+        )
+    ctx = ContractContext(
+        params, Ty.BOOL, module_aliases, var_aliases, False, base_dir,
+        specs=spec_sigs, imported=imported, in_spec=True,
+    )
+    body_ir = translate_contract(stmts[0].value, ctx)
+
+    proof_ref: AnttRef | None = None
+    if proof_str is not None:
+        path_s, sep, decl_s = proof_str.partition("#")
+        if not sep or not path_s.endswith(".antt") or not decl_s or "#" in decl_s:
+            raise PyanttError(
+                "`proof=` must be `file.antt#decl` — an existing declaration "
+                "in an .antt file that proves the lemma",
+                Loc.from_node(deco),
+            )
+        proof_ref = AnttRef(str((base_dir / path_s).resolve()), decl_s)
+
+    deps: set[str] = set()
+    _specref_names(body_ir, deps)
+    return SpecDecl(
+        name=emitted,
+        kind=kind,
+        params=tuple(param_list),
+        body=body_ir,
+        proof=proof_ref,
+        deps=tuple(sorted(deps)),
+        loc=loc,
+        module=module_name,
+    )
+
+
+def _specref_names(e: Expr, out: set[str]) -> None:
+    if e.kind == "specref":
+        out.add(str(e.value))
+    for c in e.children:
+        _specref_names(c, out)
+
+
+def _check_spec_cycles(decls: list[SpecDecl]) -> None:
+    """Spec applications form a dag — a spec may call another spec but
+    never itself, directly or transitively (an `abbrev` cannot be
+    recursive)."""
+    graph = {d.name: d.deps for d in decls}
+    locs = {d.name: d.loc for d in decls}
+    color: dict[str, int] = {}
+    stack: list[str] = []
+
+    def dfs(n: str) -> None:
+        color[n] = 1
+        stack.append(n)
+        for m in graph.get(n, ()):
+            if m not in graph:
+                continue  # application of a non-spec name can't happen (frontend rejects)
+            if m == n or color.get(m) == 1:
+                i = stack.index(m) if m in stack else len(stack)
+                raise PyanttError(
+                    "recursive @pa.spec/@pa.lemma applications are not supported: "
+                    + " -> ".join([*stack[i:], m]),
+                    locs.get(m),
+                )
+            if color.get(m, 0) == 0:
+                dfs(m)
+        stack.pop()
+        color[n] = 2
+
+    for d in decls:
+        if color.get(d.name, 0) == 0:
+            dfs(d.name)
 
 
 def _is_contract_ref(node: ast.expr, module_aliases: frozenset[str], contract_names: frozenset[str]) -> bool:
@@ -214,6 +506,9 @@ def _extract_function(
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
     symbols: dict[str, Signature],
+    spec_sigs: dict[str, tuple[Param, ...]],
+    imported: frozenset[str],
+    tactics_names: frozenset[str],
     base_dir: Path,
 ) -> Function:
     loc = Loc.from_node(node)
@@ -248,14 +543,19 @@ def _extract_function(
 
     return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
 
-    requires_asts, ensures_asts, decreases_ast = _contract_args(deco, module_aliases, loc)
+    requires_asts, ensures_asts, decreases_ast, tactics = _contract_args(
+        deco, module_aliases, tactics_names, loc
+    )
 
     decreases_ir: Expr | None = None
     if decreases_ast is not None:
         # `decreases` is a *value-level* contract expression (an int-sorted
         # measure over the parameters), not a clause — `in_requires=True`
         # rejects `pa.var.result`.
-        ctx = ContractContext(params, return_ty, module_aliases, var_aliases, True, base_dir)
+        ctx = ContractContext(
+            params, return_ty, module_aliases, var_aliases, True, base_dir,
+            specs=spec_sigs, imported=imported,
+        )
         decreases_ir = _translate(decreases_ast, ctx)
         if decreases_ir.sort is not Sort.INT:
             raise PyanttError(
@@ -276,11 +576,11 @@ def _extract_function(
 
     requires_ir = _translate_clauses(
         requires_asts, params, return_ty, module_aliases, var_aliases,
-        base_dir, in_requires=True,
+        base_dir, spec_sigs, imported, in_requires=True,
     )
     ensures_ir = _translate_clauses(
         ensures_asts, params, return_ty, module_aliases, var_aliases,
-        base_dir, in_requires=False,
+        base_dir, spec_sigs, imported, in_requires=False,
     )
 
     calls: set[str] = set()
@@ -304,6 +604,12 @@ def _extract_function(
         # auto-default: the first `int` parameter is the measure
         first_int = next(p for p in param_list if p.ty is Ty.INT)
         decreases_ir = Expr.var(first_int.name, Ty.INT, loc=first_int.loc)
+    if tactics is not None and node.name in calls:
+        raise PyanttError(
+            "`tactics=` is not supported on recursive functions — the "
+            "generated induction hypotheses must stay in the tactic list",
+            loc,
+        )
     return Function(
         name=node.name,
         params=tuple(param_list),
@@ -315,6 +621,7 @@ def _extract_function(
         loops=tuple(body_compiler.loop_helpers),
         decreases=decreases_ir,
         asserts=tuple(body_compiler.asserts),
+        tactics=tactics,
         loc=loc,
         module=module_name,
     )
@@ -327,6 +634,8 @@ def _translate_clauses(
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
     base_dir: Path,
+    spec_sigs: dict[str, tuple[Param, ...]],
+    imported: frozenset[str],
     *,
     in_requires: bool,
 ) -> tuple[Expr, ...]:
@@ -334,7 +643,8 @@ def _translate_clauses(
     out = []
     for expr in asts:
         ctx = ContractContext(
-            params, return_ty, module_aliases, var_aliases, in_requires, base_dir
+            params, return_ty, module_aliases, var_aliases, in_requires, base_dir,
+            specs=spec_sigs, imported=imported,
         )
         clause = translate_contract(expr, ctx)
         if clause.kind == "pconst" and clause.value:
@@ -344,25 +654,32 @@ def _translate_clauses(
 
 
 def _contract_args(
-    deco: ast.Call, module_aliases: frozenset[str], loc: Loc
-) -> tuple[list[ast.expr], list[ast.expr], ast.expr | None]:
+    deco: ast.Call,
+    module_aliases: frozenset[str],
+    tactics_names: frozenset[str],
+    loc: Loc,
+) -> tuple[list[ast.expr], list[ast.expr], ast.expr | None, str | None]:
     """Collect requires/ensures clause expressions from the decorator call.
 
     Sources: `requires=`/`ensures=` kwargs (a tuple/list literal splits
     into clauses) and positional `pa.requires(...)`/`pa.ensures(...)`
     calls (each argument is one clause). `decreases=` is a single
     int-sorted measure expression (not a clause) for recursive functions.
+    `tactics=` is a verbatim `first_of` argument list — a string literal
+    or `pa.tactics("...", "...")` — replacing the default cascade in the
+    function's spec proof.
     """
     requires_clauses: list[ast.expr] = []
     ensures_clauses: list[ast.expr] = []
     decreases: ast.expr | None = None
+    tactics: str | None = None
     for arg in deco.args:
         kind, exprs = _clause_call(arg, module_aliases)
         (requires_clauses if kind == "requires" else ensures_clauses).extend(exprs)
     for kw in deco.keywords:
-        if kw.arg not in ("requires", "ensures", "decreases"):
+        if kw.arg not in ("requires", "ensures", "decreases", "tactics"):
             raise PyanttError(
-                f"unknown @pyantt.contract argument `{kw.arg}` (expected requires=/ensures=/decreases=)",
+                f"unknown @pyantt.contract argument `{kw.arg}` (expected requires=/ensures=/decreases=/tactics=)",
                 Loc.from_node(kw),
             )
         if kw.arg == "decreases":
@@ -376,9 +693,87 @@ def _contract_args(
                 )
             decreases = kw.value
             continue
+        if kw.arg == "tactics":
+            if tactics is not None:
+                raise PyanttError("duplicate `tactics=` argument", Loc.from_node(kw))
+            tactics = _parse_tactics(
+                kw.value, module_aliases, tactics_names, Loc.from_node(kw)
+            )
+            continue
         target = requires_clauses if kw.arg == "requires" else ensures_clauses
         target.extend(_clause_exprs(kw.value, Loc.from_node(kw)))
-    return requires_clauses, ensures_clauses, decreases
+    return requires_clauses, ensures_clauses, decreases, tactics
+
+
+_TACTICS_BANNED = set("\n\r\t;\"'`{}[]\\=")
+
+
+def _parse_tactics(
+    value: ast.expr,
+    module_aliases: frozenset[str],
+    tactics_names: frozenset[str],
+    loc: Loc,
+) -> str:
+    """`tactics="omega (…), grind (…)"` or `tactics=pa.tactics("...", ...)`
+    -> the verbatim `first_of` argument list text."""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        text = value.value
+    elif isinstance(value, ast.Call):
+        func = value.func
+        is_tactics = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "tactics"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in module_aliases
+        ) or (
+            isinstance(func, ast.Name) and func.id in tactics_names
+        )
+        if not is_tactics:
+            raise PyanttError(
+                "`tactics=` must be a string literal or `pa.tactics(\"...\")`",
+                Loc.from_node(value),
+            )
+        if value.keywords:
+            raise PyanttError(
+                "`pa.tactics` takes positional string arguments only",
+                Loc.from_node(value),
+            )
+        parts: list[str] = []
+        for a in value.args:
+            if not (isinstance(a, ast.Constant) and isinstance(a.value, str)):
+                raise PyanttError(
+                    "`pa.tactics` arguments must be string literals",
+                    Loc.from_node(a),
+                )
+            parts.append(a.value)
+        text = ", ".join(parts)
+    else:
+        raise PyanttError(
+            "`tactics=` must be a string literal or `pa.tactics(\"...\")`",
+            Loc.from_node(value),
+        )
+    text = text.strip()
+    if not text:
+        raise PyanttError("`tactics=` is an empty tactic list", loc)
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise PyanttError("`tactics=` has unbalanced parentheses", loc)
+        elif ch in _TACTICS_BANNED:
+            raise PyanttError(
+                f"`tactics=` contains a forbidden character {ch!r} — it is "
+                "emitted verbatim into the .antt file",
+                loc,
+            )
+    if depth != 0:
+        raise PyanttError("`tactics=` has unbalanced parentheses", loc)
+    if len(text) > 2000:
+        raise PyanttError("`tactics=` is too long", loc)
+    return text
 
 
 def _clause_exprs(value: ast.expr, loc: Loc) -> list[ast.expr]:

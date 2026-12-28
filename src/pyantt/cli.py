@@ -200,14 +200,27 @@ def show(
     pyfiles = _report_errors(files)
     try:
         from .frontend import parse_file
+        from .ir import SpecDecl
 
         for f in pyfiles:
             for fn in parse_file(f):
+                if isinstance(fn, SpecDecl):
+                    typer.echo(
+                        f"{fn.module}.py:{fn.loc.line if fn.loc else '?'} "
+                        f"@pa.{fn.kind} {fn.name}"
+                    )
+                    typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]}")
+                    if fn.proof is not None:
+                        typer.echo(f"  proof:  {fn.proof.path}#{fn.proof.decl}")
+                    typer.echo(f"  body:   {fn.body}")
+                    continue
                 typer.echo(f"{fn.module}.py:{fn.loc.line if fn.loc else '?'} {fn.name}")
                 typer.echo(f"  params: {[(p.name, p.ty.value) for p in fn.params]} -> {fn.return_ty.value}")
                 typer.echo(f"  requires: {list(fn.requires) or '-'}")
                 typer.echo(f"  ensures:  {list(fn.ensures) or '-'}")
                 typer.echo(f"  loops:    {[h.id for h in fn.loops] or '-'}")
+                if fn.tactics is not None:
+                    typer.echo(f"  tactics:  {fn.tactics}")
                 typer.echo(f"  body:     {fn.body}")
     except PyanttError as e:
         typer.echo(f"error: {e}", err=True)

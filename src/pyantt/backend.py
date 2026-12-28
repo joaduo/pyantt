@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ from .ir import (
     ListLoopHelper,
     LoopHelper,
     Sort,
+    SpecDecl,
     Ty,
     dead_expr,
     ty_of_sort,
@@ -129,6 +131,14 @@ class _RenderCtx:
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
     shadow_names: dict[tuple[str, int], str] = field(default_factory=dict)  # (helper id, acc j) -> E name
     antt_ref_mods: dict[str, str] = field(default_factory=dict)  # resolved path -> qualified module
+    # @pa.spec/@pa.lemma decls of this module:
+    spec_abbrev_names: dict[str, str] = field(default_factory=dict)  # spec emitted name -> abbrev antt name
+    spec_bodies: dict[str, "SpecDecl"] = field(default_factory=dict)  # emitted name -> decl (specref chasing)
+    # tactic entries contributed by @pa.lemma: (entry name, ext module or
+    # None for a same-module generated proof decl). Emission order = the
+    # lemmas' source order; while a lemma's own proof renders, this holds
+    # only the earlier entries (no self-reference).
+    lemmas: list[tuple[str, str | None]] = field(default_factory=list)
     # recursion encoding (set while rendering a recursive fn's worker):
     self_pyname: str = ""  # python name of the recursive function
     worker_name: str = ""  # antt name of its fuel-taking worker `f_rec`
@@ -196,6 +206,12 @@ class _Renderer:
             if not e.children:
                 return ref.decl
             return f"{ref.decl} {self._app_args(e.children)}"
+        if kind == "specref":
+            # `name(args)` — an applied @pa.spec/@pa.lemma abbrev.
+            name = self.ctx.spec_abbrev_names[str(e.value)]
+            if not e.children:
+                return name
+            return f"{name} {self._app_args(e.children)}"
         if kind == "call":
             # Inside a recursive worker a self-call is `f_rec <fuel> args`.
             if e.value == self.ctx.self_pyname and self.ctx.fuel_name:
@@ -435,13 +451,103 @@ class _Renderer:
         """`pa.antt` decls to name on this spec's `unfolding` line:
         direct references plus references inside called functions'
         contracts (callee requires/ensures are instantiated into this
-        spec's `let` bindings)."""
+        spec's `let` bindings) and inside applied @pa.spec bodies."""
         trees = [*fn.requires, *fn.ensures]
         for callee in fn.calls:
             cf = self.ctx.module_fns.get(callee)  # type: ignore[union-attr]
             if cf is not None:
                 trees += [*cf.requires, *cf.ensures]
+        trees += self._spec_bodies(trees)
         return _ext_decls(*trees)
+
+    def _spec_bodies(self, trees: list[Expr]) -> list[Expr]:
+        """Bodies of the @pa.spec/@pa.lemma abbrevs applied in `trees`
+        (transitively — a spec may apply another spec)."""
+        out: list[Expr] = []
+        seen: set[str] = set()
+
+        def walk(e: Expr) -> None:
+            if e.kind == "specref":
+                name = str(e.value)
+                if name not in seen:
+                    seen.add(name)
+                    decl = self.ctx.spec_bodies.get(name)
+                    if decl is not None:
+                        out.append(decl.body)
+                        walk(decl.body)
+            for c in e.children:
+                walk(c)
+
+        for t in trees:
+            walk(t)
+        return out
+
+    def _lemma_entries(self) -> list[str]:
+        """Tactic-list entries contributed by the module's @pa.lemma decls:
+        proof-decl names — generated `x_proof` decls or `proof=` externals
+        (whose module is imported via `use_ext`)."""
+        out: list[str] = []
+        for name, mod in self.ctx.lemmas:
+            if mod is not None:
+                self.ctx.use_ext(mod, name)
+            out.append(name)
+        return out
+
+    def _register_tactic_imports(self, text: str) -> None:
+        """`tactics=` text is emitted verbatim — scan it for names that
+        need a `use` line: bundled-lib rulesets/lemmas (`_MODULE_OF`) and
+        external @pa.lemma proof decls (`ctx.lemmas`)."""
+        lemma_mods = {name: mod for name, mod in self.ctx.lemmas}
+        for tok in re.split(r"[^\w'\-]+", text):
+            if not tok:
+                continue
+            if tok in _MODULE_OF:
+                self.ctx.use(tok)
+            mod = lemma_mods.get(tok)
+            if mod is not None:
+                self.ctx.use_ext(mod, tok)
+
+    def render_spec_decl(
+        self,
+        decl: "SpecDecl",
+        abbrev_name: str,
+        proof_name: str | None,
+        param_names: dict[str, str],
+    ) -> str:
+        """Emit the `abbrev pub <name>` proposition decl — and for a lemma
+        without `proof=`, its `<name>_proof` decl proven by the cascade
+        (earlier lemmas are available to it as tactic entries)."""
+        assert self.ctx is not None
+        self.ctx.param_names = param_names
+        lines: list[str] = []
+        if decl.loc:
+            lines.append(f"-- {decl.module}.py:{decl.loc.line} @pa.{decl.kind}")
+        tys = [self._ty(p.ty) for p in decl.params]
+        tys.append("Type 0")
+        lines.append(f"abbrev pub {abbrev_name} : {' → '.join(tys)}")
+        self.ctx.fn_name = abbrev_name  # `pa.var.result` can't appear (frontend rejects)
+        binders = " ".join(param_names[p.name] for p in decl.params)
+        lines.append(f"{abbrev_name} {binders} = ({self.render(decl.body)})".rstrip())
+        lines.append("")
+        if decl.kind == "lemma" and proof_name is not None:
+            telescope = [
+                f"({param_names[p.name]} : {self._ty(p.ty)})" for p in decl.params
+            ]
+            app = f"{abbrev_name} {binders}".rstrip()
+            lines.append(f"pub {proof_name} : {' → '.join(telescope)} → {app}" if telescope
+                         else f"pub {proof_name} : {app}")
+            if self.ctx.holes:
+                lines.append(f"{proof_name} {binders} = ?{proof_name}".rstrip())
+            else:
+                trees = [decl.body]
+                sets = self._arith_args(trees, []) 
+                lst = f"({', '.join(sets)})"
+                lines.append(
+                    f"{proof_name} {binders} = "
+                    f"first_of (omega {lst}, grind {lst})".rstrip()
+                )
+            lines.append("")
+        return "\n".join(lines)
 
     def _ty(self, ty: Ty) -> str:
         if ty.kind == "int":
@@ -643,13 +749,14 @@ class _Renderer:
         lines.append(f"{spec_name} : {' → '.join([*telescope, goal])}")
         lines.append(f"unfolding {antt_name}")
         holes = self.ctx.holes
-        ruleset = (
-            "(linear, division)"
-            if any(self._uses_divmod(d) for d in h.deltas)
-            else "(linear)"
-        )
+        inner = "linear"
         if any(self._uses_divmod(d) for d in h.deltas):
+            inner += ", division"
             self.ctx.use("division")
+        entries = self._lemma_entries()
+        if entries:
+            inner += ", " + ", ".join(entries)
+        ruleset = f"({inner})"
         if holes:
             lines.append(f"{spec_name} zero {binders} = ?{spec_name}_base".rstrip())
             lines.append(
@@ -814,14 +921,22 @@ class _Renderer:
             )
         else:
             ih = f"{spec_name} {rest} {' '.join([*cap_binders, step_args])}".rstrip()
+            lin = "linear"
+            entries = self._lemma_entries()
+            if entries:
+                lin += ", " + ", ".join(entries)
             base_ps, step_ps = [], []
             for j in range(len(h.accs)):
                 if h.acc_tys[j].kind == "list":
                     base_ps.append(f"sym (append-nil {acc_binders[j]})")
-                    step_ps.append(f"grind (append_assoc, {ih})")
+                    step_ps.append(
+                        f"grind (append_assoc"
+                        + (", " + ", ".join(entries) if entries else "")
+                        + f", {ih})"
+                    )
                 else:
-                    base_ps.append("omega (linear)")
-                    step_ps.append(f"omega (linear, {ih})")
+                    base_ps.append(f"omega ({lin})")
+                    step_ps.append(f"omega ({lin}, {ih})")
             base = base_ps[0] if len(base_ps) == 1 else f"({', '.join(base_ps)})"
             step = step_ps[0] if len(step_ps) == 1 else f"({', '.join(step_ps)})"
             lines.append(f"{spec_name} [] {binders} = {base}".rstrip())
@@ -1175,8 +1290,11 @@ class _Renderer:
         """Tactic list entries for arithmetic goals: `linear` [+
         `division`], [`mod-lt-abs`/`mod_nonneg`/`abs_of_nonneg` per `a % b`
         in `mod_trees` (default `up_atoms`)], [`one_part q` per `up q`
-        atom], [`lengths`/`elements` when list ops appear]."""
+        atom], [`lengths`/`elements` when list ops appear], plus the
+        module's @pa.lemma proof decls (always-on ruleset entries)."""
+        trees = trees + self._spec_bodies(trees)
         sets = ["linear"]
+        sets += self._lemma_entries()
         self.ctx.use("linear")  # type: ignore[union-attr]
         if any(self._uses_divmod(t) for t in trees):
             sets.append("division")
@@ -1247,13 +1365,15 @@ class _Renderer:
         trivial = not fn.ensures or all(
             e.kind == "pconst" and e.value for e in fn.ensures
         )
-        if trivial and not instantiated and not loop_lets:
+        if trivial and not instantiated and not loop_lets and fn.tactics is None:
             # goal is `Unit` / `Unit {0}` — `tt` proves it
             return f"?{spec_name}" if self.ctx.holes else "tt"  # type: ignore[union-attr]
         sets = ["linear"]
+        sets += self._lemma_entries()
         trees = list(fn.ensures) + [fn.body] + list(fn.requires) + loop_goal_exprs
         for _, _, reqs, ens in instantiated:
             trees += reqs + ens
+        trees += self._spec_bodies(trees)
         if self.ctx.holes:  # type: ignore[union-attr]
             if any(self._uses_divmod(t) for t in trees):
                 self.ctx.use("division")  # type: ignore[union-attr]
@@ -1263,6 +1383,11 @@ class _Renderer:
             # `tt` proves a Unit goal — the en-lets still carry facts but
             # no tactic list is emitted, so no imports are recorded.
             final = "tt"
+        elif fn.tactics is not None:
+            # `tactics=` on @pa.contract: the verbatim `first_of` argument
+            # list replaces the default cascade.
+            self._register_tactic_imports(fn.tactics)
+            final = f"first_of ({fn.tactics})"
         else:
             if any(self._uses_divmod(t) for t in trees):
                 sets.append("division")
@@ -1390,7 +1515,17 @@ class _Renderer:
             rq_names: list[str] = []
             for r in reqs:
                 rq = _fresh("rq", taken)
-                rlst = "(linear, division)" if self._uses_divmod(r) else "(linear)"
+                inner = "linear"
+                if self._uses_divmod(r) or any(
+                    self._uses_divmod(b) for b in self._spec_bodies([r])
+                ):
+                    inner += ", division"
+                    self.ctx.use("division")  # type: ignore[union-attr]
+                self.ctx.use("linear")  # type: ignore[union-attr]
+                entries = self._lemma_entries()
+                if entries:
+                    inner += ", " + ", ".join(entries)
+                rlst = f"({inner})"
                 lets.append(
                     f"let {rq} : ({self.render(r)}) = "
                     f"first_of (omega {rlst}, grind {rlst}) in"
@@ -1672,8 +1807,13 @@ def _expr_uses_float(e: Expr) -> bool:
     return any(_expr_uses_float(c) for c in e.children)
 
 
-def _project_uses_float(functions: list[Function]) -> bool:
-    for fn in functions:
+def _project_uses_float(decls: list["Function | SpecDecl"]) -> bool:
+    for d in decls:
+        if isinstance(d, SpecDecl):
+            if any(p.ty == Ty.FLOAT for p in d.params) or _expr_uses_float(d.body):
+                return True
+            continue
+        fn = d
         if fn.return_ty == Ty.FLOAT or any(p.ty == Ty.FLOAT for p in fn.params):
             return True
         trees = [fn.body, *fn.requires, *fn.ensures]
@@ -1728,6 +1868,26 @@ def _fn_antt_refs(fn: Function) -> list[AnttRef]:
             trees.extend(s for s in h.shadows if s is not None)
     for t in trees:
         walk(t)
+    return refs
+
+
+def _decl_antt_refs(d: "Function | SpecDecl") -> list[AnttRef]:
+    """Every `pa.antt` reference a decl's IR mentions — a spec/lemma's
+    body, plus a lemma's external `proof=` declaration itself."""
+    if not isinstance(d, SpecDecl):
+        return _fn_antt_refs(d)
+    refs: list[AnttRef] = []
+
+    def walk(e: Expr) -> None:
+        if e.kind == "anttref":
+            assert isinstance(e.value, AnttRef)
+            refs.append(e.value)
+        for c in e.children:
+            walk(c)
+
+    walk(d.body)
+    if d.proof is not None:
+        refs.append(d.proof)
     return refs
 
 
@@ -1793,26 +1953,47 @@ def _find_ieee(antt_home: str) -> Path:
     )
 
 
+def _topo_spec_decls(decls: list["SpecDecl"]) -> list["SpecDecl"]:
+    """Order spec/lemma decls so applied abbrevs precede their users."""
+    by_name = {d.name: d for d in decls}
+    done: set[str] = set()
+    out: list[SpecDecl] = []
+
+    def emit(d: SpecDecl) -> None:
+        if d.name in done:
+            return
+        done.add(d.name)
+        for dep in d.deps:
+            g = by_name.get(dep)
+            if g is not None:
+                emit(g)
+        out.append(d)
+
+    for d in decls:
+        emit(d)
+    return out
+
+
 def render_project(
-    functions: list[Function],
+    decls: list["Function | SpecDecl"],
     antt_home: str,
     holes: bool = False,
 ) -> dict[str, str]:
-    """Render all functions to {relative_path: text} for the AnTT project.
+    """Render all decls to {relative_path: text} for the AnTT project.
 
     With `holes`, every `*_spec` proof is `?<spec>` — checkable only under
     `antt check --allow-holes` or by hand-filling the holes.
     """
-    by_module: dict[str, list[Function]] = {}
-    for fn in functions:
-        by_module.setdefault(fn.module, []).append(fn)
+    by_module: dict[str, list] = {}
+    for d in decls:
+        by_module.setdefault(d.module, []).append(d)
 
     # `pa.antt` references: resolve each file's library once — the project
     # that governs it is mounted whole so its sibling imports resolve.
     ref_mods: dict[str, str] = {}  # resolved path -> qualified module
     ext_mounts: dict[str, str] = {}  # library name -> project root
-    for fn in functions:
-        for ref in _fn_antt_refs(fn):
+    for d in decls:
+        for ref in _decl_antt_refs(d):
             if ref.path in ref_mods:
                 continue
             root, lib, module = _resolve_antt_ref(Path(ref.path))
@@ -1828,14 +2009,26 @@ def render_project(
 
     files: dict[str, str] = {}
     lib_mods: list[str] = []
-    for module, fns in sorted(by_module.items()):
+    for module, mod_decls in sorted(by_module.items()):
         antt_mod = sanitize(module, set())
         lib_mods.append(antt_mod)
         renderer = _Renderer()
-        fns = _topo_sort(fns)
+        spec_decls = _topo_spec_decls(
+            [d for d in mod_decls if isinstance(d, SpecDecl)]
+        )
+        fns = _topo_sort([d for d in mod_decls if isinstance(d, Function)])
         module_fns = {fn.name: fn for fn in fns}
-        antt_names: dict[str, str] = {}
+        spec_bodies = {d.name: d for d in spec_decls}
         used_names: set[str] = set()
+        spec_abbrev_names = {
+            d.name: sanitize(d.name, used_names) for d in spec_decls
+        }
+        lemma_proof_names = {
+            d.name: sanitize(f"{spec_abbrev_names[d.name]}_proof", used_names)
+            for d in spec_decls
+            if d.kind == "lemma"
+        }
+        antt_names: dict[str, str] = {}
         for fn in fns:
             antt_names[fn.name] = sanitize(fn.name, used_names)
         spec_names = {
@@ -1894,8 +2087,35 @@ def render_project(
             loop_spec_names=loop_spec_names,
             shadow_names=shadow_names,
             antt_ref_mods=ref_mods,
+            spec_abbrev_names=spec_abbrev_names,
+            spec_bodies=spec_bodies,
         )
         chunks: list[str] = []
+        # spec/lemma abbrevs first (deps-ordered) — every later decl may
+        # apply them. A lemma registers its tactic entry after its own
+        # proof renders, so only earlier lemmas are in scope for it.
+        for d in spec_decls:
+            s_used = {spec_abbrev_names[d.name], *lemma_proof_names.values()}
+            s_params = {p.name: sanitize(p.name, s_used) for p in d.params}
+            proof_name = (
+                lemma_proof_names[d.name]
+                if d.kind == "lemma" and d.proof is None
+                else None
+            )
+            chunks.append(
+                renderer.render_spec_decl(
+                    d, spec_abbrev_names[d.name], proof_name, s_params
+                )
+            )
+            if d.kind == "lemma":
+                if d.proof is not None:
+                    renderer.ctx.lemmas.append(
+                        (d.proof.decl, ref_mods[d.proof.path])
+                    )
+                else:
+                    renderer.ctx.lemmas.append(
+                        (lemma_proof_names[d.name], None)
+                    )
         for fn in fns:
             antt_fn = antt_names[fn.name]
             for h in fn.loops:
@@ -1974,7 +2194,7 @@ def render_project(
         "std": str(Path(antt_home) / "lib"),
         "native": str(Path(antt_home) / "lib" / "native"),
     }
-    if _project_uses_float(functions):
+    if _project_uses_float(decls):
         # RattleIntegers comes in transitively through RattleIeee's own
         # mounts; the generated modules only name RattleIeee.* directly.
         mounts["RattleIeee"] = str(_find_ieee(antt_home))
