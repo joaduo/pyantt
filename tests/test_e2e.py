@@ -344,7 +344,7 @@ def inc(x: int) -> int:
 
 
 def test_quad_verifies(tmp_path):
-    """Roadmap exit criterion: `quad x = twice (twice x)` proves `result == 4x`
+    """Exit criterion: `quad x = twice (twice x)` proves `result == 4x`
     from the callee's spec alone — the body stays opaque."""
     src = _src(tmp_path, """
 import pyantt as pa
@@ -707,7 +707,7 @@ def f(n: int) -> int:
     assert result.returncode == 1
 
 
-# -- tuples and Optional (Stage 4) -------------------------------------------
+# -- tuples and Optional -------------------------------------------
 
 
 def test_divmod2_tuple_verifies(tmp_path):
@@ -1124,7 +1124,7 @@ def pair(n: int) -> tuple[int, int]:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-# -- lists (Stage 6) -------------------------------------------------------
+# -- lists -------------------------------------------------------
 
 
 def test_list_sum_verifies(tmp_path):
@@ -1482,7 +1482,7 @@ def nonneg(xs: list[int]) -> list[int]:
     assert result.returncode == 1
 
 
-# -- E9: shadow induction scaffolding — E_fold / E_nonneg / E_length ---------
+# -- shadow induction scaffolding — E_fold / E_nonneg / E_length ---------
 
 
 _SUMSQ = """
@@ -1892,7 +1892,7 @@ def fourth(x: int) -> int:
 
 
 def test_fourth_power_verifies_without_lemma(tmp_path):
-    """Same goal, no lemma — since Stage E6 the nonlinear channel
+    """Same goal, no lemma — the nonlinear channel
     (`nlinarith`) closes it directly."""
     src = _src(tmp_path, """
 import pyantt as pa
@@ -1933,7 +1933,7 @@ def fourth(x: int) -> int:
     assert result.returncode == 1
 
 
-# -- Stage E6: nonlinear arithmetic via the bundled solver lib -----------------
+# -- nonlinear arithmetic via the bundled solver lib -----------------
 
 
 def test_square_expand_ring_verifies(tmp_path):
@@ -2133,7 +2133,7 @@ def mk() -> Account:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-# -- cross-module packages (Stage E8) ----------------------------------------
+# -- cross-module packages ----------------------------------------
 
 
 def test_package_dir_verifies(tmp_path):
@@ -2272,7 +2272,7 @@ def f() -> int:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-# -- E12: fractions.Fraction / str / bytes ------------------------------------
+# -- fractions.Fraction / str / bytes ------------------------------------
 
 
 def test_fraction_arith_refl_verifies(tmp_path):
@@ -2442,7 +2442,7 @@ def sub(x: Fraction, y: Fraction) -> Fraction:
 
 
 # ---------------------------------------------------------------------------
-# Stage E13: bounded-int wrappers — `class X(int)` with `__pa_bounds__`
+# bounded-int wrappers — `class X(int)` with `__pa_bounds__`
 # ---------------------------------------------------------------------------
 
 _BINT_E2E = """
@@ -2597,7 +2597,7 @@ def pair(x: U8) -> tuple[U8, int]:
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 0, result.stdout + result.stderr
 
-# Stage E14: semantic-delta warnings (docs/subset.md §3.3)
+# semantic-delta warnings (docs/subset.md §3.3)
 # ---------------------------------------------------------------------------
 
 _DIV_SRC = """

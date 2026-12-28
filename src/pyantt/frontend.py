@@ -8,7 +8,7 @@ modules (`core` → `core.py`, `sub.x` → `sub/x.py`, `sub` →
 everything their `import`/`from` statements reach, in dependency order,
 and rejects circular imports. Call-graph SCCs of size ≥ 2 become mutual
 recursion groups (`Function.group`), verified through shared-fuel
-workers in an AnTT `mutual` block (Stage E10).
+workers in an AnTT `mutual` block.
 """
 
 from __future__ import annotations
@@ -417,7 +417,7 @@ def _link_groups(functions: list[Function]) -> list[Function]:
     consume one fuel unit per call, so each call site must decrease the
     *callee's* measure below the *caller's*. Rejected shapes:
 
-    - a cycle reaching across modules (v1 is same-module groups; in
+    - a cycle reaching across modules (groups are same-module only; in
       practice the circular-import check fires first anyway);
     - `tactics=` on a member (the generated induction hypotheses must
       stay in the tactic list — same reason as self-recursion);

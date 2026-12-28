@@ -1,5 +1,9 @@
 # PyAnTT research report: AnTT integration
 
+> Point-in-time report. §6's limitations describe the MVP state; for the
+> current accepted surface see [subset.md](subset.md). §7's findings
+> still shape the backend.
+
 Date: 2026-12-23. Researched against `github.com/anthropics/rattle` @ main
 (cloned to a scratch dir; AnTT built from source with `cargo build --release -p antt`).
 
@@ -44,7 +48,7 @@ path: pure functions over `int`/`bool` are compiled to AnTT definitions, and
 each contract becomes one AnTT theorem
 `(params) → requires → ensures[result := f params]`, discharged by AnTT's
 `omega` arithmetic tactic (with a `?proof` hole where automation can't
-finish). This satisfies the plan's success criterion — a real Python contract
+finish). This satisfies the success criterion — a real Python contract
 checked by AnTT — without duplicating AnTT's kernel or Rattle's logic.
 
 ## 3. AnTT facts that shape the backend
@@ -118,7 +122,7 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
   contracts we support.
 - Automation: `omega (linear, division)` covers linear integer arithmetic.
   Anything else (Bool equalities, `↔`, non-linear goals) is rejected —
-  see §7 for the tactic cascade that replaced the original `?proof` plan.
+  see §7 for the tactic cascade that replaced the original `?proof`-hole fallback.
 - AnTT upstream warns it is only tested on x86-64 Linux; the aarch64 macOS
   build is unofficial — if `cargo build -p antt` fails there, users need an
   AnTT checkout + toolchain anyway (documented in README).
@@ -126,9 +130,9 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
 
 ## 7. Implementation notes (post-MVP findings)
 
-Findings that changed the plan during implementation:
+Findings that changed the design during implementation:
 
-- **Tactic cascade, not holes.** The `?proof`-hole plan was dropped: every
+- **Tactic cascade, not holes.** The `?proof`-hole fallback was dropped: every
   `*_spec` is now discharged by
   `first_of (omega (linear[, division]), grind (linear[, division]))`.
   `omega` is the fast path for linear goals; `grind` adds the case splits

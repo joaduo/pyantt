@@ -7,6 +7,10 @@ the bundled lib `~/.local/share/pyantt/lib/` with the bundled
 rattle checkout at `/private/tmp/rattle-research/` still exists and was
 used for docs (`antt/docs/primer-tactics.md`) and usage examples.
 
+> **Status:** the channel recommended in §5 has since been implemented —
+> see [subset.md](subset.md) §3.2 for the current behavior. This document
+> is kept as the research record behind it.
+
 **TL;DR** — the `solver` lib is real and works on `native.Int.ℤ` today.
 ~70 lines of `solver.Algebra` record instances (every field filled from
 `native.Int` lemmas, zero new proofs needed) put `ring`, `linarith`,
@@ -288,15 +292,15 @@ higher-level `×`/`⊎` proposition structure.
   file under the emitted project root. It is carrier-static; it never
   depends on the translated functions.
 
-**Recommended smallest change** (next expressiveness stage):
+**Recommended smallest change**:
 
 1. `backend.py`: emit the `solver` mount in `antt-project.json` (bundled
    path `<home>/lib/solver`; for `ANTT_HOME` a rattle checkout,
    `<home>/lib/solver` exists too) and emit the §3 instances module
    (e.g. `src/SolverZ.antt`, `pub mod SolverZ`) — behind a flag or
    unconditionally (imports are per-file; unused mount costs nothing).
-2. Add a spec-proof alternative: when a tactic override (`tactics=` —
-   Stage E3) or a detected `*`/`^`-between-variables marker is present
+2. Add a spec-proof alternative: when a tactic override (`tactics=`)
+   or a detected `*`/`^`-between-variables marker is present
    in the goal, emit the per-conjunct tuple with `nlinarith`/
    `linarith`/`ring` calls instead of the single `first_of`. List all
    requires binders after `over ℤ_linear`.

@@ -18,8 +18,8 @@ green). `eval_expr`'s spec gives the three required properties:
 - five per-shape clauses covering every non-`wf2` node
   `→ result ≡ none` — malformed evaluates to `None`.
 
-plus a `steps` cost chain (`steps0`/`steps1`/`steps2`) as the plan's
-stretch item. No hand-patched proofs were needed — the whole file
+plus a `steps` cost chain (`steps0`/`steps1`/`steps2`) as a stretch
+goal. No hand-patched proofs were needed — the whole file
 discharges through the generated `first_of` cascade.
 
 ## The one real divergence from Rattle: depth-indexed types

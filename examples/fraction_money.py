@@ -1,4 +1,4 @@
-"""Stage E12 example — exact rational arithmetic with `fractions.Fraction`.
+"""Exact rational arithmetic with `fractions.Fraction`.
 
 `Fraction` maps to `native.Rat`'s `ℚ`: exact rational arithmetic with no
 rounding — the financial-math use case (a price is a price, not a float

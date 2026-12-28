@@ -26,7 +26,7 @@ also unusable compositionally — the subset has no `Option` payload
 extraction in bodies.)  Malformedness is decided separately by the
 `wfb_k` Boolean checkers — themselves specified as `result ⇔ wf_k`
 — and `eval_expr` combines them into the `Option`-returning entry
-point the plan asks for.
+point.
 
 Semantic deltas vs Rattle (all documented in subset.md §3.3 terms):
 

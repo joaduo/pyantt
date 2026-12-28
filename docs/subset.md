@@ -177,7 +177,7 @@ lowers contract-annotated functions to a small verification IR, renders
   and `all(0 <= b and b <= 255 for b in v.data)` states byte bounds.
   `s == t`/`s != t` in *contracts* is `≡`; in bodies it's rejected
   like all list equality (no `Bool` decider). Everything else is out
-  of scope for v1: `str`/`bytes` methods (`upper`, `split`, …),
+  of scope: `str`/`bytes` methods (`upper`, `split`, …),
   indexing in bodies, slices, `chr`/`ord`, f-strings, `in` tests, and
   `str`/`bytes` concat with `list[int]`.
 
@@ -272,7 +272,7 @@ v = pa.var  # optional alias, module level, before the def
   clones); element-dependent builders (`out += [x * x]` — the shadow
   `E` functions) stay beyond the cascade and go to the manual channel
   (`?` holes, `tactics=`, `@pa.lemma`, `pa.antt` — the generated
-  `E_nonneg`/`E_length` decls of §2 carry the induction; the spec only
+  `E_nonneg`/`E_length` decls described above carry the induction; the spec only
   has to apply them). See `examples/bounded_forall.py`.
 - **`pa.abs` / `pa.min` / `pa.max` in contracts**: same lowering as the
   bare builtins in bodies — `ite` chains on `ℤ` or `RattleIeee.Float`
@@ -304,7 +304,7 @@ v = pa.var  # optional alias, module level, before the def
   emitted as `abbrev pub <name> : <param tys> → Type 0`. Contracts and
   other specs apply it as a plain call: `requires=nonneg(pa.var.x)`.
   `pa.var.result` is *not* in scope inside a spec body — the value under
-  test must be an explicit parameter (v1). `name=` renames the emitted
+  test must be an explicit parameter. `name=` renames the emitted
   proposition. Specs may call other specs (dag only — recursion/cycles
   are rejected), and may be defined after their use sites. Specs apply
   across modules the same way functions do — `from specs import nonneg`
@@ -399,7 +399,7 @@ statement shapes are recognized:
   a.append(e)` / `else:`-branches contribute `ite`-guarded deltas
   `ite p [e] []` — filtered accumulation. Guards that assign anything
   else stay rejected.
-- **Shadow induction scaffolding (E9)** — every shadow `E` is emitted
+- **Shadow induction scaffolding** — every shadow `E` is emitted
   with two extra decls, both proved by the same spine recursion as the
   loop spec (and `?`-holed under `emit --holes` for the manual
   channel): `E_fold`, the `foldr` characterization
@@ -491,7 +491,7 @@ polarity, and the entry obligation `I` is discharged there too. Loop
 state = every variable bound before the loop and assigned in the body
 (sorted); read-only variables are captured constants (`caps`).
 
-v1 restrictions — rejected at compile time with a source location:
+Restrictions — each rejected at compile time with a source location:
 `break`/`continue`/`return`/`else` inside or on the `while`, a nested
 `while`/`for`, `assert` or calls to contract functions inside, and a
 body assigning no pre-bound variable. Names bound only inside the loop
@@ -754,7 +754,7 @@ Concrete failures this produces:
 
 ### 3.3 Semantic mismatches — proved, but not quite Python
 
-Since Stage E14, `pyantt check` (and `emit`) prints a
+`pyantt check` (and `emit`) prints a
 `warning: <file>:<line>: <message>` to stderr for each construct whose
 verified semantics diverge from Python's *and whose divergent corner is
 exercised* — a `//` with a possibly non-positive divisor, a total `x/0`,
@@ -786,8 +786,8 @@ warn either.
   overflow), but it also means no wrap-around lemmas exist.
 - Floats are *exact* IEEE-754 binary64 (via the vendored `RattleIeee`
   model), but `omega` knows nothing about `Float`: goals about computed
-  float results mostly need `grind`'s case-splitting or manual proofs
-  (roadmap Stage 1). Literal/closed computations do verify.
+  float results mostly need `grind`'s case-splitting or the manual
+  channel. Literal/closed computations do verify.
 - `-> T | None` **implicitly wraps** bare `T` returns in `some` —
   `return 5` verifies `result ≡ some 5`, where Python would return the
   plain `int` `5` (a type error under a strict reading of the
@@ -851,16 +851,15 @@ warn either.
   (`(x ≡ none) ⊎ …` / `∀ i ∈ [0, len)`); goals needing to instantiate
   the quantified element fact are automation-gap territory (§3.2), same
   as user-written `all(…)` requires. `dict`/`set` wrappers remain out
-  of scope — there is no cheap assoc-list encoding yet (see the E13
-  plan notes).
+  of scope — there is no cheap assoc-list encoding.
 
 ### 3.4 The escape hatch: manual proofs
 
 Rattle's workflow is built around open goals: the checker prints the
 goal, the facts in scope (`known.loop-i.invariant`, `known.push.ensures`),
 and the user writes lemmas until `bazel build` is green. PyAnTT exposes
-the same channel for goals beyond `omega`/`grind` — and since Stage E3
-there are two lighter-weight escapes first: a `@pa.lemma` registers a
+the same channel for goals beyond `omega`/`grind` — and two
+lighter-weight escapes come first: a `@pa.lemma` registers a
 user fact into every generated proof's tactic list (its own proof is
 generated by the cascade, or points at a `proof="file.antt#decl"` decl),
 and `tactics=` hands a single spec's `first_of` list over verbatim. When
@@ -884,8 +883,7 @@ uv run pyantt check --project build --allow-holes --goals
   `grind (linear)`, a `let`-scripted proof, a lemma application) — the
   generated imports keep the rulesets in scope.
 - `check --holes` / `emit --holes` emits every `*_spec` as `?spec` up
-  front (all-manual mode; also the escape hatch when a future stage
-  generates specs that always need a hand invariant).
+  front (all-manual mode).
 
 The honest caveat: `--allow-holes` admits **any** unfinished hole by
 signature, so a green `--allow-holes` run means "checkable, with these

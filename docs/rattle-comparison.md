@@ -2,9 +2,9 @@
 
 Companion to [subset.md](subset.md). That document says *what* is
 rejected; this one shows *why*, feature by feature, with real Rattle
-code (`.rt`, from the rattle repo's tests) next to the Python equivalent,
-and sketches what a translation path would look like for the gaps that
-matter most: **floats, loops, and manual proofs**.
+code (`.rt`, from the rattle repo's tests) next to the Python
+equivalent — and records what closing each gap took. The hardest ones,
+**floats, loops, and manual proofs**, all landed.
 
 Verdicts: ✅ verified today · 🔶 expressible but automation-limited ·
 ❌ rejected at parse/IR time · 🅷 needs machinery that does not exist yet.
@@ -36,8 +36,8 @@ def max_of(x: int, y: int) -> int:
 Same shape: pure function, `if`, comparison postcondition. Differences
 already visible: Rattle's `u8` wraps at 255 (specs must reason about
 overflow or use `wrapping_add`); PyAnTT's `int` is unbounded `ℤ`, which
-is *closer to Python* and avoids overflow goals entirely. Since Stage
-E13 an opt-in fixed-width analogue exists — `class U8(int)` carrying
+is *closer to Python* and avoids overflow goals entirely. An opt-in
+fixed-width analogue exists — `class U8(int)` carrying
 `__pa_bounds__ = (0, 256)` — but it keeps the no-wraparound model:
 out-of-range results are *verification failures*, not wraps.
 
@@ -58,7 +58,7 @@ pub fn quad(x: u8) -> u8
 ```
 
 ```python
-# PyAnTT — verifies today (see `.plans/stage2-calls.md`)
+# PyAnTT — verifies today
 @pa.contract(ensures=pa.var.result == 2 * pa.var.x)
 def twice(x: int) -> int:
     return x + x
@@ -140,7 +140,7 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
   user invariant needed. Cut scope: no `break`/`continue`/`else`/
   `return`, no nesting, no `if`-conditional updates, no `i`-dependent or
   coupled/geometric accumulators.
-- **`for x in xs` / `for a, b in pairs`** — ✅ landed (Stage 6a).
+- **`for x in xs` / `for a, b in pairs`** — ✅ landed.
   Same shape on the *list spine*: `L [] c a = a`,
   `L (x ∷ rest) c a = L rest c step`, spec proved by clauses mirroring
   `L`. Element-free int deltas get the closed form
@@ -149,9 +149,9 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
   `a_final ≡ a₀ + E xs` / `a₀ ++ E xs`; `[x]`-singleton deltas collapse
   to `a₀ ++ xs` directly. Recomputed vars get the last-iteration value
   under a `length xs ≡ 0` guard. Per-element facts about `E` itself
-  (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are not yet generated —
+  (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are not generated —
   the §7 "still open" item.
-- **`while cond:`** — ✅ landed (Stage E5) with *user-written*
+- **`while cond:`** — ✅ landed with *user-written*
   annotations on `@pa.contract`: `invariants={"<label>": <prop>}`
   matched to `while` statements in source order plus `measure=<int
   expr>` (or a `{label: expr}` dict). Same fuel pattern as `f_rec`: a
@@ -160,10 +160,10 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
   ∧ m' < m`), and a clause-style `W_spec` whose premise `up m ≤ₙ k`
   instantiates the measure at entry values. Post-loop accumulators get
   `I × ¬C` as facts. This is Rattle's `loop-*`/`loop-i-measure` shape,
-  written in the Python file rather than a proofs module. v1 cuts: no
-  `break`/`continue`/`else`/`return`, no nesting, no calls/asserts
-  inside; nonlinear invariants go through `nlinarith` at `_pres`/`_dec`
-  (Stage E6), past which the manual channel remains.
+  written in the Python file rather than a proofs module. Current cuts:
+  no `break`/`continue`/`else`/`return`, no nesting, no calls/asserts
+  inside; nonlinear invariants go through `nlinarith` at `_pres`/`_dec`,
+  past which the manual channel remains.
 
 Honest assessment: bounded `for` landed much as sketched; `while`
 arrived in the same fuel encoding but with the invariant in the surface
@@ -227,7 +227,7 @@ user fills `proofs/*.antt` until `bazel build` is green.
 def cmp(x: int, y: int) -> int: ...
 ```
 
-**What landed** (see `.plans/stage1-manual-proofs.md`): in-place editing
+**What landed**: in-place editing
 of the emitted project — zero new machinery.
 
 1. `pyantt emit prog.py -o build/` writes the project as before; the
@@ -248,11 +248,8 @@ of the emitted project — zero new machinery.
    exactly like Rattle's open-goal report.
 
 What this does *not* do vs Rattle: no rule-set extension (`pub` lemmas
-that `grind` consults), no separate `proofs/` overlay — the manual edit
-lives inside the generated file and is lost on re-emit. Both are
-deliberate deferrals; automatic hole injection for just the failing
-specs was considered and punted (mapping antt diagnostics back to
-declarations is fragile).
+that `grind` consults) and no separate `proofs/` overlay — the manual
+edit lives inside the generated file and is lost on re-emit.
 
 This mechanism unblocks loops-with-invariants, recursion measures,
 float lemmas, and every automation gap in §3.2 of subset.md — it is the
@@ -302,18 +299,17 @@ Why this is categorically harder than `int`:
 - The default tactic "doesn't prove even `a * 2.0`" — every float fact
   needs library lemmas (`mul_mono`, `sqrt_nonneg`, `finite_mul_finite`).
   `grind` does unfold the IEEE definitions and proves shallow facts
-  (closed computations, sign preservation); deeper facts need Stage 1.
+  (closed computations, sign preservation); deeper facts need the
+  manual channel (§5).
 
-**What landed** (see `.plans/floats-ieee.md`): `float` → `RattleIeee.Float`
+**What landed**: `float` → `RattleIeee.Float`
 via `of_bits` literals, `Arithmetic`/`Compare` ops, exact IEEE semantics.
 Rejected: `**`, `//`, `%` on floats, `math.*`, mixed int-var arithmetic.
 
-Recommendation: floats are in for the literal/shallow fragment; the
-`root` example above still needs Stage 1 (manual proofs) plus a lemma
-library — same conclusion as before, but the type model is no longer
-the blocker.
+The `root` example above still needs the manual-proof channel (§5)
+plus a lemma library — the type model is no longer the blocker.
 
-## 7. Data: tuples ✅, `Option`/`None` ✅, enums/dataclasses 🅷, lists ✅ (6a)
+## 7. Data: tuples ✅, `Option`/`None` ✅, enums/dataclasses 🅷, lists ✅
 
 ```rattle
 match root(1.0, -5.0, 6.0) {
@@ -323,7 +319,7 @@ match root(1.0, -5.0, 6.0) {
 ```
 
 ```python
-# PyAnTT — verifies today (see `.plans/stage4-tuples-option.md`)
+# PyAnTT — verifies today
 def divmod2(a: int, b: int) -> tuple[int, int]:   # → ℤ × ℤ
     return (a // b, a % b)
 
@@ -346,17 +342,17 @@ def sign(x: int) -> int | None:                    # → Option ℤ
 - **dataclasses / Enum**: AnTT `record`/`data` exist, but bodies need
   construction and `match` → `elim`; feasible via `if`-chains on a tag
   int, ugly for real enums. Low priority.
-- **Lists `list[T]`**: **landed (Stage 6a)** — `List T` (any PyAnTT
+- **Lists `list[T]`**: **landed** — `List T` (any PyAnTT
   element type), literals, `+`/`+=` concatenation, `len()`, and
   `for x in xs` iteration via generated spine-recursion helpers (the §3
   "translation sketch" below). Element-dependent deltas become shadow
   functions `E` — the element-sum/element-map — and the loop spec is a
   proved clause-style induction per accumulator. Contracts get
   `pa.len(xs)`, `xs[i]` (`get_elem?`, an `Option`), and list literals.
-  Bounded element quantification has since landed (Stage E4):
+  Bounded element quantification is also supported:
   `all(P for i in pa.range(...))` / `all(P for x in v.xs)` in contracts
   lower to a dependent product over the index domain, with bound-index
-  reads lowered to `get_or` payloads. **Still open (6b):** per-element
+  reads lowered to `get_or` payloads. **Still open:** per-element
   facts of a shadow (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are real
   list inductions the generated specs don't emit — `E` stays opaque to
   the caller — so quantified goals over `E`-built results exceed the
@@ -368,39 +364,23 @@ def sign(x: int) -> int | None:                    # → Option ℤ
 ## 8. Mutable state — 🅷 mostly N/A by design
 
 Python's `x = e` rebinding is already handled (environments are merged
-through `cond` — SSA-style). What PyAnTT cannot express is mutation of
-*shared* structure: `lst.append`, `d[k] = v`, attribute writes. Rattle's
-answer is `&mut` + `now`/`old`/`new` in specs — a heap model. For
-Python that means lists/dicts first (§7); pure-int "mutation" is already
-covered. `nonlocal`/`global` stay rejected.
+through `cond` — SSA-style), and `xs.append(e)` works as sugar for
+`xs = xs + [e]`. What PyAnTT cannot express is mutation of *shared*
+structure: `d[k] = v`, attribute writes, in-place list ops. Rattle's
+answer is `&mut` + `now`/`old`/`new` in specs — a heap model that has no
+counterpart here. Pure-int "mutation" is already covered.
+`nonlocal`/`global` stay rejected.
 
 ## 9. Smaller gaps worth noting
 
 | Python | Rattle analogue | Verdict / path |
 |---|---|---|
-| `assert cond` | `requires`-style internal check | Reject, or lower to a generated spec obligation |
-| `raise` / exceptions | `Result`, panics (`#[never_panics]`) | Map `-> T` + `raise` paths to partiality; `ensures` already means "if it returns" |
-| `&`, `|`, `^`, `<<`, `>>` on ints | `bit_and`, `x * 2^k`, `native.Bits` | Two's-complement on unbounded `ℤ` is messy for negatives — restrict to `requires` nonneg or reject |
-| `str`, f-strings | `&str` → byte `List` | Landed (E12): `str`/`bytes` → `List ℤ` code points; f-strings still out |
-| `u8`/`i32` fixed-width ints | Rattle's native width types | Landed (E13): `class X(int)` + `__pa_bounds__` — `ℤ` values, bounds as generated contract clauses (no wraparound; overflow = rejection). `dict`/`set` wrappers deferred |
-| `min`/`max`/`abs` builtins | `native.Int` has `max`/`min`/`abs` | **Cheap win**: map builtins to library names |
-| `range`, `len` | — | `range` only inside the §3 bounded-`for` translation |
+| `assert cond` | `requires`-style internal check | Landed: each `assert` becomes a generated proof obligation (`f_assert_i`) |
+| `raise` / exceptions | `Result`, panics (`#[never_panics]`) | Landed for `-> T \| None` returns (lowers to `none`); elsewhere rejected |
+| `&`, `|`, `^`, `<<`, `>>` on ints | `bit_and`, `x * 2^k`, `native.Bits` | Rejected — two's-complement on unbounded `ℤ` is messy for negatives (`&`/`|`/`^` on bools do work) |
+| `str`, f-strings | `&str` → byte `List` | Landed: `str`/`bytes` → `List ℤ` code points; f-strings still out |
+| `u8`/`i32` fixed-width ints | Rattle's native width types | Landed: `class X(int)` + `__pa_bounds__` — `ℤ` values, bounds as generated contract clauses (no wraparound; overflow = rejection). `dict`/`set` wrappers deferred |
+| `min`/`max`/`abs`/`len` builtins | `native.Int` has `max`/`min`/`abs` | Landed: `ite`-chain lowering (`abs`/`min`/`max`), `len` on lists/tuples |
+| `range` | — | Only inside the §3 bounded-`for` translation |
 | `print`/IO | `#[unconfined]`, IO contracts | Out of scope — verification-only tool |
-| decorators beyond `contract` | attributes `#[total]` etc. | `#[total]` analogue: every PyAnTT fn is already total (no loops ⇒ terminates) |
-
-## 10. Suggested order of attack
-
-1. **Manual proofs overlay** (§5) — unlocks everything below it; small
-   surface change (`?name` holes + `--proofs`), huge capability gain.
-2. **Calls between contracted functions** (§2) — `let`-scripted proofs;
-   enables composition, which real code needs.
-3. **Bounded `for i in range(n)`** via `ℕ` recursion (§3) — the most
-   common Python loop shape.
-4. ~~**Tuples + `Optional`** (§7)~~ — **landed** (Stage 4).
-5. ~~**Recursion + `decreases`** (§4)~~ — **landed** (Stage 5: fuel
-   recursion + per-site `f_size`).
-6. ~~**Lists** (§7)~~ — **landed** (Stage 6a: types, literals, concat,
-   `len`, spine-recursion `for x in xs`, minimal contracts). Remaining:
-   6b per-element shadow facts / element-wise spec automation.
-7. **Floats** (§6) — separate project; only with the manual-proof
-   channel and probably the `RattleIeee` libraries vendored in.
+| decorators beyond `contract` | attributes `#[total]` etc. | `#[total]` analogue: every PyAnTT fn is already total (all loops are fuel-bounded ⇒ terminates) |

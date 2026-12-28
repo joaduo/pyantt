@@ -1,4 +1,4 @@
-"""Stage E6 example — nonlinear arithmetic via the bundled solver library.
+"""Nonlinear arithmetic via the bundled solver library.
 
 Contract conjuncts containing `*`/`**` between non-constant ints route to
 the solver library (`ring` for pure identities, `nlinarith` for

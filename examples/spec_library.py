@@ -1,11 +1,11 @@
-"""Stage E3 example — named spec/lemma libraries.
+"""Named spec/lemma libraries.
 
 `@pa.spec` names a reusable contract proposition (emitted as an AnTT
 `abbrev pub`); `@pa.lemma` additionally proves its statement and
 registers the proof as a tactic entry in every generated spec of the
 module — the solver can then instantiate it wherever needed.
 
-Since Stage E6 the nonlinear channel proves `fourth` directly
+The nonlinear channel proves `fourth` directly
 (`nlinarith` closes `0 <= x*x*x*x`); the `sq_nonneg` lemma remains as
 an always-on cascade entry — the payoff mechanism for goals outside
 every solver's reach — and `fourth_custom` shows `tactics=` picking

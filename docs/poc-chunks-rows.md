@@ -8,8 +8,8 @@ result[i] == i // width   for 0 ≤ i < len(pixels)
 ```
 
 This is the smallest example of an **index-dependent list transform**:
-each output element depends on its position. The plan asked for the
-best achievable verification state; this file records what was tried,
+each output element depends on its position. The goal was the best
+achievable verification state; this file records what was tried,
 what verifies, and the one goal that still needs a hand proof.
 
 ## Verdict

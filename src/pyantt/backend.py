@@ -269,7 +269,7 @@ class _RenderCtx:
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
     shadow_names: dict[tuple[str, int], str] = field(default_factory=dict)  # (helper id, acc j) -> E name
     # (helper id, acc j) -> (fold-char decl name, property decl name) —
-    # the E9 induction scaffolding emitted with each shadow `E_j`
+    # the induction scaffolding emitted with each shadow `E_j`
     shadow_aux_names: dict[tuple[str, int], tuple[str, str]] = field(default_factory=dict)
     # helper id -> (preservation name, decrease name) for `while` helpers
     while_aux_names: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -812,7 +812,7 @@ class _Renderer:
             app = f"{abbrev_name} {binders}".rstrip()
             lines.append(f"pub {proof_name} : {' → '.join(telescope)} → {app}" if telescope
                          else f"pub {proof_name} : {app}")
-            # E9: a list-typed param gives the proof spine-induction
+            # a list-typed param gives the proof spine-induction
             # scaffolding — `[]`/`∷` clauses with the IH available to the
             # step's cascade (except for `forall` bodies, whose IH makes
             # grind instantiate the same ∀-prop unboundedly — pointwise
@@ -1136,7 +1136,7 @@ class _Renderer:
         E_j [] c… = 𝟘 | []
         E_j (x ∷ rest) c… = d_j + E_j rest c…  |  d_j ++ E_j rest c…
 
-        -- E9 induction scaffolding per shadow — both clause-proved
+        -- induction scaffolding per shadow — both clause-proved
         -- (`?`s under `--holes`):
         E_j_fold : (ys : List T) → (c…) → E_j ys c… ≡ foldr (λ x a. d_j ⊕ a) e₀ ys
         E_j_fold [] c… = refl
@@ -1219,7 +1219,7 @@ class _Renderer:
         lines.append("")
 
         # shadow spec-functions `E_j` — one per element-dependent delta —
-        # each followed by its E9 induction scaffolding: `E_fold` (foldr
+        # each followed by its induction scaffolding: `E_fold` (foldr
         # characterization) and a named `E_nonneg`/`E_length` conditional
         # property decl — both proved by the same spine recursion as
         # `L_spec` (`?`s under `--holes`, where they are the manual
@@ -1255,7 +1255,7 @@ class _Renderer:
             )
             lines.append("")
 
-            # ---- E9 scaffolding ------------------------------------------------
+            # ---- scaffolding ------------------------------------------------
             fold_name, prop_name = shadow_aux[j]
             e_app = Expr(
                 "shadowcall", ty.sort, value=(h.id, j),
@@ -3408,7 +3408,7 @@ def render_project(
         loop_names: dict[str, str] = {}
         loop_spec_names: dict[str, str] = {}
         shadow_names: dict[tuple[str, int], str] = {}
-        # E9 scaffolding decls per shadow: (fold-char name, property name)
+        # scaffolding decls per shadow: (fold-char name, property name)
         shadow_aux_names: dict[tuple[str, int], tuple[str, str]] = {}
         # recursion encoding: worker `f_rec`, its spec, and one `f_size_i`
         # decl per group call site (self-call sites for a lone recursive

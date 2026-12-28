@@ -14,7 +14,7 @@ to structural recursion on native-ℕ fuel:
 - Everything else — `i`-dependent increments (`s += i`), coupled or
   geometric accumulators (`x *= 2`, `x += y`), conditional updates,
   break/continue/return, nested loops — is rejected with a message
-  pointing to Stage 1 (manual proofs) or the roadmap.
+  pointing at docs/subset.md for the accepted shapes.
 
 The loop body's statements are executed *symbolically once*: each
 assigned variable's value is tracked as an affine form
@@ -44,7 +44,7 @@ from .ir import (
     ty_of_sort,
 )
 
-_STAGE1 = "needs a manual proof (Stage 1) or a later roadmap stage"
+_FOR_DOCS = "see docs/subset.md for the accepted `for` shapes"
 
 
 def append_call(node: ast.expr) -> tuple[str, ast.Call] | None:
@@ -185,7 +185,7 @@ def _form_mul(f: _Form, g: _Form, loc: Loc | None) -> _Form:
         k = _int_lit(f.res)
         if k is not None:
             return _form_scale(g, k, loc)
-    raise PyanttError(f"nonlinear update inside `for`: the update is not affine — {_STAGE1}", loc)
+    raise PyanttError(f"nonlinear update inside `for`: the update is not affine — {_FOR_DOCS}", loc)
 
 
 def _cap_var(name: str, e: Expr) -> Expr:
@@ -221,11 +221,11 @@ class LoopOutcome:
 
 
 _LOOP_REJECT = (
-    (ast.Break, "`break` inside `for` is not supported — " + _STAGE1),
-    (ast.Continue, "`continue` inside `for` is not supported — " + _STAGE1),
+    (ast.Break, "`break` inside `for` is not supported — " + _FOR_DOCS),
+    (ast.Continue, "`continue` inside `for` is not supported — " + _FOR_DOCS),
     (
         ast.Return,
-        "`return` inside `for` is not supported (early exit) — restructure, or " + _STAGE1,
+        "`return` inside `for` is not supported (early exit) — restructure, or " + _FOR_DOCS,
     ),
     ((ast.For, ast.AsyncFor, ast.While), "nested loops are not supported yet"),
     (ast.Try, "`try` inside `for` is not supported"),
@@ -255,7 +255,7 @@ def _scan_body(stmts: list[ast.stmt], allow_append: bool = False) -> None:
                 for sub in ast.walk(node):
                     if isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                         raise PyanttError(
-                            "conditional updates inside `for` are not supported yet — " + _STAGE1,
+                            "conditional updates inside `for` are not supported yet — " + _FOR_DOCS,
                             Loc.from_node(sub),
                         )
                     if isinstance(sub, ast.Expr) and not _docstring_stmt(sub):
@@ -266,7 +266,7 @@ def _scan_body(stmts: list[ast.stmt], allow_append: bool = False) -> None:
                             + (
                                 "only `<list>.append(…)` calls may be guarded by `if`"
                                 if allow_append
-                                else _STAGE1
+                                else _FOR_DOCS
                             ),
                             Loc.from_node(sub),
                         )
@@ -306,7 +306,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
     loc = Loc.from_node(stmt)
     if stmt.orelse:
         raise PyanttError(
-            "`for … else` is not supported — " + _STAGE1, Loc.from_node(stmt.orelse[0])
+            "`for … else` is not supported — " + _FOR_DOCS, Loc.from_node(stmt.orelse[0])
         )
     it = stmt.iter
     if not (isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range"):
@@ -357,7 +357,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
         step = int(s_node.value)
         if step <= 0:
             raise PyanttError(
-                f"loop step must be positive, got {step} — descending ranges are not supported in v1",
+                f"loop step must be positive, got {step} — descending ranges are not supported",
                 Loc.from_node(s_node),
             )
     if a_expr.sort is not Sort.INT or b_expr.sort is not Sort.INT:
@@ -419,7 +419,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
             else:
                 raise PyanttError(
                     f"`{type(st.op).__name__}=` inside `for` is not supported "
-                    f"(non-affine update) — {_STAGE1}",
+                    f"(non-affine update) — {_FOR_DOCS}",
                     Loc.from_node(st),
                 )
         elif isinstance(st, (ast.If, ast.Pass)):
@@ -501,7 +501,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
         if entry.sort is not Sort.INT:
             raise PyanttError(
                 f"loop variable `{name}` must be int — other accumulator types "
-                f"are not supported in v1",
+                f"are not supported",
                 loc,
             )
         self_c = f.accs.get(name, 0)
@@ -514,19 +514,19 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
         elif self_c != 0 and self_c != 1:
             raise PyanttError(
                 f"nonlinear accumulator `{name}` (its coefficient is {self_c}, "
-                f"e.g. `x *= k`) — {_STAGE1}",
+                f"e.g. `x *= k`) — {_FOR_DOCS}",
                 loc,
             )
         elif f.i != 0:
             raise PyanttError(
                 f"loop accumulator `{name}` depends on the induction variable "
-                f"`{i_name}` (the closed form is quadratic) — {_STAGE1}",
+                f"`{i_name}` (the closed form is quadratic) — {_FOR_DOCS}",
                 loc,
             )
         else:
             raise PyanttError(
                 f"accumulator `{name}` reads another loop-carried variable "
-                f"(coupled updates are quadratic) — {_STAGE1}",
+                f"(coupled updates are quadratic) — {_FOR_DOCS}",
                 loc,
             )
 
@@ -594,7 +594,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
                 raise PyanttError(
                     f"`{name}` reads loop variable `{acc}`, which is recomputed "
                     f"per-iteration — only reads of accumulators are "
-                    f"supported — {_STAGE1}",
+                    f"supported — {_FOR_DOCS}",
                     loc,
                 )
             prev = Expr(
@@ -687,7 +687,7 @@ def _eval(
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and (sub.id == i_name or sub.id in assigned):
             raise PyanttError(
-                f"`{sub.id}` cannot appear in a non-affine position inside `for` — {_STAGE1}",
+                f"`{sub.id}` cannot appear in a non-affine position inside `for` — {_FOR_DOCS}",
                 Loc.from_node(sub),
             )
     return _Form(res=compiler._value_in(node, cap_env))
@@ -1009,14 +1009,14 @@ def analyze_list_for(
             if acc_key in names:
                 raise PyanttError(
                     f"loop accumulator `{name}`'s update is not affine — "
-                    f"it must have the shape `{name} = {name} ± <delta>` — {_STAGE1}",
+                    f"it must have the shape `{name} = {name} ± <delta>` — {_FOR_DOCS}",
                     loc,
                 )
             recomputed.append(name)
             continue
         if len(hits) > 1 or terms[hits[0]][0] != 1:
             raise PyanttError(
-                f"nonlinear accumulator `{name}` (e.g. `{name} *= k`) — {_STAGE1}",
+                f"nonlinear accumulator `{name}` (e.g. `{name} *= k`) — {_FOR_DOCS}",
                 loc,
             )
         if acc_ty.listish and hits[0] != 0:
@@ -1027,7 +1027,7 @@ def analyze_list_for(
             )
         delta_terms = [(s, t) for i, (s, t) in enumerate(terms) if i != hits[0]]
         if acc_ty.listish and any(s != 1 for s, _ in delta_terms):
-            raise PyanttError(f"nonlinear accumulator `{name}` — {_STAGE1}", loc)
+            raise PyanttError(f"nonlinear accumulator `{name}` — {_FOR_DOCS}", loc)
         d_names: set[str] = set()
         for _, t in delta_terms:
             _binder_names(t, d_names)
@@ -1035,7 +1035,7 @@ def analyze_list_for(
         if others:
             raise PyanttError(
                 f"accumulator `{name}` reads another loop-carried variable "
-                f"(coupled updates are not supported) — {_STAGE1}",
+                f"(coupled updates are not supported) — {_FOR_DOCS}",
                 loc,
             )
         delta = _fold_terms(delta_terms, acc_ty.sort, loc)

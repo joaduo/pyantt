@@ -1,4 +1,4 @@
-"""Stage E13 — bounded-int wrappers: `class U8(int)` with `__pa_bounds__`.
+"""Bounded-int wrappers: `class U8(int)` with `__pa_bounds__`.
 
 An `int` subclass carrying `__pa_bounds__ = (lo, hi)` is a bounded-int
 newtype: values stay unbounded `ℤ`, and the half-open range `lo ≤ x < hi`

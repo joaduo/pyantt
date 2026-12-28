@@ -1,4 +1,4 @@
-"""Stage E11 — `list.append`, list comprehensions, `raise` → `none`.
+"""`list.append`, list comprehensions, `raise` → `none`.
 
 - `acc.append(x)` inside a `for x in xs` body (or as a plain statement)
   is sugar for `acc = acc + [x]` — it lands on the same `++`-delta spine

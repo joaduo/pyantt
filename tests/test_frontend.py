@@ -1885,7 +1885,7 @@ def f(n: int) -> int:
     assert fns[0].body.kind == "ite"
 
 
-# -- tuples and Optional (Stage 4) -------------------------------------------
+# -- tuples and Optional -------------------------------------------
 
 
 def test_tuple_annotation(tmp_path):
@@ -2399,7 +2399,7 @@ def h(o: int | None) -> int:
     assert "(f a b).0" in antt
 
 
-# -- lists (Stage 6) -------------------------------------------------------
+# -- lists -------------------------------------------------------
 
 
 def test_list_annotation(tmp_path):
@@ -2605,7 +2605,7 @@ def f(xs: list[int]) -> int:
     assert body.children[2].kind == "getor"
 
 
-# -- Stage E11: append / comprehensions / raise ----------------------------
+# -- append / comprehensions / raise ----------------------------
 
 
 def test_append_statement(tmp_path):
@@ -3055,7 +3055,7 @@ def f(xs: list[int]) -> int:
 
 
 def test_list_shadow_scaffolding_int(tmp_path):
-    """E9: an element-dependent int delta emits the shadow's induction
+    """An element-dependent int delta emits the shadow's induction
     scaffolding — a proved `E_fold` (foldr characterization) and a proved
     conditional `E_nonneg` property decl."""
     fns = parse_file(write(tmp_path, """
@@ -3091,7 +3091,7 @@ def f(xs: list[int]) -> int:
 
 
 def test_list_shadow_scaffolding_list_acc(tmp_path):
-    """E9: a `++` shadow gets `E_fold` plus the conditional `E_length`
+    """A `++` shadow gets `E_fold` plus the conditional `E_length`
     singleton-delta lemma."""
     fns = parse_file(write(tmp_path, """
 import pyantt as pa
@@ -3132,7 +3132,7 @@ def f(xs: list[int]) -> int:
 
 
 def test_list_lemma_clause_proof(tmp_path):
-    """E9: a @pa.lemma over a list param gets a spine-induction proof —
+    """A @pa.lemma over a list param gets a spine-induction proof —
     `[]`/`∷` clauses with the IH in the step's tactic entries."""
     fns = parse_file(write(tmp_path, """
 import pyantt as pa
@@ -4015,7 +4015,7 @@ def f(a: list[int] | None, b: list[int] | None) -> bool:
 """))
 
 
-# --- @pa.spec / @pa.lemma / tactics= (Stage E3) ------------------------------
+# --- @pa.spec / @pa.lemma / tactics= ------------------------------
 
 from pyantt.ir import SpecDecl
 
@@ -4363,7 +4363,7 @@ def s(x: int) -> bool:
 """))
 
 
-# -- Stage E6: nonlinear-arithmetic solver channel -------------------------------
+# -- nonlinear-arithmetic solver channel -------------------------------
 
 
 def test_solver_ring_identity(tmp_path):
@@ -4576,7 +4576,7 @@ def tri(n: int) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Stage E7: user-defined records — NamedTuple and frozen dataclass
+# user-defined records — NamedTuple and frozen dataclass
 # ---------------------------------------------------------------------------
 
 _NT_SRC = """
@@ -5008,7 +5008,7 @@ def f(a: Account) -> int:
     assert fns[0].params[0].ty.kind == "record"
 
 
-# -- cross-module imports (Stage E8) ----------------------------------------
+# -- cross-module imports ----------------------------------------
 
 
 def write_pkg(tmp_path, files: dict[str, str]) -> None:
@@ -5539,7 +5539,7 @@ def top(x: int) -> int:
     assert names == {("top", "top"), ("mid", "mid"), ("core", "twice")}
 
 
-# -- E12: fractions.Fraction / str / bytes ------------------------------------
+# -- fractions.Fraction / str / bytes ------------------------------------
 
 
 def test_fraction_annotation(tmp_path):
@@ -6081,7 +6081,7 @@ def f() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Stage E13: bounded-int wrappers — `class X(int)` with `__pa_bounds__`
+# bounded-int wrappers — `class X(int)` with `__pa_bounds__`
 # ---------------------------------------------------------------------------
 
 _BINT_SRC = """
@@ -6394,7 +6394,7 @@ def f(x: U8 | None) -> U8 | None:
     assert "Option ℤ → Option ℤ" in antt
     assert "(x ≡ none) ⊎ (𝟘 ≤ get_or (x) (𝟘))" in antt
 
-# Stage E14: semantic-delta warnings (docs/subset.md §3.3)
+# semantic-delta warnings (docs/subset.md §3.3)
 # ---------------------------------------------------------------------------
 
 def _warned(tmp_path, source: str, name: str = "example.py"):

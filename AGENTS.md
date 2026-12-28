@@ -7,14 +7,10 @@ discharged by `antt check` (`verify.py`).
 
 Read first, in order:
 
-- [docs/rattle-comparison.md](docs/rattle-comparison.md) — capability
-  analysis vs Rattle; §10 is the roadmap (manual proofs → calls →
-  bounded `for` → tuples/Optional → recursion → lists → floats)
 - [docs/subset.md](docs/subset.md) — what verifies, what can't, semantic deltas
+- [docs/rattle-comparison.md](docs/rattle-comparison.md) — capability
+  analysis vs Rattle, feature by feature
 - [docs/architecture.md](docs/architecture.md) — AnTT integration research
-- `.plans-history/` — per-stage design plans (recovered by
-  `git branch-close`; the contract surface is documented in
-  `docs/subset.md` §1)
 
 ## Layout
 
@@ -52,7 +48,6 @@ tests/
   test_e2e.py       real `antt check` subprocess (skips if antt missing)
 examples/            runnable .py files — see caveat below
 docs/                user-facing/reference docs (English)
-.plans/              plans and design docs (English)
 ```
 
 ## Dev cycles
@@ -123,10 +118,9 @@ modules self-import `from RattleIeee.X`, so the `"name"` field must
 match exactly. For an `ANTT_HOME` pointing at a rattle checkout,
 `backend._find_ieee` falls back to `<repo>/rattle/logic/semantics/ieee`
 (unmodified upstream files). Mount rules: every project in the dep
-chain must agree on dep paths, and no self-mount is needed. See
-`.plans/floats-ieee.md`.
+chain must agree on dep paths, and no self-mount is needed.
 
-### Useful `antt check` flags (for Stage-1 manual proofs later)
+### Useful `antt check` flags (for the manual-proof workflow)
 
 `--allow-holes` (holed defs admitted by signature), `--goals` (print hole
 goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
@@ -163,7 +157,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   error. `Expr.proj` on a `tuple`-literal child collapses to the
   element at IR level — AnTT refuses `(lit).j` ("a tuple or record
   literal needs a type").
-- Since Stage E7 modules may declare record types:
+- Modules may declare record types:
   `frontend._record_types` scans module-level classes —
   `class X(NamedTuple)` → `Ty.namedtuple` (a `tuple` `Ty` plus
   `name`/`fields`; `name`/`fields` don't affect equality, so it *is*
@@ -186,7 +180,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   bodies and contracts, `==`/`!=` on records reuse the fieldwise
   `_eq_decider`. `isinstance`, `dataclasses.replace`/`fields`, and
   ordering on records are rejected.
-- Since Stage E13 `class X(int)` with a `__pa_bounds__ = (lo, hi)`
+- `class X(int)` with a `__pa_bounds__ = (lo, hi)`
   class-var registers a `bint` `Ty` (`Ty.bounded` — nominal like a
   record: `(kind, name, module, args, bounds)`; missing/malformed
   bounds register the rejection message). Values are `ℤ`-sorted — the
@@ -202,7 +196,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   is only re-verified at boundaries, never tracked through arithmetic.
   `bint` params count as `decreases=` auto-measures; `dict`/`set`
   wrappers are deferred (no assoc-list encoding).
-- Since Stage E8 the unit of checking is a **package**: `check`/`emit`
+- The unit of checking is a **package**: `check`/`emit`
   take files or a directory; every `*.py` under the single checked root
   (a dir arg is the root; file args contribute their parent — all roots
   must agree) is a module named by its relative path (`sub/x.py` →
@@ -230,9 +224,8 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `≡` and works on every ty. Contracts get `v.t[j]`, tuple literals,
   `x is None`, and `pa.is_some`/`pa.is_none`/`pa.some`/`pa.none`.
 - Proofs default to the cascade `first_of (omega (linear[, division],
-  …), grind (linear[, division], …))` — hand-fillable via `?` holes
-  since the Stage-1 manual-proofs overlay. Since Stage E3 the rule-set
-  is extensible: `@pa.spec` emits `abbrev pub` propositions callable
+  …), grind (linear[, division], …))` — hand-fillable via `?` holes.
+  The rule-set is extensible: `@pa.spec` emits `abbrev pub` propositions callable
   from contracts (`specref` IR node); `@pa.lemma` additionally proves
   its statement (`<name>_proof` decl, or `proof="file.antt#decl"` for an
   external decl) and registers it as an always-on tactic entry in every
@@ -240,7 +233,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   replaces a spec proof's `first_of` argument list verbatim (not
   supported on recursive functions). See `docs/subset.md` §1 and
   `examples/spec_library.py`.
-- Since Stage E6 a nonlinear channel sits next to the cascade: a
+- A nonlinear channel sits next to the cascade: a
   `×`-conjunct whose int terms multiply or power two non-constant
   subterms (`_has_nonlinear_int` — `x*2` stays linear, descent stops
   at `reify`-opaque nodes like `ite`/`oget`/`len`) is proved by the
@@ -330,7 +323,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   (imports deferred until a tactic list is actually emitted — trivial
   `tt` goals stay import-free). Recomputed vars use
   `cond (len xs ≡ 0) v_pre e[elem ↦ get_or …, acc ↦ penult]`.
-  Since Stage E9 each shadow also gets induction scaffolding
+  Each shadow also gets induction scaffolding
   (`shadow_aux_names`): a proved `E_j_fold` foldr characterization and
   a proved conditional `E_j_nonneg` (`(∀x. 𝟘 ≤ d) → 𝟘 ≤ E ys c…`,
   int accs) / `E_j_length` (`(∀x. len d ≡ 𝟙) → len (E ys c…) ≡ len
@@ -340,7 +333,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `@pa.lemma` proof — or `ap length en1, <L>_e1_length xs (λ x.
   refl)` for `len result ≡ len xs`); the cascade never references the
   shadow aux decls on its own.
-- `@pa.lemma` with a `list` param (E9) emits `name_proof` clause-style
+- `@pa.lemma` with a `list` param emits `name_proof` clause-style
   on the first list param (`[]`/`(x ∷ rest)` — the IH `name_proof
   rest …` joins the step's tactic entries); `forall`-bodied lemmas get
   the clauses but no IH entry (grind instantiates the ∀-typed IH

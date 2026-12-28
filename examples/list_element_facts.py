@@ -1,9 +1,9 @@
-"""Stage E9 — list element facts: shadow induction scaffolding + list lemmas.
+"""List element facts: shadow induction scaffolding + list lemmas.
 
 A `for x in xs` loop whose accumulator's delta depends on the element
 (`s += x * x`, `out += [x * x]`) generates an opaque *shadow* spec-function
 `E_j` — `E_j (x ∷ rest) = d + E_j rest` — that the caller's spec only sees
-as `a + E xs`.  E9 emits, next to every `E_j`, its induction scaffolding:
+as `a + E xs`.  The backend emits, next to every `E_j`, its induction scaffolding:
 
 - `<L>_eJ_fold` — the proved fold characterization
   `E ys c… ≡ foldr (λ x a. d ⊕ a) e₀ ys`;
