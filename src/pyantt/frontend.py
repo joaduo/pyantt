@@ -40,6 +40,14 @@ from .ir import (
     SpecDecl,
     Ty,
 )
+from .warnings import (
+    Warn,
+    Warnings,
+    helper_exprs,
+    param_facts,
+    silent,
+    warn_deltas,
+)
 
 
 @dataclasses.dataclass
@@ -64,10 +72,12 @@ class _Package:
     already on `stack` is a circular import, which is rejected (Python
     allows it; PyAnTT's signatures-first pipeline doesn't)."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, warnings: Warnings | None = None):
         self.index = ModuleIndex(root)
         self.units: dict[str, _Unit] = {}
         self.stack: list[str] = []
+        # semantic-delta warnings collected while lowering (§3.3)
+        self.warnings = warnings if warnings is not None else Warnings()
 
     def load(self, name: str) -> _Unit:
         unit = self.units.get(name)
@@ -149,10 +159,15 @@ class _Package:
         return "unknown", None
 
 
-def parse_package(root: str | Path, entries: Iterable[Path]) -> list[Function | SpecDecl]:
+def parse_package(
+    root: str | Path,
+    entries: Iterable[Path],
+    warnings: Warnings | None = None,
+) -> list[Function | SpecDecl]:
     """Parse `entries` — files inside the package rooted at `root` —
-    plus every module they import, in dependency order."""
-    pkg = _Package(Path(root).resolve())
+    plus every module they import, in dependency order. `warnings`, when
+    given, collects semantic-delta warnings (docs/subset.md §3.3)."""
+    pkg = _Package(Path(root).resolve(), warnings)
     for p in entries:
         p = Path(p).resolve()
         try:
@@ -174,12 +189,14 @@ def parse_package(root: str | Path, entries: Iterable[Path]) -> list[Function | 
     return decls
 
 
-def parse_file(path: str | Path) -> list[Function | SpecDecl]:
+def parse_file(
+    path: str | Path, warnings: Warnings | None = None
+) -> list[Function | SpecDecl]:
     """Parse one Python file and return its contract-annotated functions
     and `@pa.spec`/`@pa.lemma` declarations — plus every in-package
     module its imports reach."""
     path = Path(path)
-    return parse_package(path.parent, [path])
+    return parse_package(path.parent, [path], warnings)
 
 
 def _build_unit(
@@ -187,10 +204,11 @@ def _build_unit(
 ) -> _Unit:
     """The old `parse_file` body: signatures first, decls in source
     order — against `bindings`/`pkg` instead of a bare file."""
+    warn = pkg.warnings.warner(path)
     module_aliases, contract_names, spec_names, lemma_names, tactics_names = _pyantt_names(tree)
     # Record classes (`NamedTuple` / `@dataclass(frozen=True)`): usable
     # names map to `Ty`s, unusable ones to rejection messages.
-    records = _record_types(tree, name, bindings, pkg)
+    records = _record_types(tree, name, bindings, pkg, warn)
     defs: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -245,7 +263,9 @@ def _build_unit(
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if _contract_decorator(node, module_aliases, contract_names) is not None:
-            unit.sigs[node.name] = _extract_signature(node, records, bindings, pkg)
+            unit.sigs[node.name] = _extract_signature(
+                node, records, bindings, pkg, warn
+            )
 
     # Spec signature pass: emitted name -> params, so `name(args)` calls
     # in contracts/specs resolve regardless of definition order.
@@ -262,7 +282,9 @@ def _build_unit(
                 f"duplicate @pa.spec/@pa.lemma name `{emitted}`",
                 Loc.from_node(node),
             )
-        unit.spec_sigs[emitted] = _spec_signature(node, kind, records, bindings, pkg)
+        unit.spec_sigs[emitted] = _spec_signature(
+            node, kind, records, bindings, pkg, warn
+        )
 
     # Ordered pass over module level: `v = pa.var` aliases accumulate and
     # must precede the functions that use them.
@@ -284,7 +306,7 @@ def _build_unit(
             unit.decls.append(
                 _extract_function(
                     node, deco, module_aliases, frozenset(var_aliases),
-                    tactics_names, unit, pkg,
+                    tactics_names, unit, pkg, warn,
                 )
             )
             continue
@@ -294,7 +316,7 @@ def _build_unit(
             unit.decls.append(
                 _extract_spec_decl(
                     node, kind, sdeco, module_aliases,
-                    frozenset(var_aliases), unit, pkg,
+                    frozenset(var_aliases), unit, pkg, warn,
                 )
             )
     return unit
@@ -305,6 +327,7 @@ def _extract_signature(
     records: "dict[str, Ty | str]",
     bindings: dict[str, Import],
     pkg: _Package,
+    warn: Warn | None = None,
 ) -> Signature:
     """Name + parameter/return types only — no contracts, no body."""
     loc = Loc.from_node(node)
@@ -314,14 +337,14 @@ def _extract_signature(
             arg.arg,
             annotation_ty(
                 arg.annotation, f"parameter `{arg.arg}`",
-                Loc.from_node(arg), records, bindings, pkg,
+                Loc.from_node(arg), records, bindings, pkg, warn,
             ),
             Loc.from_node(arg),
         )
         for arg in positional
     )
     return_ty = annotation_ty(
-        node.returns, f"return type of `{node.name}`", loc, records, bindings, pkg
+        node.returns, f"return type of `{node.name}`", loc, records, bindings, pkg, warn
     )
     return Signature(params, return_ty)
 
@@ -592,6 +615,7 @@ def _collect_fields(
     bindings: dict[str, Import],
     pkg: _Package,
     module_name: str,
+    warn: Warn | None = None,
 ) -> "Ty | str":
     """`name: T` field annotations of a record class -> its `Ty`, or a
     rejection message when the class shape is out of scope (field
@@ -619,7 +643,7 @@ def _collect_fields(
             tys.append(
                 annotation_ty(
                     ann, f"field `{node.name}.{fname}`",
-                    Loc.from_node(ann), records, bindings, pkg,
+                    Loc.from_node(ann), records, bindings, pkg, warn,
                 )
             )
             fields.append(fname)
@@ -651,6 +675,7 @@ def _record_types(
     module_name: str,
     bindings: dict[str, Import],
     pkg: _Package,
+    warn: Warn | None = None,
 ) -> "dict[str, Ty | str]":
     """Module-level type classes -> their `Ty`s (or rejection messages).
 
@@ -692,7 +717,7 @@ def _record_types(
                 )
             else:
                 out[node.name] = _collect_fields(
-                    node, "NamedTuple", out, bindings, pkg, module_name
+                    node, "NamedTuple", out, bindings, pkg, module_name, warn
                 )
             continue
         # a @dataclass-decorated class
@@ -733,7 +758,7 @@ def _record_types(
             )
         else:
             out[node.name] = _collect_fields(
-                node, "dataclass", out, bindings, pkg, module_name
+                node, "dataclass", out, bindings, pkg, module_name, warn
             )
     return out
 
@@ -862,6 +887,7 @@ def _spec_signature(
     records: "dict[str, Ty | str]",
     bindings: dict[str, Import],
     pkg: _Package,
+    warn: Warn | None = None,
 ) -> tuple[Param, ...]:
     """Parameter list of a spec/lemma — signature only, no body."""
     positional = list(node.args.posonlyargs) + list(node.args.args)
@@ -870,7 +896,7 @@ def _spec_signature(
             arg.arg,
             annotation_ty(
                 arg.annotation, f"parameter `{arg.arg}`",
-                Loc.from_node(arg), records, bindings, pkg,
+                Loc.from_node(arg), records, bindings, pkg, warn,
             ),
             Loc.from_node(arg),
         )
@@ -886,6 +912,7 @@ def _extract_spec_decl(
     var_aliases: frozenset[str],
     unit: _Unit,
     pkg: _Package,
+    warn: Warn | None = None,
 ) -> SpecDecl:
     """`@pa.spec`/`@pa.lemma` -> a SpecDecl: `return <prop>` parsed with
     the contract grammar."""
@@ -919,7 +946,7 @@ def _extract_spec_decl(
             )
         ty = annotation_ty(
             arg.annotation, f"parameter `{arg.arg}`",
-            Loc.from_node(arg), unit.records, unit.bindings, pkg,
+            Loc.from_node(arg), unit.records, unit.bindings, pkg, warn,
         )
         params[arg.arg] = ty
         param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
@@ -954,6 +981,8 @@ def _extract_spec_decl(
         records=unit.records, module=unit.name, pkg=pkg,
     )
     body_ir = translate_contract(stmts[0].value, ctx)
+    if warn is not None:
+        warn_deltas(body_ir, {}, warn)
 
     proof_ref: AnttRef | None = None
     if proof_str is not None:
@@ -1060,6 +1089,7 @@ def _extract_function(
     tactics_names: frozenset[str],
     unit: _Unit,
     pkg: _Package,
+    warn: Warn | None = None,
 ) -> Function:
     loc = Loc.from_node(node)
     if isinstance(node, ast.AsyncFunctionDef):
@@ -1089,14 +1119,14 @@ def _extract_function(
             )
         ty = annotation_ty(
             arg.annotation, f"parameter `{arg.arg}`",
-            Loc.from_node(arg), unit.records, unit.bindings, pkg,
+            Loc.from_node(arg), unit.records, unit.bindings, pkg, warn,
         )
         params[arg.arg] = ty
         param_list.append(Param(arg.arg, ty, Loc.from_node(arg)))
 
     return_ty = annotation_ty(
         node.returns, f"return type of `{node.name}`",
-        loc, unit.records, unit.bindings, pkg,
+        loc, unit.records, unit.bindings, pkg, warn,
     )
 
     requires_asts, ensures_asts, decreases_ast, tactics, invariant_items, measure_ast = (
@@ -1176,6 +1206,7 @@ def _extract_function(
         module=unit.name,
         defs=unit.defs,
         pkg=pkg,
+        warn=warn,
     )
     body = body_compiler.compile(node.body)
     if body_compiler.while_index < len(while_specs):
@@ -1242,6 +1273,30 @@ def _extract_function(
             "generated induction hypotheses must stay in the tactic list",
             loc,
         )
+
+    # Semantic-delta warnings (docs/subset.md §3.3): flag `//`/`%`,
+    # total float/Fraction `/` and clamped contract indexing where the
+    # divergent corner is exercised — suppressed when the `requires`
+    # sign facts (or a `bint` bound) prove the divisor positive/nonzero
+    # resp. the index nonnegative. Value-level trees walk with
+    # `index=False` — only contract positions may subscript.
+    if warn is not None:
+        facts = param_facts(requires_ir)
+        for t in (*requires_ir, *ensures_ir):
+            warn_deltas(t, facts, warn)
+        if decreases_ir is not None:
+            warn_deltas(decreases_ir, facts, warn, index=False)
+        warn_deltas(body, facts, warn, index=False)
+        for cond, path in body_compiler.asserts:
+            warn_deltas(cond, facts, warn, index=False)
+            for test, _ in path:
+                warn_deltas(test, facts, warn, index=False)
+        for h in body_compiler.loop_helpers:
+            for t in helper_exprs(h):
+                warn_deltas(
+                    t, facts, warn,
+                    index=t.sort is Sort.PROP,  # while invariants are contract-level
+                )
     return Function(
         name=node.name,
         params=tuple(param_list),

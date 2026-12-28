@@ -2596,3 +2596,75 @@ def pair(x: U8) -> tuple[U8, int]:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 0, result.stdout + result.stderr
+
+# Stage E14: semantic-delta warnings (docs/subset.md §3.3)
+# ---------------------------------------------------------------------------
+
+_DIV_SRC = """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int) -> int:
+    return x // y
+"""
+
+
+def test_check_collects_delta_warnings(tmp_path):
+    src = _src(tmp_path, _DIV_SRC)
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+    deltas = [w.delta for w in result.warnings]
+    assert "int-division" in deltas
+
+
+def test_check_clean_source_no_warnings(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
+def increment(x: int) -> int:
+    return x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.warnings == []
+
+
+def test_cli_check_prints_warnings(tmp_path):
+    from typer.testing import CliRunner
+
+    from pyantt.cli import app
+
+    src = _src(tmp_path, _DIV_SRC)
+    result = CliRunner().invoke(app, ["check", str(src)])
+    assert result.exit_code == 0, result.output
+    assert f"warning: {src}:" in result.stderr
+    assert "Euclidean" in result.stderr
+
+
+def test_cli_check_clean_no_warnings(tmp_path):
+    from typer.testing import CliRunner
+
+    from pyantt.cli import app
+
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
+def increment(x: int) -> int:
+    return x + 1
+""")
+    result = CliRunner().invoke(app, ["check", str(src)])
+    assert result.exit_code == 0, result.output
+    assert "warning:" not in result.stderr
+
+
+def test_cli_warnings_as_errors(tmp_path):
+    from typer.testing import CliRunner
+
+    from pyantt.cli import app
+
+    src = _src(tmp_path, _DIV_SRC)
+    result = CliRunner().invoke(app, ["check", str(src), "--warnings-as-errors"])
+    assert result.exit_code == 1
+    assert "semantic-delta" in result.stderr

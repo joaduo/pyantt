@@ -67,10 +67,16 @@ def _antt_args(
     return args
 
 
-def _report(result: VerifyResult, project_mode: bool) -> None:
+def _report(
+    result: VerifyResult,
+    project_mode: bool,
+    warnings_as_errors: bool = False,
+) -> None:
     if result.project_dir is not None:
         label = "AnTT project" if project_mode else "generated AnTT project"
         typer.echo(f"{label}: {result.project_dir}", err=True)
+    for w in sorted(result.warnings, key=lambda w: (w.file, w.loc.line if w.loc else 0)):
+        typer.echo(w.format(), err=True)
     if result.stdout:
         typer.echo(result.stdout)
     if result.stderr:
@@ -79,6 +85,13 @@ def _report(result: VerifyResult, project_mode: bool) -> None:
         typer.echo("no contract-annotated functions found")
         raise typer.Exit(code=0)
     if result.returncode == 0:
+        if warnings_as_errors and result.warnings:
+            typer.echo(
+                f"verification failed: {len(result.warnings)} semantic-delta "
+                "warning(s) (--warnings-as-errors)",
+                err=True,
+            )
+            raise typer.Exit(code=1)
         typer.echo("check passed" if project_mode else f"verified {len(result.functions)} function(s)")
         raise typer.Exit(code=0)
     typer.echo(f"verification failed (antt exit {result.returncode})", err=True)
@@ -126,6 +139,11 @@ def check(
     jobs: int | None = typer.Option(
         None, "-j", "--jobs", help="Forward -j N (parallel checking) to antt check"
     ),
+    warnings_as_errors: bool = typer.Option(
+        False,
+        "--warnings-as-errors",
+        help="Fail (exit 1) when semantic-delta warnings were collected",
+    ),
 ) -> None:
     """Parse, translate and check contracts with AnTT."""
     antt_args = _antt_args(allow_holes, goals, step_limit, jobs)
@@ -142,7 +160,7 @@ def check(
             )
         except PyanttError as e:
             _fail(str(e))
-        _report(result, project_mode=True)
+        _report(result, project_mode=True, warnings_as_errors=warnings_as_errors)
         return
 
     if not files:
@@ -160,7 +178,7 @@ def check(
         )
     except PyanttError as e:
         _fail(str(e))
-    _report(result, project_mode=False)
+    _report(result, project_mode=False, warnings_as_errors=warnings_as_errors)
 
 
 @app.command()
@@ -180,13 +198,17 @@ def emit(
     pyfiles = _report_errors(files)
     try:
         from .verify import collect_functions
+        from .warnings import Warnings
 
-        functions = collect_functions(pyfiles)
+        warnings = Warnings()
+        functions = collect_functions(pyfiles, warnings=warnings)
         home = resolve_antt_home(antt_home)
         project = emit_project(functions, output, home, holes=holes)
     except PyanttError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(code=2)
+    for w in sorted(warnings.items, key=lambda w: (w.file, w.loc.line if w.loc else 0)):
+        typer.echo(w.format(), err=True)
     typer.echo(f"wrote AnTT project to {project}")
     if functions:
         typer.echo(f"{len(functions)} function(s); run `antt check {project}` to verify")

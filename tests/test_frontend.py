@@ -6393,3 +6393,271 @@ def f(x: U8 | None) -> U8 | None:
     antt = files["src/example.antt"]
     assert "Option ℤ → Option ℤ" in antt
     assert "(x ≡ none) ⊎ (𝟘 ≤ get_or (x) (𝟘))" in antt
+
+# Stage E14: semantic-delta warnings (docs/subset.md §3.3)
+# ---------------------------------------------------------------------------
+
+def _warned(tmp_path, source: str, name: str = "example.py"):
+    """parse_file + collect semantic-delta warnings."""
+    from pyantt.warnings import Warnings
+
+    w = Warnings()
+    parse_file(write(tmp_path, source, name), warnings=w)
+    return w.items
+
+
+def _deltas(items) -> list[str]:
+    return [w.delta for w in items]
+
+
+def test_warn_int_floordiv_mod(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int) -> int:
+    return x // y - x % y
+""")
+    assert _deltas(items) == ["int-division", "int-division"]
+    assert all("Euclidean" in w.message for w in items)
+    assert all("§3.3" in w.message for w in items)
+
+
+def test_warn_int_div_in_contract(tmp_path):
+    """`//` inside a contract clause warns the same as in a body."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x // pa.var.y)
+def f(x: int, y: int) -> int:
+    return x
+""")
+    assert _deltas(items) == ["int-division"]
+
+
+def test_warn_int_div_suppressed_by_requires(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.y > 0, ensures=True)
+def f(x: int, y: int) -> int:
+    return x // y
+
+@pa.contract(requires=0 < pa.var.y, ensures=True)
+def g(x: int, y: int) -> int:
+    return x % y
+
+@pa.contract(requires=pa.var.y >= 1, ensures=True)
+def h(x: int, y: int) -> int:
+    return x // y
+""")
+    assert items == []
+
+
+def test_warn_int_div_literal_divisors(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return x // 3 + x % 5 - x // -2
+""")
+    # only `x // -2` exercises the divergence
+    assert _deltas(items) == ["int-division"]
+
+
+def test_warn_int_div_nonzero_is_not_enough(tmp_path):
+    """`y != 0` does not silence `//` — a negative divisor still diverges."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.y != 0, ensures=True)
+def f(x: int, y: int) -> int:
+    return x // y
+""")
+    assert _deltas(items) == ["int-division"]
+
+
+def test_warn_rat_division(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+from fractions import Fraction
+
+@pa.contract(ensures=True)
+def f(x: Fraction, y: Fraction) -> Fraction:
+    return x / y
+
+@pa.contract(requires=pa.var.y != 0, ensures=True)
+def g(x: Fraction, y: Fraction) -> Fraction:
+    return x / y
+
+@pa.contract(ensures=True)
+def h(x: int, d: int) -> Fraction:
+    return Fraction(x, d) + Fraction(1, 3) - x ** 0
+""")
+    # `x / y` in f and the computed `Fraction(x, d)` denominator; the
+    # guarded `g` and the literal `Fraction(1, 3)` stay quiet
+    assert _deltas(items) == ["rat-division", "rat-division"]
+
+
+def test_warn_rat_negative_power(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+from fractions import Fraction
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    return x ** -1
+
+@pa.contract(requires=pa.var.x != 0, ensures=True)
+def g(x: Fraction) -> Fraction:
+    return x ** -2
+""")
+    assert _deltas(items) == ["rat-division"]
+
+
+def test_warn_float_division(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: float, y: float) -> float:
+    return x / y
+
+@pa.contract(requires=pa.var.y != 0.0, ensures=True)
+def g(x: float, y: float) -> float:
+    return x / y
+
+@pa.contract(ensures=True)
+def h(x: float) -> float:
+    return x / 2.0
+""")
+    assert _deltas(items) == ["float-division"]
+
+
+def test_warn_float_eq_is_faithful(tmp_path):
+    """`==` on floats is IEEE `eq` — same as Python; no warning."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: float, y: float) -> bool:
+    return x == y
+
+@pa.contract(ensures=pa.var.x == pa.var.y)
+def g(x: float, y: float) -> float:
+    return x
+""")
+    assert items == []
+
+
+def test_warn_raise_lowers_to_none(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int | None:
+    if x < 0:
+        raise ValueError("negative")
+    return x
+""")
+    assert _deltas(items) == ["raise-none"]
+    assert "exception value" in items[0].message
+
+
+def test_warn_str_bytes_annotations(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(data: bytes) -> bytes:
+    return data
+
+@pa.contract(ensures=True)
+def g(s: str, xs: list[str]) -> int:
+    return 0
+""")
+    assert _deltas(items) == ["bytes", "bytes", "str", "str"]
+
+
+def test_warn_bint_annotation(tmp_path):
+    items = _warned(tmp_path, _BINT_SRC + """
+@pa.contract(ensures=True)
+def f(x: U8) -> int:
+    return x
+""")
+    assert _deltas(items) == ["bint"]
+
+
+def test_warn_bint_divisor_suppresses(tmp_path):
+    """`x // y` with `y: Pos` — the generated `1 ≤ y` requires silences it."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+class Pos(int):
+    __pa_bounds__ = (1, 100)
+
+@pa.contract(ensures=True)
+def f(x: int, y: Pos) -> int:
+    return x // y
+""")
+    assert _deltas(items) == ["bint"]  # the annotation warning only
+
+
+def test_warn_contract_index(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.xs[pa.var.i] == pa.var.xs[0])
+def f(xs: list[int], i: int) -> bool:
+    return True
+
+@pa.contract(requires=pa.var.i >= 0, ensures=pa.var.xs[pa.var.i] == 0)
+def g(xs: list[int], i: int) -> bool:
+    return True
+
+@pa.contract(ensures=pa.all(pa.var.xs[i] >= 0 for i in pa.range(0, pa.len(pa.var.xs))))
+def h(xs: list[int]) -> bool:
+    return True
+""")
+    # `v.xs[v.i]` warns in f (i may be negative → clamps to xs[0]);
+    # `xs[0]` is a safe literal, `i >= 0` guards g, the pa.range binder
+    # guards h.
+    assert _deltas(items) == ["index"]
+
+
+def test_no_warnings_clean_file(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
+def increment(x: int) -> int:
+    return x + 1
+""")
+    assert items == []
+
+
+def test_warn_dedup_same_line(tmp_path):
+    """Distinct sites of the same delta each warn — but the signature
+    and decl passes resolving the same annotation emit it once."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int) -> int:
+    return x // y - x // y
+""")
+    assert _deltas(items) == ["int-division", "int-division"]
+
+
+def test_warning_format(tmp_path):
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int) -> int:
+    return x // y
+""")
+    w = items[0]
+    assert w.format().startswith(f"warning: {w.file}:{w.loc.line}: ")
+    assert w.file.endswith("example.py")

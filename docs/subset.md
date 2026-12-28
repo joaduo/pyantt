@@ -754,6 +754,24 @@ Concrete failures this produces:
 
 ### 3.3 Semantic mismatches — proved, but not quite Python
 
+Since Stage E14, `pyantt check` (and `emit`) prints a
+`warning: <file>:<line>: <message>` to stderr for each construct whose
+verified semantics diverge from Python's *and whose divergent corner is
+exercised* — a `//` with a possibly non-positive divisor, a total `x/0`,
+a `raise` lowered to `none`, a `bytes`/`str`/bounded-int annotation, a
+possibly-negative contract index. Warnings never fail the check (the
+exit code is unchanged); `--warnings-as-errors` turns them into exit 1.
+The suppression rule is uniform: a warning disappears when the dangerous
+operand is *provably* safe — a literal, a `bint` lower bound ≥ 1, or a
+`requires` sign fact like `pa.var.d > 0` / `pa.var.d != 0` (exactly the
+guards this section recommends). Rejected constructs (`Fraction`/`float`
+mixing, `xs[i]` in bodies, …) need no warning — they already fail at
+parse with a named reason — and `assert` fails *verification* rather
+than warning: a proved `assert` is a theorem, strictly stronger than
+Python's runtime check. `==` on floats is IEEE `eq` in bodies and
+contracts alike — faithfully `nan != nan`, like Python — so it does not
+warn either.
+
 - `//` and `%` compile to AnTT's **Euclidean** division
   (`a = b·(a/b) + a%b` with `0 ≤ a%b < |b|`). For a *positive* divisor
   this coincides with Python's floor semantics; for a **negative**

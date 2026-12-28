@@ -38,6 +38,12 @@ src/pyantt/
                 rejects everything the invariant synthesis cannot state
   ir.py         Expr/Sort/Ty/Param/Signature/Function/LoopHelper/
                 ListLoopHelper dataclasses
+  warnings.py   semantic-delta warnings (docs/subset.md §3.3):
+                `Warnings` sink + `warn_deltas` IR post-pass flagging
+                exercised `//`/`%`, total `/`, `raise → none`,
+                `str`/`bytes`/`bint` annotations, clamped `xs[i]` —
+                suppressed by literals, `bint` bounds, `requires` sign
+                facts (`param_facts`)
   backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)
   verify.py     orchestration: resolve antt, emit project, run `antt check`
   cli.py        typer CLI: check / emit / show

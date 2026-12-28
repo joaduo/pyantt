@@ -13,6 +13,7 @@ from . import backend
 from .errors import PyanttError
 from .frontend import parse_package
 from .ir import Function, SpecDecl
+from .warnings import DeltaWarning, Warnings
 
 
 def _bundled_dir() -> Path:
@@ -84,15 +85,19 @@ class VerifyResult:
     stdout: str = ""
     stderr: str = ""
     kept: bool = False
+    warnings: list[DeltaWarning] = field(default_factory=list)
 
 
-def collect_functions(paths: list[str | Path]) -> list[Function | SpecDecl]:
+def collect_functions(
+    paths: list[str | Path], warnings: Warnings | None = None
+) -> list[Function | SpecDecl]:
     """Parse `paths` — files and/or directories — as one checked package.
 
     A directory argument is the package root (all `*.py` under it);
     a file argument contributes its parent as the root. Every argument
     must agree on one root — files from different directories cannot be
-    checked together.
+    checked together. `warnings`, when given, collects semantic-delta
+    warnings found while lowering (docs/subset.md §3.3).
     """
     files: list[Path] = []
     roots: list[Path] = []
@@ -115,7 +120,7 @@ def collect_functions(paths: list[str | Path]) -> list[Function | SpecDecl]:
             )
     seen: set[Path] = set()
     files = [f for f in files if not (f.resolve() in seen or seen.add(f.resolve()))]
-    return parse_package(root, files)
+    return parse_package(root, files, warnings)
 
 
 def emit_project(
@@ -158,8 +163,9 @@ def verify(
     `antt_args` are extra flags forwarded verbatim to `antt check`
     (e.g. `--allow-holes`, `--goals`, `--step-limit N`, `-j N`).
     """
-    functions = collect_functions(paths)
-    result = VerifyResult(functions=functions)
+    warnings = Warnings()
+    functions = collect_functions(paths, warnings=warnings)
+    result = VerifyResult(functions=functions, warnings=warnings.items)
     if not functions:
         return result
 

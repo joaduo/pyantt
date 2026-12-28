@@ -39,6 +39,7 @@ from .ir import (
     promote_int_literal,
     tys_compatible,
 )
+from .warnings import Warn, warn_annotation_ty
 
 INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
 FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
@@ -80,8 +81,31 @@ def annotation_ty(
     records: "dict[str, Ty | str] | None" = None,
     imports: "dict[str, Import] | None" = None,
     pkg=None,
+    warn: "Warn | None" = None,
 ) -> Ty:
     """Parse a parameter/return/variable annotation into a `Ty`.
+
+    `warn` (when given) collects a semantic-delta warning for each
+    `str`/`bytes`/`bint` annotation element — the type models that
+    diverge from Python (docs/subset.md §3.3).
+    """
+    ty = _annotation_ty(node, what, loc, records, imports, pkg, warn)
+    if warn is not None:
+        warn_annotation_ty(ty, loc, warn)
+    return ty
+
+
+def _annotation_ty(
+    node: ast.expr | None,
+    what: str,
+    loc: Loc,
+    records: "dict[str, Ty | str] | None" = None,
+    imports: "dict[str, Import] | None" = None,
+    pkg=None,
+    warn: "Warn | None" = None,
+) -> Ty:
+    """The `annotation_ty` body — recursive calls re-enter the public
+    wrapper so nested annotation elements warn too.
 
     Scalar names, `tuple[T1, T2, …]` (arity ≥ 2), `list[T]`, `Optional[T]`,
     `T | None` and user record classes are supported; `None`, bare unions
@@ -180,7 +204,7 @@ def annotation_ty(
             if len(list_elts) != 1:
                 raise PyanttError("`list` takes exactly one type argument", loc)
             return Ty.list(
-                annotation_ty(list_elts[0], what, loc, records, imports, pkg)
+                annotation_ty(list_elts[0], what, loc, records, imports, pkg, warn)
             )
         if not isinstance(base, ast.Name) or base.id not in ("tuple", "Optional", "Tuple"):
             raise PyanttError(
@@ -194,19 +218,19 @@ def annotation_ty(
             if len(elts) != 1:
                 raise PyanttError("`Optional` takes exactly one type argument", loc)
             return Ty.option(
-                annotation_ty(elts[0], what, loc, records, imports, pkg)
+                annotation_ty(elts[0], what, loc, records, imports, pkg, warn)
             )
         if len(elts) < 2:
             raise PyanttError("1-tuples are not supported — `tuple` needs at least 2 elements", loc)
         return Ty.tuple(
-            *(annotation_ty(e, what, loc, records, imports, pkg) for e in elts)
+            *(annotation_ty(e, what, loc, records, imports, pkg, warn) for e in elts)
         )
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         parts = _union_parts(node)
         non_none = [p for p in parts if not is_none_literal(p)]
         if len(parts) - len(non_none) == 1 and len(non_none) == 1:
             return Ty.option(
-                annotation_ty(non_none[0], what, loc, records, imports, pkg)
+                annotation_ty(non_none[0], what, loc, records, imports, pkg, warn)
             )
         raise PyanttError(
             "unions other than `T | None` are not supported (only `Optional[T]`)",

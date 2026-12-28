@@ -78,6 +78,7 @@ from .ir import (
     ty_of_sort,
 )
 from .loops import analyze_for, analyze_list_for, append_call
+from .warnings import RAISE_NONE_MSG, Warn, silent
 
 INT_BINOPS = {
     ast.Add: "+",
@@ -127,6 +128,7 @@ class BodyCompiler:
         module: str = "",
         defs: set[str] | None = None,
         pkg=None,
+        warn: Warn | None = None,
     ) -> None:
         self.return_ty = return_ty
         self.params = params
@@ -144,6 +146,8 @@ class BodyCompiler:
         # uncontracted def gets a better message than "unknown function")
         self.defs = defs if defs is not None else set()
         self.pkg = pkg
+        # semantic-delta warnings collected during lowering (§3.3)
+        self.warn: Warn = warn if warn is not None else silent
         # `while` annotations in source order: (label, invariant AST,
         # measure AST|None) — one entry consumed per `while` statement.
         self.while_specs = list(while_specs or ())
@@ -309,6 +313,7 @@ class BodyCompiler:
             self.records,
             self.imports,
             self.pkg,
+            warn=self.warn,
         )
         term = self._value_in(
             stmt.value, env, declared,
@@ -447,6 +452,7 @@ class BodyCompiler:
                 "other functions cannot raise",
                 loc,
             )
+        self.warn(loc, "raise-none", RAISE_NONE_MSG)
         return _Seq(env, Expr.none(self.return_ty, loc=loc), True)
 
     def _if(
