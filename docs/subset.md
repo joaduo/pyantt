@@ -249,9 +249,9 @@ Everything else is rejected at the `for` with a named reason:
 updates, `i`-dependent increments (`s += i` — the closed form is
 quadratic), coupled accumulators (`s += y` where `y` is loop-carried),
 geometric updates (`x *= k`), tuple/subscript targets, non-literal or
-non-positive steps, and any bound that isn't `int`. `while` is not
-supported (it needs invariant syntax — Stage 1 manual proofs or a later
-roadmap stage).
+non-positive steps, and any bound that isn't `int`. `while` loops need
+explicit user annotations — an invariant and a termination measure on
+`@pa.contract` (next sections).
 
 Semantic deltas vs Python:
 
@@ -311,6 +311,57 @@ Semantic deltas vs Python:
 - `bool` elements and nested `list[list[…]]`/`tuple`/`Optional`
   elements follow the same type rules as their scalar versions.
 
+### `while cond:` — user invariants + a termination measure
+
+A `while` loop verifies only when the contract annotates it — the loop
+invariant and a termination measure are **yours**, not synthesized:
+
+```python
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=v.result == 0,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def countdown(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+```
+
+- `invariants={"<label>": <prop>, …}` — one entry per `while`
+  statement, matched in **source order** (labels are documentation and
+  name the emitted helper `f_<label>`). The prop is a contract
+  expression over the *pre-loop* variables — the same language as
+  `requires`, so `pa.var.result` is out of scope. A tuple/list value
+  is a conjunction of clauses (`{"l": (p, q)}` means `p ∧ q`).
+- `measure=<int expr>` — an `int`-sorted contract expression in the
+  same scope; the generated decrease decl requires
+  `I ∧ cond ⇒ 1 ≤ m ∧ m[σ] < m` where `σ` is one body pass. With
+  several `while`s use `measure={label: expr}` keyed by the same
+  labels. `measure=` without `invariants=` is an error.
+
+The encoding is native-`ℕ` fuel recursion like `f_rec`: a worker
+`W : ℕ → caps… → accs… → accs…` with `W zero … = state` and
+`W (suc k) … = cond test (W k … σ…) state`, a preservation decl
+(`I ∧ C ⇒ I[σ]`), a decrease decl, and a clause-style `W_spec`
+(`(k : ℕ) → state… → up m ≤ₙ k → I → (I × ¬C)[state ↦ W k state]`).
+Post-loop each accumulator is `W (up m₀) …` — the invariant plus
+`¬cond` at the result state are facts the function's spec proof can
+use. A `while` under an `if` produces those facts *under* the branch
+polarity, and the entry obligation `I` is discharged there too. Loop
+state = every variable bound before the loop and assigned in the body
+(sorted); read-only variables are captured constants (`caps`).
+
+v1 restrictions — rejected at compile time with a source location:
+`break`/`continue`/`return`/`else` inside or on the `while`, a nested
+`while`/`for`, `assert` or calls to contract functions inside, and a
+body assigning no pre-bound variable. Names bound only inside the loop
+are unbound after it (zero-iteration semantics). Invariants beyond the
+`omega`/`grind` cascade — nonlinear shapes like `2s ≡ i(i−1)` — fail
+at `<f>_<label>_pres` with a counterexample; the manual channel
+(`--holes` + hand-filled `?`, `@pa.lemma` facts) is the fallback.
+
 ### Calls: semantics worth knowing
 
 - A callee `requires` is proved **unconditionally** at each call site —
@@ -362,8 +413,10 @@ Caveats:
 
 ### Explicitly rejected (with a source location)
 
-`while` loops, mutual recursion (a call cycle of length ≥ 2 —
-self-recursion verifies via `decreases=`), calls to anything but a
+Unannotated `while` loops (they need `invariants=`/`measure=` — see
+above), `break`/`continue`/`return`/`else`/nesting/`assert`/contract
+calls inside a `while` body, mutual recursion (a call cycle of length
+≥ 2 — self-recursion verifies via `decreases=`), calls to anything but a
 same-module contract function or `@pa.spec`/`@pa.lemma` name —
 builtins other than `len`/`abs`/`min`/`max`, uncontracted `def`s,
 `obj.m()`, cross-module
@@ -401,8 +454,8 @@ native code. The contrast is instructive.
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
 | First-class types | `int` (`ℤ`), `bool`, `float`, `tuple[…]` (`×`), `Optional` (`Option`), `list[T]` (`List`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
-| Control flow | `if`/`elif`/`else` + `for i in range(…)` + `for x in xs` (list spine) + calls between contracted functions + self-recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
-| Termination | `for` fuel is `up (b - a)`; recursion fuel is `up <measure>` + a `f_size` obligation per call site | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
+| Control flow | `if`/`elif`/`else` + `for i in range(…)` + `for x in xs` (list spine) + `while` (user invariant + measure) + calls between contracted functions + self-recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
+| Termination | `for` fuel is `up (b - a)`; `while`/recursion fuel is `up <measure>` + decrease obligations (`f_size` per call site, `<f>_<label>_dec` per `while`) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
 | Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
 | Proofs | `first_of (omega, grind)`, else hand-edited `?` holes via `check --project` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |
 | User lemmas | Hand-filled proof terms only; no rule-set extension | First-class: `pub` lemmas join the tactic's rule set |
@@ -412,11 +465,11 @@ native code. The contrast is instructive.
 Two consequences worth stating plainly:
 
 - **PyAnTT is a strict subset of what Rattle can even express.** There
-  is no way to state "the output is a permutation of the input", "this
-  loop preserves `i ≤ len`", or a `while` variant — the IR has lists
-  and single-binder `all` quantification but no heap, no existentials,
-  and no unbounded loops (self-recursion does verify, via `decreases=`
-  measures).
+  is no way to state "the output is a permutation of the input" or "this
+  loop preserves `i ≤ len`" — the IR has lists and single-binder `all`
+  quantification but no heap and no existentials. Unbounded iteration
+  verifies only with a user measure: `while` via
+  `invariants=`/`measure=`, self-recursion via `decreases=`.
 - **Rattle's answer to a hard goal is "prove it yourself".** Rattle
   generates open goals with the facts in scope and expects the user to
   discharge them with lemmas and tactics. PyAnTT emits one fixed tactic

@@ -212,6 +212,27 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   (imports deferred until a tactic list is actually emitted — trivial
   `tt` goals stay import-free). Recomputed vars use
   `cond (len xs ≡ 0) v_pre e[elem ↦ get_or …, acc ↦ penult]`.
+- `while cond:` lowers to `WhileLoopHelper`s (also on `Function.loops`)
+  — the invariant/measure are **user-written**: `invariants={label:
+  prop}` (dict matched to `while` statements in source order; a tuple
+  value is a conjunction) and `measure=<int expr>` (or `{label: expr}`
+  for several loops), parsed by `frontend._contract_args` and consumed
+  in order by `BodyCompiler._while`. Loop state = pre-bound vars
+  assigned in the body (`accs`, sorted — `_while_assigned_names` sees
+  `if`-nested/unpacking targets) plus read-only `caps`; invariant and
+  measure translate in the pre-loop env via
+  `ContractContext(in_requires=True)` (`pa.var.result` rejected). The
+  backend emits worker `f_<label>` (`cond`-guarded `suc`/`zero` fuel
+  recursion), `_pres` (`I ∧ C ⇒ I[σ]`) and `_dec` (`I ∧ C ⇒ 1 ≤ m ∧
+  m[σ] < m`) decls, and a clause-style `_spec` (`(k : ℕ) → state… →
+  up m ≤ₙ k → I → (I × ¬C)[state ↦ W k state]`). Post-loop env entries
+  are `loopcall` nodes `(tonat m₀, *caps, *accs)` so `_collect_sites`
+  emits `rq` (entry invariant — under the `ite` path when the loop is
+  conditional), `rqm` (`up m₀ ≤ₙ up m₀`), and `en` (`_spec` applied)
+  lets. Restricted: no `break`/`continue`/`else`/`return`, nesting,
+  `assert`, or contract calls inside; ≥1 pre-bound var must be
+  assigned. Invariants beyond `omega`/`grind` (nonlinear) fail at
+  `_pres` — the manual channel is the fallback.
 - List contracts: `pa.len(xs)` → `len` node (`of_nat ∘ length`),
   `xs[i]` → `getelem` (`get_elem?`, OPTION-sorted; literal negative
   indices rejected, non-literal negatives clamp via `up`), and

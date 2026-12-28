@@ -78,7 +78,7 @@ only what stands above them); self-recursion verifies via `decreases=`
 (§4), mutual recursion stays rejected, as do cross-module/uncontracted
 calls and calls in contract expressions.
 
-## 3. Loops — 🟡 bounded `for` landed; `while`/iterables still 🅷
+## 3. Loops — ✅ `for` + `while` landed (`while` needs user invariants)
 
 ```rattle
 // Rattle: the invariant lives in proofs/Invariants.antt,
@@ -97,7 +97,8 @@ fn count_above(readings: &[u32], limit: u32) -> usize
 
 ```python
 # PyAnTT — `for x in xs` verifies today (list spine recursion);
-# `while` still rejected; `for i in range(…)` uses ℕ fuel recursion
+# `for i in range(…)` uses ℕ fuel recursion; `while` needs
+# invariants=/measure= on the contract (same fuel pattern)
 def count_above(readings: list[int], limit: int) -> int:
     count = 0
     for x in readings:
@@ -145,11 +146,23 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
   under a `length xs ≡ 0` guard. Per-element facts about `E` itself
   (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are not yet generated —
   the §7 "still open" item.
-- **`while cond:`**: still rejected — it genuinely needs an invariant +
-  measure, which loops back to §5 (manual proofs) or a later stage.
+- **`while cond:`** — ✅ landed (Stage E5) with *user-written*
+  annotations on `@pa.contract`: `invariants={"<label>": <prop>}`
+  matched to `while` statements in source order plus `measure=<int
+  expr>` (or a `{label: expr}` dict). Same fuel pattern as `f_rec`: a
+  worker `W` recursing on `suc`/`zero` fuel guarded by `cond`, a
+  preservation decl (`I ∧ C ⇒ I[σ]`), a decrease decl (`I ∧ C ⇒ 1 ≤ m
+  ∧ m' < m`), and a clause-style `W_spec` whose premise `up m ≤ₙ k`
+  instantiates the measure at entry values. Post-loop accumulators get
+  `I × ¬C` as facts. This is Rattle's `loop-*`/`loop-i-measure` shape,
+  written in the Python file rather than a proofs module. v1 cuts: no
+  `break`/`continue`/`else`/`return`, no nesting, no calls/asserts
+  inside; nonlinear invariants exceed `omega`/`grind` → manual channel.
 
-Honest assessment: bounded `for` landed much as sketched; general `while`
-is not meaningfully verifiable without the manual-proof channel anyway.
+Honest assessment: bounded `for` landed much as sketched; `while`
+arrived in the same fuel encoding but with the invariant in the surface
+contract rather than a separate proofs file — expressively close to
+Rattle's record-field invariants, minus `break` and iterator state.
 
 ## 4. Recursion — ✅ landed via `decreases=` + native-ℕ fuel
 
