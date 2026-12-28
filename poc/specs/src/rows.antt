@@ -1,0 +1,164 @@
+-- Hand-written spec library for ../chunks_rows.py — the `number_rows`
+-- loop invariant plus the facts the generated cascade can't invent,
+-- referenced through `pa.antt(...)` and `@pa.lemma(proof=...)`.
+--
+-- `rows_invE` is the pointwise field of the invariant.  It is
+-- `unfoldable pub`, but no contract position ever references it — so
+-- the generated `unfolding` lines never name it, and it stays an
+-- *opaque atom* to `omega`/`grind`.  That is the whole trick: a
+-- ∀-shaped conjunct in any position the cascade reads makes `grind`
+-- instantiate it (or `elements`/`lengths`) unboundedly and burn its
+-- instance limit.  `rows_inv` wraps the readable half of the state;
+-- every `rows_invE`-headed obligation is closed by a registered lemma
+-- whose statement is a literal Π-chain the cascade can unify on.
+from Prim.Native.Nat use ◌≤◌ as ◌≤ₙ◌
+from native.Decide use dec_lt as dec_ltₙ
+from native.Int use linear, of_nat, of_nat-up, of_nat-≤, up, up-of_nat, ℤ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, 𝟘, 𝟙
+from native.List use get_or-append, get_or-append_right, get_or as lget_or, length, lengths
+from native.Nat use le_antisymm, sub-eq-zero_of_le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- `∀ j < i. out[j] ≡ j/w` — a nominal record: opaque to the
+-- tactics unless a spec's `unfolding` line names it — and no contract
+-- position references it, so it stays an *atom* to the cascade.
+unfoldable pub rows_invE : ℤ → List ℤ → ℤ → Type 0
+rows_invE i out w =
+    (j : ℤ) → (𝟘 ≤ j) → (j < i) → (lget_or out (up j) 𝟘 ≡ j / w)
+
+-- Loop state (i, out) over parameters (pixels, w):
+--   i ≤ len pixels ∧ len out ≡ i ∧ rows_invE i out w
+abbrev pub rows_inv : ℤ → List ℤ → List ℤ → ℤ → Type 0
+rows_inv i out pixels w =
+    (i ≤ of_nat (length pixels))
+    × ((of_nat (length out) ≡ i) × (rows_invE i out w))
+
+-- Statement props for the .py lemma bodies (the contract grammar has
+-- no `→`, so lemma statements are named here and applied through
+-- `pa.antt`).
+abbrev pub rows_start_p : List ℤ → ℤ → Type 0
+rows_start_p pixels w = rows_inv 𝟘 [] pixels w
+
+abbrev pub rows_startE_p : ℤ → Type 0
+rows_startE_p w = rows_invE 𝟘 [] w
+
+abbrev pub rows_step_p : List ℤ → ℤ → ℤ → List ℤ → Type 0
+rows_step_p pixels w i out =
+    (rows_inv i out pixels w)
+    → (i < of_nat (length pixels))
+    → rows_inv (i + 𝟙) (out ++ (i / w) ∷ []) pixels w
+
+abbrev pub rows_stepE_p : List ℤ → ℤ → ℤ → Type 0
+rows_stepE_p out i w =
+    (rows_invE i out w)
+    → (of_nat (length out) ≡ i)
+    → rows_invE (i + 𝟙) (out ++ (i / w) ∷ []) w
+
+abbrev pub rows_done_p : List ℤ → ℤ → List ℤ → ℤ → Type 0
+rows_done_p pixels w r i =
+    (rows_inv i r pixels w)
+    → (of_nat (length pixels) ≤ i)
+    → ((of_nat (length r) ≡ of_nat (length pixels))
+       × ((j : ℤ) → (𝟘 ≤ j) → (j < of_nat (length pixels))
+                    → (lget_or r (up j) 𝟘 ≡ j / w)))
+
+abbrev pub rows_doneE_p : List ℤ → ℤ → List ℤ → ℤ → Type 0
+rows_doneE_p pixels w r i =
+    (rows_invE i r w)
+    → (of_nat (length pixels) ≤ i)
+    → (i ≤ of_nat (length pixels))
+    → ((j : ℤ) → (𝟘 ≤ j) → (j < of_nat (length pixels))
+                 → (lget_or r (up j) 𝟘 ≡ j / w))
+
+-- Registered tactic entries (the `proof=` decls).  Their types are
+-- literal Π-chains so `omega`/`grind` can read the result shape
+-- directly — a named prop would stay folded for `omega`.
+pub push_row : (out : List ℤ) → (i : ℤ) → (w : ℤ) → (j : ℤ)
+    → (of_nat (length out) ≡ i)
+    → (rows_invE i out w)
+    → (𝟘 ≤ j) → (j < i + 𝟙)
+    → (lget_or (out ++ (i / w) ∷ []) (up j) 𝟘 ≡ j / w)
+unfolding rows_invE
+push_row out i w j hlen hall h0 hlt =
+    elim (dec_ltₙ (up j) (length out)) [
+    | yes hj ↦
+        let ui : up i ≡ length out =
+            ap up (sym hlen) ∙ up-of_nat (length out) in
+        get_or-append out (i / w ∷ []) 𝟘 (up j) hj
+        ∙ hall j h0 (omega (linear, hj, h0, ui, of_nat-up h0))
+    | no hn ↦
+        let le1 : length out ≤ₙ up j = omega (linear, hn) in
+        let e1 : of_nat (up j) ≡ j = of_nat-up h0 in
+        let le : up j ≤ₙ length out =
+            of_nat-≤.0 (omega (linear, hlt, hlen, e1)) in
+        let uje : up j ≡ length out = le_antisymm le le1 in
+        let e : i ≡ j = sym hlen ∙ sym (ap of_nat uje) ∙ e1 in
+        get_or-append_right out (i / w ∷ []) 𝟘 (up j) le1
+        ∙ ap (λ k. lget_or (i / w ∷ []) k 𝟘) (sub-eq-zero_of_le le)
+        ∙ ap (λ k. k / w) e
+    ]
+
+pub rows_startE : (w : ℤ) → rows_invE 𝟘 [] w
+unfolding rows_invE
+rows_startE w = λ j h0 hlt. omega (linear, hlt)
+
+pub rows_start : (pixels : List ℤ) → (w : ℤ) → rows_inv 𝟘 [] pixels w
+rows_start pixels w =
+    ( omega (linear)
+    , ( omega (linear, lengths)
+      , rows_startE w
+      )
+    )
+
+pub rows_stepE : (out : List ℤ) → (i : ℤ) → (w : ℤ)
+    → (rows_invE i out w)
+    → (of_nat (length out) ≡ i)
+    → rows_invE (i + 𝟙) (out ++ (i / w) ∷ []) w
+unfolding rows_invE
+rows_stepE out i w hall hlen = λ j h0 hlt. push_row out i w j hlen hall h0 hlt
+
+pub rows_step : (pixels : List ℤ) → (w : ℤ) → (i : ℤ) → (out : List ℤ)
+    → (rows_inv i out pixels w)
+    → (i < of_nat (length pixels))
+    → rows_inv (i + 𝟙) (out ++ (i / w) ∷ []) pixels w
+rows_step pixels w i out h h1 =
+    ( omega (linear, h1)
+    , ( omega (linear, lengths, h.1.0)
+      , rows_stepE out i w h.1.1 h.1.0
+      )
+    )
+
+pub rows_doneE : (pixels : List ℤ) → (w : ℤ) → (r : List ℤ) → (i : ℤ)
+    → (rows_invE i r w)
+    → (of_nat (length pixels) ≤ i)
+    → (i ≤ of_nat (length pixels))
+    → ((j : ℤ) → (𝟘 ≤ j) → (j < of_nat (length pixels))
+                 → (lget_or r (up j) 𝟘 ≡ j / w))
+unfolding rows_invE
+rows_doneE pixels w r i h hle hle2 =
+    λ j h0 hj. h j h0 (omega (linear, hj, hle, hle2))
+
+pub rows_done : (pixels : List ℤ) → (w : ℤ) → (r : List ℤ) → (i : ℤ)
+    → (rows_inv i r pixels w)
+    → (of_nat (length pixels) ≤ i)
+    → ((of_nat (length r) ≡ of_nat (length pixels))
+       × ((j : ℤ) → (𝟘 ≤ j) → (j < of_nat (length pixels))
+                    → (lget_or r (up j) 𝟘 ≡ j / w)))
+rows_done pixels w r i h hle =
+    ( omega (linear, h.1.0, h.0, hle)
+    , rows_doneE pixels w r i h.1.1 hle h.0
+    )
+
+-- Pointwise-field consumer: read `rows_invE` back into the literal ∀
+-- at a tighter bound — for `∀`-shaped spec goals the cascade can only
+-- produce by rule application (it must never see the raw ∀ unfold).
+abbrev pub rows_useE_p : List ℤ → ℤ → ℤ → ℤ → Type 0
+rows_useE_p r i w B =
+    (rows_invE i r w) → (B ≤ i)
+    → ((j : ℤ) → (𝟘 ≤ j) → (j < B) → (lget_or r (up j) 𝟘 ≡ j / w))
+
+pub rows_useE : (r : List ℤ) → (i : ℤ) → (w : ℤ) → (B : ℤ)
+    → (rows_invE i r w) → (B ≤ i)
+    → ((j : ℤ) → (𝟘 ≤ j) → (j < B) → (lget_or r (up j) 𝟘 ≡ j / w))
+unfolding rows_invE
+rows_useE r i w B h hle = λ j h0 hj. h j h0 (omega (linear, hj, hle))
