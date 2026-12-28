@@ -1,9 +1,9 @@
-import pyantt as pr
+import pyantt as pa
 
 
-@pr.contract(
-    requires=pr.var.x >= 0,
-    ensures=pr.var.result >= pr.var.x,
+@pa.contract(
+    requires=pa.var.x >= 0,
+    ensures=pa.var.result >= pa.var.x,
 )
 def increment(x: int) -> int:
     return x + 1

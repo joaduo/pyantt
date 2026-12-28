@@ -689,7 +689,7 @@ class BodyCompiler:
         if name == self.self_name and not self.allow_recursion:
             raise PyanttError(
                 "recursion needs a decreasing measure — pass "
-                "`decreases=pr.var.<param>` to @pyantt.contract "
+                "`decreases=pa.var.<param>` to @pyantt.contract "
                 "(an int-sorted expression over the parameters)",
                 loc,
             )

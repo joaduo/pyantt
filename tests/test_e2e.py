@@ -37,9 +37,9 @@ def _src(tmp_path: Path, text: str) -> Path:
 
 def test_increment_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
 def increment(x: int) -> int:
     return x + 1
 """)
@@ -49,9 +49,9 @@ def increment(x: int) -> int:
 
 def test_false_postcondition_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x + 5)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x + 5)
 def increment(x: int) -> int:
     return x + 1
 """)
@@ -61,11 +61,11 @@ def increment(x: int) -> int:
 
 def test_max_of_if_else_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.var.x >= 0 and pr.var.y >= 0,
-    ensures=pr.var.result >= pr.var.x and pr.var.result >= pr.var.y,
+@pa.contract(
+    requires=pa.var.x >= 0 and pa.var.y >= 0,
+    ensures=pa.var.result >= pa.var.x and pa.var.result >= pa.var.y,
 )
 def max_of(x: int, y: int) -> int:
     if x > y:
@@ -78,15 +78,15 @@ def max_of(x: int, y: int) -> int:
 
 
 def test_multiple_clauses_verifies(tmp_path):
-    """pr.requires/pr.ensures calls and kwargs mix into separate clauses."""
+    """pa.requires/pa.ensures calls and kwargs mix into separate clauses."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-v = pr.var
+v = pa.var
 
-@pr.contract(
-    pr.requires(v.y >= 0, v.y <= v.x + 10),
-    pr.ensures(v.result >= v.y, v.result <= v.x + 10),
+@pa.contract(
+    pa.requires(v.y >= 0, v.y <= v.x + 10),
+    pa.ensures(v.result >= v.y, v.result <= v.x + 10),
     requires=v.x >= 0,
     ensures=v.result >= v.x,
 )
@@ -102,9 +102,9 @@ def max_of(x: int, y: int) -> int:
 
 def test_bool_result_contract(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x > 0, ensures=pr.var.result)
+@pa.contract(requires=pa.var.x > 0, ensures=pa.var.result)
 def is_positive(x: int) -> bool:
     return x > 0
 """)
@@ -114,9 +114,9 @@ def is_positive(x: int) -> bool:
 
 def test_pow_body(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == pr.var.x ** 2)
+@pa.contract(ensures=pa.var.result == pa.var.x ** 2)
 def square(x: int) -> int:
     return x ** 2
 """)
@@ -127,9 +127,9 @@ def square(x: int) -> int:
 def test_unsatisfiable_requires_still_checks(tmp_path):
     """A contradictory requires makes any ensures vacuously true."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x > 0 and pr.var.x < 0, ensures=pr.var.result >= pr.var.x)
+@pa.contract(requires=pa.var.x > 0 and pa.var.x < 0, ensures=pa.var.result >= pa.var.x)
 def weird(x: int) -> int:
     return x
 """)
@@ -142,9 +142,9 @@ def test_emit_project_writes_files(tmp_path):
     from pyantt.verify import collect_functions, emit_project
 
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return x
 """)
@@ -161,9 +161,9 @@ def f(x: int) -> int:
 
 def test_float_trivial_contract_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def half(x: float) -> float:
     return x * 0.5
 """)
@@ -174,9 +174,9 @@ def half(x: float) -> float:
 def test_float_literal_computation_verifies(tmp_path):
     """`0.1 + 0.2 == 0.30000000000000004` — closed IEEE terms compute."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == 0.30000000000000004)
+@pa.contract(ensures=pa.var.result == 0.30000000000000004)
 def sum01() -> float:
     return 0.1 + 0.2
 """)
@@ -186,11 +186,11 @@ def sum01() -> float:
 
 def test_float_guarded_bool_result_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    pr.requires(pr.var.x > 0.0),
-    pr.ensures(pr.var.result),
+@pa.contract(
+    pa.requires(pa.var.x > 0.0),
+    pa.ensures(pa.var.result),
 )
 def positive(x: float) -> bool:
     return x > 0.0
@@ -202,11 +202,11 @@ def positive(x: float) -> bool:
 def test_float_nonneg_mul_verifies(tmp_path):
     """grind reasons through the IEEE definitions: x >= 0 -> x*0.5 >= 0."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    pr.requires(pr.var.x >= 0.0),
-    pr.ensures(pr.var.result >= 0.0),
+@pa.contract(
+    pa.requires(pa.var.x >= 0.0),
+    pa.ensures(pa.var.result >= 0.0),
 )
 def half_nonneg(x: float) -> float:
     return x * 0.5
@@ -217,11 +217,11 @@ def half_nonneg(x: float) -> float:
 
 def test_float_division_with_guard_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    pr.requires(pr.var.y != 0.0),
-    pr.ensures(True),
+@pa.contract(
+    pa.requires(pa.var.y != 0.0),
+    pa.ensures(True),
 )
 def divide(x: float, y: float) -> float:
     return x / y
@@ -234,9 +234,9 @@ def test_float_nan_eq_rejected(tmp_path):
     """`result == x` is FALSE for NaN under IEEE `==` (nan != nan) —
     the model is faithful, so this contract must be rejected."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == pr.var.x)
+@pa.contract(ensures=pa.var.result == pa.var.x)
 def ident(x: float) -> float:
     return x
 """)
@@ -250,11 +250,11 @@ def ident(x: float) -> float:
 def _trichotomy(tmp_path: Path) -> Path:
     """True but beyond omega/grind: x <= y -> (x < y) | (x == y)."""
     return _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.var.x <= pr.var.y,
-    ensures=pr.var.x < pr.var.y or pr.var.x == pr.var.y,
+@pa.contract(
+    requires=pa.var.x <= pa.var.y,
+    ensures=pa.var.x < pa.var.y or pa.var.x == pa.var.y,
 )
 def cmp(x: int, y: int) -> int:
     return x
@@ -299,9 +299,9 @@ def test_holes_emit_all_specs(tmp_path):
     from pyantt.verify import collect_functions, emit_project, verify_project
 
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
 def inc(x: int) -> int:
     return x + 1
 """)
@@ -325,9 +325,9 @@ def test_manual_proof_fillin(tmp_path):
     from pyantt.verify import collect_functions, emit_project, verify_project
 
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
 def inc(x: int) -> int:
     return x + 1
 """)
@@ -347,13 +347,13 @@ def test_quad_verifies(tmp_path):
     """Roadmap exit criterion: `quad x = twice (twice x)` proves `result == 4x`
     from the callee's spec alone — the body stays opaque."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == 4 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
 def quad(x: int) -> int:
     return twice(twice(x))
 
-@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
 def twice(x: int) -> int:
     return x + x
 """)
@@ -365,13 +365,13 @@ def test_callee_requires_undischarged_fails(tmp_path):
     """The callee's `requires` is a subgoal: no hypothesis to discharge it
     -> antt exits 1 with the obligation printed."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.y > 0, ensures=pr.var.result == 2 * pr.var.y)
+@pa.contract(requires=pa.var.y > 0, ensures=pa.var.result == 2 * pa.var.y)
 def twice_pos(y: int) -> int:
     return y + y
 
-@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
 def caller(x: int) -> int:
     return twice_pos(x)
 """)
@@ -383,18 +383,18 @@ def test_callee_multi_ensures_usable(tmp_path):
     """Both conjuncts of a ×-ensures are hypotheses: `result == 2*x` gives
     the equation, `result >= 0` the bound the caller's spec needs."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.var.x >= 0,
-    ensures=(pr.var.result == 2 * pr.var.x, pr.var.result >= 0),
+@pa.contract(
+    requires=pa.var.x >= 0,
+    ensures=(pa.var.result == 2 * pa.var.x, pa.var.result >= 0),
 )
 def twice_nn(x: int) -> int:
     return x + x
 
-@pr.contract(
-    requires=pr.var.x >= 0,
-    ensures=(pr.var.result == 4 * pr.var.x, pr.var.result >= 0),
+@pa.contract(
+    requires=pa.var.x >= 0,
+    ensures=(pa.var.result == 4 * pa.var.x, pa.var.result >= 0),
 )
 def quad_nn(x: int) -> int:
     return twice_nn(twice_nn(x))
@@ -406,13 +406,13 @@ def quad_nn(x: int) -> int:
 def test_call_result_feeds_call_and_compare(tmp_path):
     """A call result can feed another call's argument and a comparison."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == pr.var.x + 1)
+@pa.contract(ensures=pa.var.result == pa.var.x + 1)
 def incr(x: int) -> int:
     return x + 1
 
-@pr.contract(ensures=pr.var.result > pr.var.x)
+@pa.contract(ensures=pa.var.result > pa.var.x)
 def f(x: int) -> int:
     return incr(incr(x)) + incr(x) - x
 """)
@@ -423,13 +423,13 @@ def f(x: int) -> int:
 def test_call_requires_discharged_by_caller_hypothesis(tmp_path):
     """The caller's own `requires` discharges the callee's."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.y > 0, ensures=pr.var.result == 2 * pr.var.y)
+@pa.contract(requires=pa.var.y > 0, ensures=pa.var.result == 2 * pa.var.y)
 def twice_pos(y: int) -> int:
     return y + y
 
-@pr.contract(requires=pr.var.x > 0, ensures=pr.var.result == 4 * pr.var.x)
+@pa.contract(requires=pa.var.x > 0, ensures=pa.var.result == 4 * pa.var.x)
 def quad_pos(x: int) -> int:
     return twice_pos(twice_pos(x))
 """)
@@ -444,9 +444,9 @@ def test_for_tally_verifies(tmp_path):
     """The canonical class-A accumulator: `s += k` over `range(n)` gives
     `s ≡ s₀ + n·k` from the generated helper's spec."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 2 * pa.var.n)
 def tally(n: int) -> int:
     s = 0
     for i in range(n):
@@ -460,9 +460,9 @@ def tally(n: int) -> int:
 def test_for_countdown_verifies(tmp_path):
     """Negative delta: `x -= 1` n times from `x = n` gives `x = 0`."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 0)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 0)
 def countdown(n: int) -> int:
     x = n
     for i in range(n):
@@ -476,9 +476,9 @@ def countdown(n: int) -> int:
 def test_for_param_delta_verifies(tmp_path):
     """A captured variable as the residual step (`s += k`)."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == pr.var.n * pr.var.k)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == pa.var.n * pa.var.k)
 def f(n: int, k: int) -> int:
     s = 0
     for i in range(n):
@@ -493,9 +493,9 @@ def test_for_multi_acc_verifies(tmp_path):
     """Two accumulators share one tuple-valued helper; the caller reads
     `.0`/`.1` projections of its result."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 2 * pa.var.n)
 def f(n: int) -> int:
     a = 0
     b = 0
@@ -512,9 +512,9 @@ def test_for_recompute_verifies(tmp_path):
     """Class-B: `x = i` lowers to a closed form under a `cond` on the
     range's emptiness — no helper involved."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= pr.var.n - 1)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= pa.var.n - 1)
 def last_i(n: int) -> int:
     x = 0
     for i in range(n):
@@ -529,9 +529,9 @@ def test_for_step_range_verifies(tmp_path):
     """`range(0, n, 2)` runs `⌈n/2⌉` times: fuel is the Euclidean
     quotient `(n - 0 + 1) // 2` and `division` joins the ruleset."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * ((pr.var.n + 1) // 2))
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 2 * ((pa.var.n + 1) // 2))
 def stepped(n: int) -> int:
     s = 0
     for i in range(0, n, 2):
@@ -546,9 +546,9 @@ def test_for_negative_range_clamps_verifies(tmp_path):
     """No sign requirement on `n`: `up (n)` saturates negative fuel at 0,
     so `s` stays nonneg."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result >= 0)
+@pa.contract(ensures=pa.var.result >= 0)
 def clamped(n: int) -> int:
     s = 0
     for i in range(n):
@@ -562,9 +562,9 @@ def clamped(n: int) -> int:
 def test_for_acc_and_recompute_verifies(tmp_path):
     """A class-A accumulator and a recomputed variable in one loop."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n > 0, ensures=pr.var.result == 3 * pr.var.n - 1)
+@pa.contract(requires=pa.var.n > 0, ensures=pa.var.result == 3 * pa.var.n - 1)
 def mixed(n: int) -> int:
     s = 0
     j = 0
@@ -580,9 +580,9 @@ def mixed(n: int) -> int:
 def test_for_sequential_loops_verify(tmp_path):
     """Two loops in sequence get two helpers."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 3 * pr.var.n)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 3 * pa.var.n)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -598,9 +598,9 @@ def f(n: int) -> int:
 def test_for_false_postcondition_rejected(tmp_path):
     """`s += 2` n times is `2n`, not `2n + 1` — antt refuses."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n + 1)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 2 * pa.var.n + 1)
 def tally(n: int) -> int:
     s = 0
     for i in range(n):
@@ -616,12 +616,12 @@ def tally(n: int) -> int:
 
 def test_divmod2_tuple_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.var.b != 0,
-    ensures=(pr.var.result[0] == pr.var.a // pr.var.b,
-             pr.var.result[1] == pr.var.a % pr.var.b),
+@pa.contract(
+    requires=pa.var.b != 0,
+    ensures=(pa.var.result[0] == pa.var.a // pa.var.b,
+             pa.var.result[1] == pa.var.a % pa.var.b),
 )
 def divmod2(a: int, b: int) -> tuple[int, int]:
     q = a // b
@@ -634,17 +634,17 @@ def divmod2(a: int, b: int) -> tuple[int, int]:
 
 def test_tuple_unpack_and_subscript_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.var.b != 0,
-    ensures=(pr.var.result[0] == pr.var.a // pr.var.b,
-             pr.var.result[1] == pr.var.a % pr.var.b),
+@pa.contract(
+    requires=pa.var.b != 0,
+    ensures=(pa.var.result[0] == pa.var.a // pa.var.b,
+             pa.var.result[1] == pa.var.a % pa.var.b),
 )
 def divmod2(a: int, b: int) -> tuple[int, int]:
     return (a // b, a % b)
 
-@pr.contract(ensures=pr.var.result == 6)
+@pa.contract(ensures=pa.var.result == 6)
 def use_it() -> int:
     q, r = divmod2(11, 2)
     return q + r
@@ -655,11 +655,11 @@ def use_it() -> int:
 
 def test_option_sign_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.var.x > 0,
-    ensures=pr.is_some(pr.var.result),
+@pa.contract(
+    requires=pa.var.x > 0,
+    ensures=pa.is_some(pa.var.result),
 )
 def sign(x: int) -> int | None:
     if x > 0:
@@ -674,11 +674,11 @@ def sign(x: int) -> int | None:
 
 def test_option_is_none_body_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.is_none(pr.var.o),
-    ensures=pr.var.result == 7,
+@pa.contract(
+    requires=pa.is_none(pa.var.o),
+    ensures=pa.var.result == 7,
 )
 def absent(o: int | None) -> int:
     if o is None:
@@ -691,9 +691,9 @@ def absent(o: int | None) -> int:
 
 def test_option_roundtrip_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == pr.var.o)
+@pa.contract(ensures=pa.var.result == pa.var.o)
 def roundtrip(o: int | None) -> int | None:
     if o is not None:
         return o
@@ -705,9 +705,9 @@ def roundtrip(o: int | None) -> int | None:
 
 def test_tuple_eq_contract_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == (pr.var.a, pr.var.b))
+@pa.contract(ensures=pa.var.result == (pa.var.a, pa.var.b))
 def mk(a: int, b: int) -> tuple[int, int]:
     return (a, b)
 """)
@@ -717,9 +717,9 @@ def mk(a: int, b: int) -> tuple[int, int]:
 
 def test_false_option_contract_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.is_none(pr.var.result))
+@pa.contract(ensures=pa.is_none(pa.var.result))
 def f(x: int) -> int | None:
     return Some(x)
 """)
@@ -729,9 +729,9 @@ def f(x: int) -> int | None:
 
 def test_false_tuple_contract_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result[0] == pr.var.b)
+@pa.contract(ensures=pa.var.result[0] == pa.var.b)
 def f(a: int, b: int) -> tuple[int, int]:
     return (a, b)
 """)
@@ -744,9 +744,9 @@ def f(a: int, b: int) -> tuple[int, int]:
 
 def test_recursion_fact_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 1)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 1)
 def fact(n: int) -> int:
     if n == 0:
         return 1
@@ -758,9 +758,9 @@ def fact(n: int) -> int:
 
 def test_recursion_fib_two_sites_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 0)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
 def fib(n: int) -> int:
     if n <= 1:
         return n
@@ -772,12 +772,12 @@ def fib(n: int) -> int:
 
 def test_recursion_gcd_decreases_kwarg_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=(pr.var.a >= 0, pr.var.b >= 0),
-    ensures=pr.var.result >= 0,
-    decreases=pr.var.b,
+@pa.contract(
+    requires=(pa.var.a >= 0, pa.var.b >= 0),
+    ensures=pa.var.result >= 0,
+    decreases=pa.var.b,
 )
 def gcd(a: int, b: int) -> int:
     if b == 0:
@@ -790,10 +790,10 @@ def gcd(a: int, b: int) -> int:
 
 def test_recursion_compound_measure_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=(pr.var.n >= 0, pr.var.m >= 0), ensures=pr.var.result >= 0,
-             decreases=pr.var.n - pr.var.m)
+@pa.contract(requires=(pa.var.n >= 0, pa.var.m >= 0), ensures=pa.var.result >= 0,
+             decreases=pa.var.n - pa.var.m)
 def countdown(n: int, m: int) -> int:
     if n <= m:
         return 0
@@ -805,9 +805,9 @@ def countdown(n: int, m: int) -> int:
 
 def test_recursion_non_decreasing_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def bad(n: int) -> int:
     return bad(n) + 1
 """)
@@ -817,9 +817,9 @@ def bad(n: int) -> int:
 
 def test_recursion_increases_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0)
+@pa.contract(requires=pa.var.n >= 0)
 def bad(n: int) -> int:
     if n <= 0:
         return 0
@@ -831,13 +831,13 @@ def bad(n: int) -> int:
 
 def test_recursion_calls_other_contract(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= 0)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= 0)
 def square(x: int) -> int:
     return x * x
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 0)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
 def sumsq(n: int) -> int:
     if n <= 0:
         return 0
@@ -849,15 +849,15 @@ def sumsq(n: int) -> int:
 
 def test_recursion_tuple_and_option_returns(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0)
+@pa.contract(requires=pa.var.n >= 0)
 def probe(n: int) -> int | None:
     if n <= 0:
         return None
     return probe(n - 1)
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result[0] >= 0)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result[0] >= 0)
 def pair(n: int) -> tuple[int, int]:
     if n <= 0:
         return (0, 0)
@@ -876,9 +876,9 @@ def test_list_sum_verifies(tmp_path):
     its spec induction, and the caller en-let all discharge; `E xs`
     itself stays opaque to the caller in 6a, so the ensures is `True`."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def sum(xs: list[int]) -> int:
     s = 0
     for x in xs:
@@ -892,9 +892,9 @@ def sum(xs: list[int]) -> int:
 def test_list_sum_nonneg_rejected(tmp_path):
     """`sum`'s result can be negative — a genuinely false contract."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result >= 0)
+@pa.contract(ensures=pa.var.result >= 0)
 def sum(xs: list[int]) -> int:
     s = 0
     for x in xs:
@@ -909,9 +909,9 @@ def test_list_shadow_nonneg_unprovable(tmp_path):
     """`s += x * x` gives `result == E xs` with `E xs >= 0` true but
     requiring a per-`E` induction — the 6b boundary; 6a rejects it."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result >= 0)
+@pa.contract(ensures=pa.var.result >= 0)
 def sumsq(xs: list[int]) -> int:
     s = 0
     for x in xs:
@@ -925,9 +925,9 @@ def sumsq(xs: list[int]) -> int:
 def test_list_count_len_verifies(tmp_path):
     """`c += 1` — the const-delta closed form `c + of_nat (length xs)`."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == pr.len(pr.var.xs))
+@pa.contract(ensures=pa.var.result == pa.len(pa.var.xs))
 def count(xs: list[int]) -> int:
     c = 0
     for x in xs:
@@ -941,9 +941,9 @@ def count(xs: list[int]) -> int:
 def test_list_identity_len_verifies(tmp_path):
     """`out += [x]` — the `[x]`-singleton delta, spec `out ++ xs`."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs))
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs))
 def ident(xs: list[int]) -> list[int]:
     out = []
     for x in xs:
@@ -957,11 +957,11 @@ def ident(xs: list[int]) -> list[int]:
 def test_list_map_len_verifies(tmp_path):
     """A shadowed list accumulator `out ++ E xs`: `length (E xs)` is an
     opaque Nat to the caller, so `>= 0` is the provable 6a spec
-    (`== pr.len(xs)` needs a `length E` lemma — 6b)."""
+    (`== pa.len(xs)` needs a `length E` lemma — 6b)."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.len(pr.var.result) >= 0)
+@pa.contract(ensures=pa.len(pa.var.result) >= 0)
 def double(xs: list[int]) -> list[int]:
     out = []
     for x in xs:
@@ -974,9 +974,9 @@ def double(xs: list[int]) -> list[int]:
 
 def test_list_concat_len_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs) + pr.len(pr.var.ys))
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs) + pa.len(pa.var.ys))
 def cat(xs: list[int], ys: list[int]) -> list[int]:
     return xs + ys
 """)
@@ -987,9 +987,9 @@ def cat(xs: list[int], ys: list[int]) -> list[int]:
 def test_list_sub_and_recomputed_verifies(tmp_path):
     """`-=` and the cond-guarded last-element read."""
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result <= 0)
+@pa.contract(ensures=pa.var.result <= 0)
 def negpenult(xs: list[int]) -> int:
     s = 0
     v = 0
@@ -1004,9 +1004,9 @@ def negpenult(xs: list[int]) -> int:
 
 def test_list_tuple_elem_verifies(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def sumsquares(pairs: list[tuple[int, int]]) -> int:
     s = 0
     for a, b in pairs:
@@ -1019,9 +1019,9 @@ def sumsquares(pairs: list[tuple[int, int]]) -> int:
 
 def test_list_false_contract_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs) + 1)
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs) + 1)
 def ident(xs: list[int]) -> list[int]:
     out = []
     for x in xs:
@@ -1034,9 +1034,9 @@ def ident(xs: list[int]) -> list[int]:
 
 def test_list_false_elem_contract_rejected(tmp_path):
     src = _src(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.len(pr.var.xs) >= 1, ensures=pr.var.xs[0] == 5)
+@pa.contract(requires=pa.len(pa.var.xs) >= 1, ensures=pa.var.xs[0] == 5)
 def f(xs: list[int]) -> int:
     return 0
 """)

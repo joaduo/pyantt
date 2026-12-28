@@ -66,14 +66,14 @@ the all-manual mode.
 ## Syntax
 
 ```python
-import pyantt as pr
+import pyantt as pa
 
-v = pr.var  # optional alias for the contract variables
+v = pa.var  # optional alias for the contract variables
 
-@pr.contract(
-    pr.requires(v.x >= 0, v.y >= 0),  # clause calls (positional, first)
-    pr.ensures(v.result >= v.x),
-    pr.ensures(v.result >= v.y),
+@pa.contract(
+    pa.requires(v.x >= 0, v.y >= 0),  # clause calls (positional, first)
+    pa.ensures(v.result >= v.x),
+    pa.ensures(v.result >= v.y),
     ensures=v.result <= v.x + v.y,    # kwargs: one clause (or a tuple)
 )
 def max_of(x: int, y: int) -> int:
@@ -86,13 +86,13 @@ def max_of(x: int, y: int) -> int:
 - `requires` / `ensures` are AST-interpreted logical expressions, never
   evaluated. `and`/`or`/`not` are logical connectives (`×`/`⊎`/`¬`), not
   Python truthiness; `True`/`False` fold away.
-- Variables live under `pr.var`: `pr.var.x` is a parameter, `pr.var.result`
-  the return value. `v = pr.var` at module level (before the `def`) gives a
-  shorter alias. `pr.old(e)` is the pre-state (identical to `e` here:
-  parameters are immutable), `pr.all(...)` / `pr.any(...)` are n-ary
+- Variables live under `pa.var`: `pa.var.x` is a parameter, `pa.var.result`
+  the return value. `v = pa.var` at module level (before the `def`) gives a
+  shorter alias. `pa.old(e)` is the pre-state (identical to `e` here:
+  parameters are immutable), `pa.all(...)` / `pa.any(...)` are n-ary
   conjunction/disjunction.
 - Multiple clauses: kwargs take one clause (or a tuple of them);
-  positional `pr.requires(e1, e2, ...)` / `pr.ensures(e1, e2, ...)` calls
+  positional `pa.requires(e1, e2, ...)` / `pa.ensures(e1, e2, ...)` calls
   each contribute clauses. Requires clauses become separate hypotheses;
   ensures clauses conjoin.
 - Supported types: `int` (AnTT `ℤ`), `bool`, and `float` — the latter maps
@@ -121,7 +121,7 @@ rejected — or discharged by hand through `?` holes (see Manual proofs).
   yields `0` rather than raising.
 - `**` requires a non-negative integer **literal** exponent (AnTT's `^`
   takes a `ℕ`); variable exponents are rejected. Constant bases fold.
-- Contracts cannot call other functions; `pr.*` is limited to `var`,
+- Contracts cannot call other functions; `pa.*` is limited to `var`,
   `old`, `all`, `any` and the decorator-only `requires`/`ensures`.
 - Proof power is bounded by `omega`/`grind` over `native.Int`: linear
   arithmetic, `cond` case splits and `Bool` coercions. Nonlinear goals

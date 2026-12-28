@@ -1,9 +1,9 @@
-import pyantt as pr
+import pyantt as pa
 
-v = pr.var
+v = pa.var
 
 
-@pr.contract(
+@pa.contract(
     requires=v.n >= 0,
     ensures=v.result >= 1,
 )
@@ -17,7 +17,7 @@ def fact(n: int) -> int:
     return n * fact(n - 1)
 
 
-@pr.contract(
+@pa.contract(
     requires=v.n >= 0,
     ensures=v.result >= 0,
 )
@@ -29,7 +29,7 @@ def fib(n: int) -> int:
     return fib(n - 1) + fib(n - 2)
 
 
-@pr.contract(
+@pa.contract(
     requires=(v.a >= 0, v.b >= 0),
     ensures=v.result >= 0,
     decreases=v.b,

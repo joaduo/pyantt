@@ -1,9 +1,9 @@
-import pyantt as pr
+import pyantt as pa
 
-v = pr.var
+v = pa.var
 
 
-@pr.contract(
+@pa.contract(
     requires=v.n >= 0,
     ensures=v.result == 2 * v.n,
 )
@@ -16,7 +16,7 @@ def tally(n: int) -> int:
     return s
 
 
-@pr.contract(
+@pa.contract(
     requires=v.n >= 0,
     ensures=v.result == 0,
 )
@@ -27,7 +27,7 @@ def countdown(n: int) -> int:
     return x
 
 
-@pr.contract(
+@pa.contract(
     requires=v.n >= 0,
     ensures=v.result >= v.n - 1,
 )

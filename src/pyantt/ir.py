@@ -160,10 +160,10 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   binop    value: op, children: (l, r)   arith on int, && / || on bool
 #   cmp      value: op, children: (l, r)   comparison; sort BOOL (body) or PROP (contract)
 #   ite      children: (cond, then, else)
-#   result                      `pr.result` — the function's return value
-#   old      children: (e,)            `pr.old(e)`
-#   all      children: (args...)       `pr.all(...)`  -> ×
-#   any      children: (args...)       `pr.any(...)`  -> ⊎
+#   result                      `pa.var.result` — the function's return value
+#   old      children: (e,)            `pa.old(e)`
+#   all      children: (args...)       `pa.all(...)`  -> ×
+#   any      children: (args...)       `pa.any(...)`  -> ⊎
 #   pand     children: (l, r)          propositional and (×)
 #   por      children: (l, r)          propositional or (⊎)
 #   pnot     children: (e,)            propositional not (¬)

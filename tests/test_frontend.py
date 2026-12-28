@@ -18,9 +18,9 @@ def write(tmp_path, source: str, name: str = "example.py"):
 
 def test_simple_contract(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x + 5)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x + 5)
 def increment(x: int) -> int:
     return x + 1
 """))
@@ -36,9 +36,9 @@ def increment(x: int) -> int:
 def test_from_import_contract(tmp_path):
     fns = parse_file(write(tmp_path, """
 from pyantt import contract
-import pyantt as pr
+import pyantt as pa
 
-@contract(ensures=pr.var.result == pr.var.x)
+@contract(ensures=pa.var.result == pa.var.x)
 def ident(x: int) -> int:
     return x
 """))
@@ -56,32 +56,32 @@ def plain(x: int) -> int:
 def test_requires_rejects_result(tmp_path):
     with pytest.raises(PyanttError, match="result"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.result >= 0, ensures=True)
+@pa.contract(requires=pa.var.result >= 0, ensures=True)
 def f(x: int) -> int:
     return x
 """))
 
 
-def test_bare_pr_param_rejected(tmp_path):
-    """`pr.x` no longer resolves parameters — they live under `pr.var`."""
-    with pytest.raises(PyanttError, match="pr.x"):
+def test_bare_pa_param_rejected(tmp_path):
+    """`pa.x` no longer resolves parameters — they live under `pa.var`."""
+    with pytest.raises(PyanttError, match="pa.x"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.x >= 0, ensures=True)
+@pa.contract(requires=pa.x >= 0, ensures=True)
 def f(x: int) -> int:
     return x
 """))
 
 
-def test_unknown_pr_symbol(tmp_path):
-    with pytest.raises(PyanttError, match="pr.bogus"):
+def test_unknown_pa_symbol(tmp_path):
+    with pytest.raises(PyanttError, match="pa.bogus"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.bogus > 0)
+@pa.contract(ensures=pa.bogus > 0)
 def f(x: int) -> int:
     return x
 """))
@@ -90,9 +90,9 @@ def f(x: int) -> int:
 def test_unknown_var_symbol(tmp_path):
     with pytest.raises(PyanttError, match="bogus"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.bogus > 0)
+@pa.contract(ensures=pa.var.bogus > 0)
 def f(x: int) -> int:
     return x
 """))
@@ -101,9 +101,9 @@ def f(x: int) -> int:
 def test_var_namespace_is_not_a_value(tmp_path):
     with pytest.raises(PyanttError, match="namespace"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var > 0)
+@pa.contract(ensures=pa.var > 0)
 def f(x: int) -> int:
     return x
 """))
@@ -111,13 +111,13 @@ def f(x: int) -> int:
 
 def test_multiple_clauses(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    pr.requires(pr.var.y > 0, pr.var.y < 10),
-    pr.ensures(pr.var.result >= pr.var.y),
-    requires=pr.var.x >= 0,
-    ensures=pr.var.result >= pr.var.x,
+@pa.contract(
+    pa.requires(pa.var.y > 0, pa.var.y < 10),
+    pa.ensures(pa.var.result >= pa.var.y),
+    requires=pa.var.x >= 0,
+    ensures=pa.var.result >= pa.var.x,
 )
 def f(x: int, y: int) -> int:
     return x
@@ -130,9 +130,9 @@ def f(x: int, y: int) -> int:
 
 def test_clause_tuple_sugar(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=(pr.var.x >= 0, pr.var.y >= 0), ensures=True)
+@pa.contract(requires=(pa.var.x >= 0, pa.var.y >= 0), ensures=True)
 def f(x: int, y: int) -> int:
     return x
 """))
@@ -140,11 +140,11 @@ def f(x: int, y: int) -> int:
 
 
 def test_bare_positional_arg_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="pr.requires"):
+    with pytest.raises(PyanttError, match="pa.requires"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(pr.var.x >= 0, ensures=True)
+@pa.contract(pa.var.x >= 0, ensures=True)
 def f(x: int) -> int:
     return x
 """))
@@ -153,9 +153,9 @@ def f(x: int) -> int:
 def test_empty_clause_call_rejected(tmp_path):
     with pytest.raises(PyanttError, match="at least one"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(pr.requires(), ensures=True)
+@pa.contract(pa.requires(), ensures=True)
 def f(x: int) -> int:
     return x
 """))
@@ -164,9 +164,9 @@ def f(x: int) -> int:
 def test_clause_call_inside_expression_rejected(tmp_path):
     with pytest.raises(PyanttError, match="contract"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.ensures(pr.var.result > 0))
+@pa.contract(ensures=pa.ensures(pa.var.result > 0))
 def f(x: int) -> int:
     return x
 """))
@@ -174,11 +174,11 @@ def f(x: int) -> int:
 
 def test_var_alias(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-v = pr.var
+v = pa.var
 
-@pr.contract(requires=v.x >= 0, ensures=v.result >= v.x)
+@pa.contract(requires=v.x >= 0, ensures=v.result >= v.x)
 def inc(x: int) -> int:
     return x + 1
 """))
@@ -189,24 +189,24 @@ def inc(x: int) -> int:
 def test_var_alias_must_precede_function(tmp_path):
     with pytest.raises(PyanttError, match="v.x"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=v.x >= 0, ensures=True)
+@pa.contract(requires=v.x >= 0, ensures=True)
 def f(x: int) -> int:
     return x
 
-v = pr.var
+v = pa.var
 """))
 
 
 def test_var_alias_conflicting_name_rejected(tmp_path):
     with pytest.raises(PyanttError, match="conflicts"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-pr = pr.var
+pa = pa.var
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return x
 """))
@@ -215,20 +215,20 @@ def f(x: int) -> int:
 def test_param_named_result_rejected(tmp_path):
     with pytest.raises(PyanttError, match="result"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(result: int) -> int:
     return result
 """))
 
 
 def test_param_named_old_reachable(tmp_path):
-    """Combinator names are free for parameters under `pr.var`."""
+    """Combinator names are free for parameters under `pa.var`."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.old >= 0, ensures=pr.var.result >= pr.var.old)
+@pa.contract(requires=pa.var.old >= 0, ensures=pa.var.result >= pa.var.old)
 def f(old: int) -> int:
     return old
 """))
@@ -237,9 +237,9 @@ def f(old: int) -> int:
 
 def test_true_clause_dropped(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(pr.requires(pr.var.x > 0), requires=True, ensures=True)
+@pa.contract(pa.requires(pa.var.x > 0), requires=True, ensures=True)
 def f(x: int) -> int:
     return x
 """))
@@ -251,9 +251,9 @@ def f(x: int) -> int:
 def test_unsupported_statement(tmp_path):
     with pytest.raises(PyanttError, match="unsupported statement"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     del x
     return x
@@ -263,9 +263,9 @@ def f(x: int) -> int:
 def test_missing_return(tmp_path):
     with pytest.raises(PyanttError, match="missing return"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     y = x + 1
 """))
@@ -274,9 +274,9 @@ def f(x: int) -> int:
 def test_return_type_mismatch(tmp_path):
     with pytest.raises(PyanttError, match="return type"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return x > 0
 """))
@@ -284,9 +284,9 @@ def f(x: int) -> int:
 
 def test_bool_contract_and_body(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x > 0, ensures=pr.var.result)
+@pa.contract(requires=pa.var.x > 0, ensures=pa.var.result)
 def is_pos(x: int) -> bool:
     return x > 0
 """))
@@ -297,9 +297,9 @@ def is_pos(x: int) -> bool:
 
 def test_if_else_body(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result >= pr.var.x and pr.var.result >= pr.var.y)
+@pa.contract(ensures=pa.var.result >= pa.var.x and pa.var.result >= pa.var.y)
 def mx(x: int, y: int) -> int:
     if x > y:
         return x
@@ -311,9 +311,9 @@ def mx(x: int, y: int) -> int:
 
 def test_pow_literal_exponent(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == pr.var.x ** 2)
+@pa.contract(ensures=pa.var.result == pa.var.x ** 2)
 def sq(x: int) -> int:
     return x ** 2
 """))
@@ -323,9 +323,9 @@ def sq(x: int) -> int:
 def test_pow_variable_exponent_rejected(tmp_path):
     with pytest.raises(PyanttError, match="exponent"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int, y: int) -> int:
     return x ** y
 """))
@@ -334,9 +334,9 @@ def f(x: int, y: int) -> int:
 def test_pow_negative_exponent_rejected(tmp_path):
     with pytest.raises(PyanttError, match="exponent"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return x ** -1
 """))
@@ -345,9 +345,9 @@ def f(x: int) -> int:
 def test_unsupported_type_annotation(tmp_path):
     with pytest.raises(PyanttError, match="unsupported type `str`"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: str) -> int:
     return 0
 """))
@@ -356,11 +356,11 @@ def f(x: str) -> int:
 def test_nested_function_rejected(tmp_path):
     with pytest.raises(PyanttError, match="module-level"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
 
 def outer(x: int) -> int:
-    @pr.contract(ensures=True)
+    @pa.contract(ensures=True)
     def inner(y: int) -> int:
         return y
     return inner(x)
@@ -381,9 +381,9 @@ def test_missing_antt_home_error(monkeypatch, tmp_path):
 def test_render_smoke(tmp_path):
     """The generated .antt text contains the expected declarations."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
 def inc(x: int) -> int:
     return x + 1
 """))
@@ -398,11 +398,11 @@ def inc(x: int) -> int:
 def test_render_multiple_clauses(tmp_path):
     """Each requires clause gets its own spec binder; ensures conjoin."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    pr.requires(pr.var.x >= 0, pr.var.y >= 0),
-    pr.ensures(pr.var.result >= pr.var.x, pr.var.result >= pr.var.y),
+@pa.contract(
+    pa.requires(pa.var.x >= 0, pa.var.y >= 0),
+    pa.ensures(pa.var.result >= pa.var.x, pa.var.result >= pa.var.y),
 )
 def mx(x: int, y: int) -> int:
     return x if x > y else y
@@ -420,9 +420,9 @@ def mx(x: int, y: int) -> int:
 
 def test_float_signature_and_literal(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def half(x: float) -> float:
     return x * 0.5
 """))
@@ -440,9 +440,9 @@ def half(x: float) -> float:
 def test_float_int_literal_promotes(tmp_path):
     """`x * 2` where x is float: the int literal promotes to 2.0."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def double(x: float) -> float:
     return x * 2
 """))
@@ -453,9 +453,9 @@ def double(x: float) -> float:
 def test_float_mixed_int_var_rejected(tmp_path):
     with pytest.raises(PyanttError, match="int expression"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: float, y: int) -> float:
     return x + y
 """))
@@ -464,9 +464,9 @@ def f(x: float, y: int) -> float:
 def test_float_pow_rejected(tmp_path):
     with pytest.raises(PyanttError, match="\\*\\*"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: float) -> float:
     return x ** 2.0
 """))
@@ -475,17 +475,17 @@ def f(x: float) -> float:
 def test_float_floordiv_mod_rejected(tmp_path):
     with pytest.raises(PyanttError, match="not supported on floats"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: float) -> float:
     return x // 2.0
 """))
     with pytest.raises(PyanttError, match="not supported on floats"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: float, y: float) -> float:
     return x % y
 """))
@@ -494,9 +494,9 @@ def f(x: float, y: float) -> float:
 def test_float_contract_comparison_coerces(tmp_path):
     """`x > 0.0` in a contract -> Bool cmp wrapped in `≡ true`."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(pr.requires(pr.var.x > 0.0), pr.ensures(pr.var.result))
+@pa.contract(pa.requires(pa.var.x > 0.0), pa.ensures(pa.var.result))
 def positive(x: float) -> bool:
     return x > 0.0
 """))
@@ -510,9 +510,9 @@ def positive(x: float) -> bool:
 
 def test_float_unary_minus(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def negv(x: float) -> float:
     return -x
 """))
@@ -522,9 +522,9 @@ def negv(x: float) -> float:
 def test_float_condition(tmp_path):
     """`if x:` on a float -> `x != 0.0` (IEEE truthiness, nan is truthy)."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: float) -> float:
     if x:
         return 1.0
@@ -537,9 +537,9 @@ def f(x: float) -> float:
 def test_float_render_smoke(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "_find_ieee", lambda home: __import__("pathlib").Path("/x/ieee"))
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def half(x: float) -> float:
     return x * 0.5
 """))
@@ -557,9 +557,9 @@ def half(x: float) -> float:
 def test_int_project_has_no_ieee_mount(tmp_path):
     """Projects without floats don't mount RattleIeee."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def inc(x: int) -> int:
     return x + 1
 """))
@@ -574,9 +574,9 @@ def inc(x: int) -> int:
 def test_render_holes(tmp_path):
     """holes=True emits `?name` proof holes instead of the tactic cascade."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.x >= 0, ensures=pr.var.result >= pr.var.x)
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
 def inc(x: int) -> int:
     return x + 1
 """))
@@ -637,13 +637,13 @@ def test_cli_check_no_inputs(tmp_path):
 def test_call_node(tmp_path):
     """`g(e)` -> a `call` IR node carrying the callee name and arg Exprs."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
 def twice(x: int) -> int:
     return x + x
 
-@pr.contract(ensures=pr.var.result == 4 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
 def quad(x: int) -> int:
     return twice(twice(x))
 """))
@@ -658,13 +658,13 @@ def quad(x: int) -> int:
 def test_call_forward_reference(tmp_path):
     """Calls work before the callee's definition (signature pass sees all)."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return g(x)
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return x
 """))
@@ -674,9 +674,9 @@ def g(x: int) -> int:
 def test_unknown_callee_rejected(tmp_path):
     with pytest.raises(PyanttError, match="unknown function `g`.*@pyantt.contract"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return g(x)
 """))
@@ -685,12 +685,12 @@ def f(x: int) -> int:
 def test_call_uncontracted_def_rejected(tmp_path):
     with pytest.raises(PyanttError, match="only same-module @pyantt.contract"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
 def helper(x: int) -> int:
     return x
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return helper(x)
 """))
@@ -700,9 +700,9 @@ def test_self_call_rejected_without_measure(tmp_path):
     # no `decreases=` and no int parameter to auto-default to
     with pytest.raises(PyanttError, match="decreasing measure"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: bool) -> bool:
     return f(x)
 """))
@@ -710,9 +710,9 @@ def f(x: bool) -> bool:
 
 def test_self_call_auto_decreases_first_int_param(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     if x <= 0:
         return 0
@@ -726,9 +726,9 @@ def f(x: int) -> int:
 
 def test_decreases_kwarg_parsed(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True, decreases=pr.var.b)
+@pa.contract(ensures=True, decreases=pa.var.b)
 def gcd(a: int, b: int) -> int:
     if b == 0:
         return a
@@ -742,9 +742,9 @@ def gcd(a: int, b: int) -> int:
 
 def test_decreases_compound_measure(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True, decreases=pr.var.n - pr.var.m)
+@pa.contract(ensures=True, decreases=pa.var.n - pa.var.m)
 def f(n: int, m: int) -> int:
     if n <= m:
         return 0
@@ -759,9 +759,9 @@ def f(n: int, m: int) -> int:
 def test_decreases_non_int_rejected(tmp_path):
     with pytest.raises(PyanttError, match="int-sorted measure"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True, decreases=pr.var.ok)
+@pa.contract(ensures=True, decreases=pa.var.ok)
 def f(n: int, ok: bool) -> int:
     if n <= 0:
         return 0
@@ -772,9 +772,9 @@ def f(n: int, ok: bool) -> int:
 def test_decreases_result_rejected(tmp_path):
     with pytest.raises(PyanttError):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True, decreases=pr.var.result)
+@pa.contract(ensures=True, decreases=pa.var.result)
 def f(n: int) -> int:
     if n <= 0:
         return 0
@@ -785,9 +785,9 @@ def f(n: int) -> int:
 def test_decreases_tuple_rejected(tmp_path):
     with pytest.raises(PyanttError, match="single expression"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True, decreases=(pr.var.n, pr.var.m))
+@pa.contract(ensures=True, decreases=(pa.var.n, pa.var.m))
 def f(n: int, m: int) -> int:
     return f(n, m)
 """))
@@ -796,9 +796,9 @@ def f(n: int, m: int) -> int:
 def test_decreases_on_nonrecursive_function(tmp_path):
     # stored on the Function but ignored by the backend (no self-calls)
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True, decreases=pr.var.n)
+@pa.contract(ensures=True, decreases=pa.var.n)
 def f(n: int) -> int:
     return n + 1
 """))
@@ -810,9 +810,9 @@ def f(n: int) -> int:
 def test_recursive_call_in_for_loop_rejected(tmp_path):
     with pytest.raises(PyanttError, match="recursive calls inside `for`"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -824,9 +824,9 @@ def f(n: int) -> int:
 def test_recursion_render_smoke(tmp_path):
     """Recursive functions emit the worker/wrapper/spec/size encoding."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 1)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 1)
 def fact(n: int) -> int:
     if n == 0:
         return 1
@@ -847,13 +847,13 @@ def fact(n: int) -> int:
 def test_mutual_recursion_rejected(tmp_path):
     with pytest.raises(PyanttError, match="mutual recursion"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return g(x)
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return f(x)
 """))
@@ -862,13 +862,13 @@ def g(x: int) -> int:
 def test_call_arity_mismatch_rejected(tmp_path):
     with pytest.raises(PyanttError, match="takes 1 argument"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return x
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return g(x, x)
 """))
@@ -877,13 +877,13 @@ def f(x: int) -> int:
 def test_call_arg_sort_mismatch_rejected(tmp_path):
     with pytest.raises(PyanttError, match="expects int, got bool"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return x
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(b: bool) -> int:
     return g(b)
 """))
@@ -892,13 +892,13 @@ def f(b: bool) -> int:
 def test_call_keyword_arg_rejected(tmp_path):
     with pytest.raises(PyanttError, match="keyword"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return x
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return g(x=x)
 """))
@@ -907,13 +907,13 @@ def f(x: int) -> int:
 def test_call_starred_arg_rejected(tmp_path):
     with pytest.raises(PyanttError, match="\\*args"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return x
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return g(*[x])
 """))
@@ -922,9 +922,9 @@ def f(x: int) -> int:
 def test_call_attribute_rejected(tmp_path):
     with pytest.raises(PyanttError, match="only calls to same-module"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return obj.m(x)
 """))
@@ -933,24 +933,24 @@ def f(x: int) -> int:
 def test_call_builtin_rejected(tmp_path):
     with pytest.raises(PyanttError, match="`len` requires a list"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return len(x)
 """))
 
 
 def test_call_in_contract_still_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="only `pr.old"):
+    with pytest.raises(PyanttError, match="only `pa.old"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return x
 
-@pr.contract(ensures=pr.var.result == g(pr.var.x))
+@pa.contract(ensures=pa.var.result == g(pa.var.x))
 def f(x: int) -> int:
     return g(x)
 """))
@@ -959,13 +959,13 @@ def f(x: int) -> int:
 def test_call_in_condition_and_ifexp(tmp_path):
     """Calls in `if` tests and ternary expressions compile (sort-driven)."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     return x
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     y = g(x) if g(x) > 0 else x
     if g(y):
@@ -979,13 +979,13 @@ def test_call_return_sort_mismatch(tmp_path):
     """`return g(x)` type-checks via the callee's return sort."""
     with pytest.raises(PyanttError, match="return type"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> bool:
     return x > 0
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return g(x)
 """))
@@ -994,13 +994,13 @@ def f(x: int) -> int:
 def test_call_render_smoke(tmp_path):
     """Emission: callee before caller, application syntax, let-script proof."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == 4 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
 def quad(x: int) -> int:
     return twice(twice(x))
 
-@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
 def twice(x: int) -> int:
     return x + x
 """))
@@ -1018,13 +1018,13 @@ def twice(x: int) -> int:
 def test_call_render_requires_lets(tmp_path):
     """Callee `requires` become `let rq` subgoals feeding `<callee>_spec`."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.y > 0, ensures=pr.var.result == 2 * pr.var.y)
+@pa.contract(requires=pa.var.y > 0, ensures=pa.var.result == 2 * pa.var.y)
 def twice_pos(y: int) -> int:
     return y + y
 
-@pr.contract(requires=pr.var.x > 0, ensures=pr.var.result == 2 * pr.var.x)
+@pa.contract(requires=pa.var.x > 0, ensures=pa.var.result == 2 * pa.var.x)
 def caller(x: int) -> int:
     return twice_pos(x)
 """))
@@ -1036,13 +1036,13 @@ def caller(x: int) -> int:
 def test_call_spec_name_no_collision(tmp_path):
     """A python `foo_spec` function cannot collide with `foo`'s spec."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def foo(x: int) -> int:
     return x
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def foo_spec(x: int) -> int:
     return x
 """))
@@ -1057,9 +1057,9 @@ def foo_spec(x: int) -> int:
 
 def test_for_loop_helper_ir(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 2 * pa.var.n)
 def tally(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1078,9 +1078,9 @@ def tally(n: int) -> int:
 
 def test_for_param_delta_is_cap(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == pr.var.n * pr.var.k)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == pa.var.n * pa.var.k)
 def f(n: int, k: int) -> int:
     s = 0
     for i in range(n):
@@ -1093,9 +1093,9 @@ def f(n: int, k: int) -> int:
 
 def test_for_multi_acc_projects(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 2 * pa.var.n)
 def f(n: int) -> int:
     a = 0
     b = 0
@@ -1115,9 +1115,9 @@ def test_for_recompute_gets_cond_no_helper(tmp_path):
     """`x = i` is recomputed per iteration — a closed form under `cond`
     guards the empty range; no helper is generated."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= pr.var.n - 1)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= pa.var.n - 1)
 def f(n: int) -> int:
     x = 0
     for i in range(n):
@@ -1133,9 +1133,9 @@ def f(n: int) -> int:
 def test_while_rejected(tmp_path):
     with pytest.raises(PyanttError, match="`while`"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     while n > 0:
         n -= 1
@@ -1146,9 +1146,9 @@ def f(n: int) -> int:
 def test_for_iterable_rejected(tmp_path):
     with pytest.raises(PyanttError, match="range"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for x in n:
@@ -1160,9 +1160,9 @@ def f(n: int) -> int:
 def test_for_break_rejected(tmp_path):
     with pytest.raises(PyanttError, match="`break`"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1176,9 +1176,9 @@ def f(n: int) -> int:
 def test_for_else_rejected(tmp_path):
     with pytest.raises(PyanttError, match="else"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1192,9 +1192,9 @@ def f(n: int) -> int:
 def test_for_nested_rejected(tmp_path):
     with pytest.raises(PyanttError, match="nested"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1207,9 +1207,9 @@ def f(n: int) -> int:
 def test_for_return_inside_rejected(tmp_path):
     with pytest.raises(PyanttError, match="`return` inside `for`"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1221,9 +1221,9 @@ def f(n: int) -> int:
 def test_for_conditional_update_rejected(tmp_path):
     with pytest.raises(PyanttError, match="conditional updates"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1236,9 +1236,9 @@ def f(n: int) -> int:
 def test_for_i_dependent_acc_rejected(tmp_path):
     with pytest.raises(PyanttError, match="induction variable"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1250,9 +1250,9 @@ def f(n: int) -> int:
 def test_for_geometric_acc_rejected(tmp_path):
     with pytest.raises(PyanttError, match="nonlinear accumulator"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     x = 1
     for i in range(n):
@@ -1264,9 +1264,9 @@ def f(n: int) -> int:
 def test_for_coupled_acc_rejected(tmp_path):
     with pytest.raises(PyanttError, match="loop-carried"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     y = 0
@@ -1281,9 +1281,9 @@ def test_for_loop_var_scoped(tmp_path):
     """`i` cannot be read after the loop (semantic delta vs Python)."""
     with pytest.raises(PyanttError, match="scoped to its loop"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1296,9 +1296,9 @@ def test_for_fresh_var_unbound_after(tmp_path):
     """A name bound only inside the loop may not exist afterwards."""
     with pytest.raises(PyanttError, match="unbound"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     for i in range(n):
         last = i
@@ -1309,9 +1309,9 @@ def f(n: int) -> int:
 def test_for_negative_step_rejected(tmp_path):
     with pytest.raises(PyanttError, match="step"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n, 0, -1):
@@ -1323,9 +1323,9 @@ def f(n: int) -> int:
 def test_for_nonliteral_step_rejected(tmp_path):
     with pytest.raises(PyanttError, match="step"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int, s: int) -> int:
     t = 0
     for i in range(0, n, s):
@@ -1336,9 +1336,9 @@ def f(n: int, s: int) -> int:
 
 def test_for_loop_renders_helper_and_en_let(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result == 2 * pr.var.n)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result == 2 * pa.var.n)
 def tally(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1358,9 +1358,9 @@ def tally(n: int) -> int:
 def test_for_tuple_target_rejected(tmp_path):
     with pytest.raises(PyanttError, match="plain name"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i, j in range(n):
@@ -1372,9 +1372,9 @@ def f(n: int) -> int:
 def test_for_continue_rejected(tmp_path):
     with pytest.raises(PyanttError, match="`continue`"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(n: int) -> int:
     s = 0
     for i in range(n):
@@ -1388,9 +1388,9 @@ def f(n: int) -> int:
 def test_for_affine_recompute_allowed(tmp_path):
     """`x = 2 * i + n` is affine in `i` — class-B, no helper."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(requires=pr.var.n > 0, ensures=pr.var.result == 3 * pr.var.n - 2)
+@pa.contract(requires=pa.var.n > 0, ensures=pa.var.result == 3 * pa.var.n - 2)
 def f(n: int) -> int:
     x = 0
     for i in range(n):
@@ -1406,9 +1406,9 @@ def f(n: int) -> int:
 
 def test_tuple_annotation(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(t: tuple[int, bool]) -> tuple[int, bool]:
     return t
 """))
@@ -1420,17 +1420,17 @@ def f(t: tuple[int, bool]) -> tuple[int, bool]:
 
 def test_optional_annotations(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int | None) -> int:
     return 0
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> Optional[int]:
     return 0
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def h(x: int) -> None | bool:
     return True
 """))
@@ -1442,9 +1442,9 @@ def h(x: int) -> None | bool:
 
 def test_nested_tuple_annotation(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(t: tuple[tuple[int, int], bool]) -> int:
     return t[0][0]
 """))
@@ -1462,9 +1462,9 @@ def test_bad_annotations_rejected(tmp_path):
     ]:
         with pytest.raises(PyanttError, match=msg):
             parse_file(write(tmp_path, f"""
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: {ann}) -> int:
     return 0
 """))
@@ -1473,9 +1473,9 @@ def f(x: {ann}) -> int:
 def test_return_none_rejected(tmp_path):
     with pytest.raises(PyanttError, match="`None` is not a type"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> None:
     return 0
 """))
@@ -1483,9 +1483,9 @@ def f(x: int) -> None:
 
 def test_tuple_literal_body(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> tuple[int, int]:
     return (1, x)
 """))
@@ -1497,9 +1497,9 @@ def f(x: int) -> tuple[int, int]:
 def test_one_tuple_rejected(tmp_path):
     with pytest.raises(PyanttError, match="1-tuples"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return (x,)
 """))
@@ -1507,13 +1507,13 @@ def f(x: int) -> int:
 
 def test_tuple_unpacking(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> tuple[int, int]:
     return (x, x + 1)
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     a, b = f(x)
     return a
@@ -1527,9 +1527,9 @@ def g(x: int) -> int:
 
 def test_tuple_unpacking_literal(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     a, b = (x, x * 2)
     return b
@@ -1540,9 +1540,9 @@ def f(x: int) -> int:
 
 def test_tuple_swap_unpacking(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(a: int, b: int) -> int:
     a, b = b, a
     return a
@@ -1553,13 +1553,13 @@ def f(a: int, b: int) -> int:
 def test_unpack_arity_mismatch(tmp_path):
     with pytest.raises(PyanttError, match="cannot unpack 2 values into 3"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> tuple[int, int]:
     return (x, x)
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int:
     a, b, c = f(x)
     return a
@@ -1568,9 +1568,9 @@ def g(x: int) -> int:
 
 def test_tuple_subscript(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(t: tuple[int, bool]) -> int:
     return t[0]
 """))
@@ -1586,9 +1586,9 @@ def test_tuple_subscript_rejections(tmp_path):
     ]:
         with pytest.raises(PyanttError, match=msg):
             parse_file(write(tmp_path, f"""
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(t: tuple[int, bool], i: int) -> int:
     return {sub}
 """))
@@ -1597,9 +1597,9 @@ def f(t: tuple[int, bool], i: int) -> int:
 def test_subscript_on_non_tuple_rejected(tmp_path):
     with pytest.raises(PyanttError, match="tuple-typed"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     return x[0]
 """))
@@ -1607,9 +1607,9 @@ def f(x: int) -> int:
 
 def test_return_none_in_optional(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int | None:
     return None
 """))
@@ -1619,9 +1619,9 @@ def f(x: int) -> int | None:
 def test_bare_none_rejected(tmp_path):
     with pytest.raises(PyanttError, match="cannot infer the Optional type"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     y = None
     return x
@@ -1630,9 +1630,9 @@ def f(x: int) -> int:
 
 def test_annotated_none_assign(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int | None:
     y: Optional[int] = None
     return y
@@ -1642,9 +1642,9 @@ def f(x: int) -> int | None:
 
 def test_some_node(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int | None:
     return Some(x)
 """))
@@ -1655,9 +1655,9 @@ def f(x: int) -> int | None:
 
 def test_implicit_some_wrap(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int | None:
     return 5
 """))
@@ -1668,9 +1668,9 @@ def f(x: int) -> int | None:
 def test_optional_type_mismatch_rejected(tmp_path):
     with pytest.raises(PyanttError, match="return type mismatch"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int | None:
     y: Optional[bool] = Some(True)
     return y
@@ -1679,9 +1679,9 @@ def f(x: int) -> int | None:
 
 def test_is_none_nodes(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(o: int | None) -> int:
     if o is None:
         return 0
@@ -1695,9 +1695,9 @@ def f(o: int | None) -> int:
 
 def test_is_not_none_and_eq_none(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(o: int | None) -> int:
     if o is not None:
         return 1
@@ -1714,9 +1714,9 @@ def f(o: int | None) -> int:
 def test_is_none_on_non_optional_rejected(tmp_path):
     with pytest.raises(PyanttError, match="Optional-typed"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(x: int) -> int:
     if x is None:
         return 0
@@ -1727,9 +1727,9 @@ def f(x: int) -> int:
 def test_body_eq_on_tuples_rejected(tmp_path):
     with pytest.raises(PyanttError, match="== / != on tuples, Optionals and lists"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(a: tuple[int, int], b: tuple[int, int]) -> int:
     if a == b:
         return 1
@@ -1740,9 +1740,9 @@ def f(a: tuple[int, int], b: tuple[int, int]) -> int:
 def test_body_option_eq_rejected(tmp_path):
     with pytest.raises(PyanttError, match="== / != on tuples, Optionals and lists"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(a: int | None, b: int | None) -> int:
     if a == b:
         return 1
@@ -1752,9 +1752,9 @@ def f(a: int | None, b: int | None) -> int:
 
 def test_contract_result_eq_none(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == None)
+@pa.contract(ensures=pa.var.result == None)
 def f(x: int) -> int | None:
     return None
 """))
@@ -1765,11 +1765,11 @@ def f(x: int) -> int | None:
 
 def test_contract_is_some_is_none(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(
-    requires=pr.is_none(pr.var.o),
-    ensures=pr.is_some(pr.var.result),
+@pa.contract(
+    requires=pa.is_none(pa.var.o),
+    ensures=pa.is_some(pa.var.result),
 )
 def f(o: int | None) -> int | None:
     return Some(0)
@@ -1780,11 +1780,11 @@ def f(o: int | None) -> int | None:
     assert ens.kind == "cmp" and ens.value == "!="
 
 
-def test_contract_pr_some_pr_none(tmp_path):
+def test_contract_pa_some_pa_none(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == pr.some(5) or pr.var.result == pr.none)
+@pa.contract(ensures=pa.var.result == pa.some(5) or pa.var.result == pa.none)
 def f(x: int) -> int | None:
     return Some(x)
 """))
@@ -1794,9 +1794,9 @@ def f(x: int) -> int | None:
 
 def test_contract_tuple_eq(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == (pr.var.a, pr.var.b))
+@pa.contract(ensures=pa.var.result == (pa.var.a, pa.var.b))
 def f(a: int, b: int) -> tuple[int, int]:
     return (a, b)
 """))
@@ -1807,9 +1807,9 @@ def f(a: int, b: int) -> tuple[int, int]:
 def test_contract_tuple_ty_mismatch_rejected(tmp_path):
     with pytest.raises(PyanttError, match="cannot compare tuple"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == (True, pr.var.b))
+@pa.contract(ensures=pa.var.result == (True, pa.var.b))
 def f(b: int) -> tuple[int, int]:
     return (b, b)
 """))
@@ -1817,9 +1817,9 @@ def f(b: int) -> tuple[int, int]:
 
 def test_contract_result_subscript(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result[0] == pr.var.a)
+@pa.contract(ensures=pa.var.result[0] == pa.var.a)
 def f(a: int, b: int) -> tuple[int, int]:
     return (a, b)
 """))
@@ -1829,17 +1829,17 @@ def f(a: int, b: int) -> tuple[int, int]:
 
 def test_render_tuple_option(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result[0] == pr.var.a)
+@pa.contract(ensures=pa.var.result[0] == pa.var.a)
 def f(a: int, b: bool) -> tuple[int, bool]:
     return (a, b)
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def g(x: int) -> int | None:
     return None
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def h(o: int | None) -> int:
     if o is None:
         return 7
@@ -1860,9 +1860,9 @@ def h(o: int | None) -> int:
 
 def test_list_annotation(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     return 0
 """))
@@ -1871,9 +1871,9 @@ def f(xs: list[int]) -> int:
 
 def test_list_nested_annotation(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[tuple[int, bool]]) -> int:
     return 0
 """))
@@ -1882,9 +1882,9 @@ def f(xs: list[tuple[int, bool]]) -> int:
 
 def test_list_literal(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f() -> list[int]:
     return [1, 2, 3]
 """))
@@ -1894,9 +1894,9 @@ def f() -> list[int]:
 
 def test_list_empty_literal(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f() -> list[int]:
     return []
 """))
@@ -1906,9 +1906,9 @@ def f() -> list[int]:
 
 def test_list_concat(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int], ys: list[int]) -> list[int]:
     return xs + ys
 """))
@@ -1918,9 +1918,9 @@ def f(xs: list[int], ys: list[int]) -> list[int]:
 def test_list_star_rejected(tmp_path):
     with pytest.raises(PyanttError, match="concatenation"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> list[int]:
     return xs * 2
 """))
@@ -1929,9 +1929,9 @@ def f(xs: list[int]) -> list[int]:
 def test_list_body_subscript_rejected(tmp_path):
     with pytest.raises(PyanttError, match="indexing a list is a proposition"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     return xs[0]
 """))
@@ -1939,9 +1939,9 @@ def f(xs: list[int]) -> int:
 
 def test_list_len_call(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     return len(xs)
 """))
@@ -1951,9 +1951,9 @@ def f(xs: list[int]) -> int:
 
 def test_for_list_helper(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     s = 0
     for x in xs:
@@ -1970,9 +1970,9 @@ def f(xs: list[int]) -> int:
 def test_for_list_shadow(tmp_path):
     """An element-dependent delta gets a shadow spec-function."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     s = 0
     for x in xs:
@@ -1986,9 +1986,9 @@ def f(xs: list[int]) -> int:
 def test_for_list_const_delta_no_shadow(tmp_path):
     """A const (`+= 1`) delta uses the closed form — no shadow."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     c = 0
     for x in xs:
@@ -2001,9 +2001,9 @@ def f(xs: list[int]) -> int:
 
 def test_for_list_append_acc(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> list[int]:
     out = []
     for x in xs:
@@ -2018,9 +2018,9 @@ def f(xs: list[int]) -> list[int]:
 def test_for_list_coupled_rejected(tmp_path):
     with pytest.raises(PyanttError, match="coupled"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     s = 0
     t = 0
@@ -2034,9 +2034,9 @@ def f(xs: list[int]) -> int:
 def test_for_list_nonlinear_rejected(tmp_path):
     with pytest.raises(PyanttError, match="not affine"):
         parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     p = 1
     for x in xs:
@@ -2047,9 +2047,9 @@ def f(xs: list[int]) -> int:
 
 def test_for_list_recomputed_var(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=True)
+@pa.contract(ensures=True)
 def f(xs: list[int]) -> int:
     v = 0
     for x in xs:
@@ -2061,11 +2061,11 @@ def f(xs: list[int]) -> int:
     assert body.children[2].kind == "getor"
 
 
-def test_contract_pr_len(tmp_path):
+def test_contract_pa_len(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.len(pr.var.result) == pr.len(pr.var.xs))
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs))
 def f(xs: list[int]) -> list[int]:
     return xs
 """))
@@ -2077,9 +2077,9 @@ def f(xs: list[int]) -> list[int]:
 def test_contract_list_subscript(tmp_path):
     """`v.xs[i] == v` -> `get_elem? xs (up i) ≡ some v`."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.xs[0] == pr.var.xs[0])
+@pa.contract(ensures=pa.var.xs[0] == pa.var.xs[0])
 def f(xs: list[int]) -> list[int]:
     return xs
 """))
@@ -2093,9 +2093,9 @@ def f(xs: list[int]) -> list[int]:
 def test_contract_list_subscript_wrap(tmp_path):
     """The plain side of `xs[i] == v` is `some`-wrapped."""
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.xs[0] == 5)
+@pa.contract(ensures=pa.var.xs[0] == 5)
 def f(xs: list[int]) -> list[int]:
     return xs
 """))
@@ -2106,9 +2106,9 @@ def f(xs: list[int]) -> list[int]:
 
 def test_contract_list_literal(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.result == [1, 2])
+@pa.contract(ensures=pa.var.result == [1, 2])
 def f() -> list[int]:
     return [1, 2]
 """))
@@ -2118,9 +2118,9 @@ def f() -> list[int]:
 
 def test_list_render_smoke(tmp_path):
     fns = parse_file(write(tmp_path, """
-import pyantt as pr
+import pyantt as pa
 
-@pr.contract(ensures=pr.var.xs[0] == 5)
+@pa.contract(ensures=pa.var.xs[0] == 5)
 def f(xs: list[int]) -> int:
     s = 0
     for x in xs:

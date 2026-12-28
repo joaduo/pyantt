@@ -1,21 +1,21 @@
 """PyAnTT: a small, statically analyzed subset of Python verified through AnTT.
 
-The ``contract`` decorator and the ``pr`` namespace exist so that annotated
+The ``contract`` decorator and the ``pa`` namespace exist so that annotated
 modules remain importable Python. PyAnTT itself never executes the analyzed
-module: contracts are read from the AST, and ``pr.x > 0 and ...`` is
+module: contracts are read from the AST, and ``pa.var.x > 0 and ...`` is
 interpreted as a logical formula, not evaluated.
 """
 
 from __future__ import annotations
 
-__all__ = ["contract", "pr", "var", "requires", "ensures"]
+__all__ = ["contract", "pa", "var", "requires", "ensures"]
 __version__ = "0.1.0"
 
 
 class _Symbol:
     """A placeholder for contract expressions evaluated at runtime.
 
-    ``pr.amount > 0 and pr.account.balance >= pr.amount`` must not crash when
+    ``pa.var.amount > 0 and pa.var.account.balance >= pa.var.amount`` must not crash when
     Python evaluates decorator arguments at import time. Every operation on a
     ``_Symbol`` yields another ``_Symbol``; ``bool`` of one is ``True`` so
     ``and``/``or``/``not`` work.
@@ -23,7 +23,7 @@ class _Symbol:
 
     __slots__ = ("_name",)
 
-    def __init__(self, name: str = "pr") -> None:
+    def __init__(self, name: str = "pa") -> None:
         self._name = name
 
     def __getattr__(self, item: str) -> "_Symbol":
@@ -50,11 +50,11 @@ class _Symbol:
     __getitem__ = _op
 
 
-class _PrModule:
-    """The ``pr`` namespace: attribute access yields contract symbols."""
+class _PaModule:
+    """The ``pa`` namespace: attribute access yields contract symbols."""
 
     def __getattr__(self, item: str) -> _Symbol:
-        return _Symbol(f"pr.{item}")
+        return _Symbol(f"pa.{item}")
 
 
 def contract(*args: object, **kwargs: object):
@@ -73,12 +73,12 @@ def contract(*args: object, **kwargs: object):
     return decorator
 
 
-pr = _PrModule()
-pr.contract = contract  # type: ignore[attr-defined]
+pa = _PaModule()
+pa.contract = contract  # type: ignore[attr-defined]
 
-# `pr.var.<name>` / `v = pr.var` aliases and the `pr.requires(...)` /
-# `pr.ensures(...)` clause constructors must evaluate when the decorated
+# `pa.var.<name>` / `v = pa.var` aliases and the `pa.requires(...)` /
+# `pa.ensures(...)` clause constructors must evaluate when the decorated
 # module is imported; the static checker reads them from the AST instead.
-var = _Symbol("pr.var")
-requires = _Symbol("pr.requires")
-ensures = _Symbol("pr.ensures")
+var = _Symbol("pa.var")
+requires = _Symbol("pa.requires")
+ensures = _Symbol("pa.ensures")

@@ -96,7 +96,7 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
   computes needed `from … use …` lines, emits `omega (linear[, division])`
   proofs where the goal is linear-arithmetic and a `?proof` hole otherwise.
 - **runtime shim** (`pyantt/__init__.py`): a real `contract` decorator and
-  a `_Symbol` type so `import pyantt as pr` modules remain importable —
+  a `_Symbol` type so `import pyantt as pa` modules remain importable —
   contracts are still never evaluated by the checker.
 
 ## 5. Smallest feasible end-to-end implementation
@@ -112,8 +112,8 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
   assignment semantics via `cond`-merged environments), `pass`. No loops,
   calls, recursion, mutation, `try`, `with`, walrus, f-strings.
 - Contracts: arithmetic, comparisons, `and`/`or`/`not`, `==`/`!=`,
-  `pr.var.<param>` / `pr.var.result`, `pr.old(e)` (params are immutable
-  ⇒ old ≡ new), `pr.all`/`pr.any` (n-ary folds of `×`/`⊎`). `or` is the
+  `pa.var.<param>` / `pa.var.result`, `pa.old(e)` (params are immutable
+  ⇒ old ≡ new), `pa.all`/`pa.any` (n-ary folds of `×`/`⊎`). `or` is the
   *computational* sum `⊎`, equivalent to mere-or for the decidable
   contracts we support.
 - Automation: `omega (linear, division)` covers linear integer arithmetic.
@@ -122,7 +122,7 @@ foo.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶ out/
 - AnTT upstream warns it is only tested on x86-64 Linux; the aarch64 macOS
   build is unofficial — if `cargo build -p antt` fails there, users need an
   AnTT checkout + toolchain anyway (documented in README).
-- `pr.old` cannot express old heap/heap state (no mutation in subset).
+- `pa.old` cannot express old heap/heap state (no mutation in subset).
 
 ## 7. Implementation notes (post-MVP findings)
 

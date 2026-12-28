@@ -1,11 +1,11 @@
-import pyantt as pr
+import pyantt as pa
 
-v = pr.var
+v = pa.var
 
 
-@pr.contract(
+@pa.contract(
     requires=v.x > 0,
-    ensures=pr.is_some(v.result),
+    ensures=pa.is_some(v.result),
 )
 def sign(x: int) -> int | None:
     """`int | None` (= `Optional[int]`) lowers to `Option ℤ`; `return 1` is
@@ -17,19 +17,19 @@ def sign(x: int) -> int | None:
     return None
 
 
-@pr.contract(
-    requires=pr.is_none(v.o),
+@pa.contract(
+    requires=pa.is_none(v.o),
     ensures=v.result == 7,
 )
 def absent(o: int | None) -> int:
-    """`o is None` is a Bool test (`Option-elim`); `pr.is_none`/`pr.is_some`
+    """`o is None` is a Bool test (`Option-elim`); `pa.is_none`/`pa.is_some`
     are its contract-level counterparts."""
     if o is None:
         return 7
     return 3
 
 
-@pr.contract(ensures=v.result == v.o)
+@pa.contract(ensures=v.result == v.o)
 def roundtrip(o: int | None) -> int | None:
     if o is not None:
         return o

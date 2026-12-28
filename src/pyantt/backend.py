@@ -974,8 +974,8 @@ class _Renderer:
         telescope = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
         for r in fn.requires:
             telescope.append(f"({self.render(r)})")
-        for pr in props:
-            telescope.append(f"({self.render(pr)})")
+        for prop in props:
+            telescope.append(f"({self.render(prop)})")
         lines.append(f"{size_name} : {' → '.join(telescope)} → {self.render(goal)}")
         clause_args = [param_names[p.name] for p in fn.params]
         taken = set(clause_args) | set(self.ctx.antt_names.values())

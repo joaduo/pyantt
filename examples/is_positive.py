@@ -1,9 +1,9 @@
-import pyantt as pr
+import pyantt as pa
 
 
-@pr.contract(
-    requires=pr.var.x > 0,
-    ensures=pr.var.result,
+@pa.contract(
+    requires=pa.var.x > 0,
+    ensures=pa.var.result,
 )
 def is_positive(x: int) -> bool:
     return x > 0

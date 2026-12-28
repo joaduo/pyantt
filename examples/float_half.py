@@ -1,9 +1,9 @@
-import pyantt as pr
+import pyantt as pa
 
 
-@pr.contract(
-    pr.requires(pr.var.x >= 0.0),
-    pr.ensures(pr.var.result >= 0.0),
+@pa.contract(
+    pa.requires(pa.var.x >= 0.0),
+    pa.ensures(pa.var.result >= 0.0),
 )
 def half_nonneg(x: float) -> float:
     return x * 0.5

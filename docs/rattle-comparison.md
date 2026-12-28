@@ -25,7 +25,7 @@ pub fn max(x: u8, y: u8) -> u8
 
 ```python
 # PyAnTT — verifies today
-@pr.contract(ensures=pr.var.result >= pr.var.x and pr.var.result >= pr.var.y)
+@pa.contract(ensures=pa.var.result >= pa.var.x and pa.var.result >= pa.var.y)
 def max_of(x: int, y: int) -> int:
     if x > y:
         return x
@@ -56,11 +56,11 @@ pub fn quad(x: u8) -> u8
 
 ```python
 # PyAnTT — verifies today (see `.plans/stage2-calls.md`)
-@pr.contract(ensures=pr.var.result == 2 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 2 * pa.var.x)
 def twice(x: int) -> int:
     return x + x
 
-@pr.contract(ensures=pr.var.result == 4 * pr.var.x)
+@pa.contract(ensures=pa.var.result == 4 * pa.var.x)
 def quad(x: int) -> int:
     return twice(twice(x))   # spec composed from twice's ensures
 ```
@@ -163,7 +163,7 @@ fn fact(n: u64) -> u64
 ```
 
 ```python
-@pr.contract(requires=pr.var.n >= 0, ensures=pr.var.result >= 1)
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 1)
 def fact(n: int) -> int:
     if n == 0:
         return 1
@@ -171,7 +171,7 @@ def fact(n: int) -> int:
 ```
 
 Rattle's answer is `f-size` — a separately proved decreasing measure —
-and PyAnTT mirrors it: `decreases=<int expr>` on `@pr.contract`
+and PyAnTT mirrors it: `decreases=<int expr>` on `@pa.contract`
 (defaulting to the first `int` parameter) gives the measure, and each
 self-call site generates a `f_size` obligation "instantiated measure `<`
 current measure". The encoding is the same native-`ℕ` fuel recursion
@@ -195,9 +195,9 @@ user fills `proofs/*.antt` until `bazel build` is green.
 
 ```python
 # True contract the tactic can't close — no longer a hard reject.
-@pr.contract(
-    requires=pr.var.x <= pr.var.y,              # trichotomy case
-    ensures=pr.var.x < pr.var.y or pr.var.x == pr.var.y,
+@pa.contract(
+    requires=pa.var.x <= pa.var.y,              # trichotomy case
+    ensures=pa.var.x < pa.var.y or pa.var.x == pa.var.y,
 )
 def cmp(x: int, y: int) -> int: ...
 ```
@@ -257,9 +257,9 @@ pub fn root(a: f64, b: f64, c: f64) -> Option<f64>
 # PyAnTT today: `float` → RattleIeee.Float (vendored IEEE-754 binary64).
 # Literal computations verify; `result == x` is *correctly rejected*
 # for NaN (IEEE `==`, same as Python).
-@pr.contract(
-    pr.requires(pr.var.x >= 0.0),
-    pr.ensures(pr.var.result >= 0.0),
+@pa.contract(
+    pa.requires(pa.var.x >= 0.0),
+    pa.ensures(pa.var.result >= 0.0),
 )
 def half_nonneg(x: float) -> float:
     return x * 0.5   # verifies: grind reasons through the IEEE defs
@@ -315,7 +315,7 @@ def sign(x: int) -> int | None:                    # → Option ℤ
 - **`None`/`Optional`**: **landed**. `Optional[T]` / `T | None` →
   `Option T`; `None`/`Some(e)`/implicit `some`-wrap in `-> T | None`
   contexts; `x is None` is a Bool `Option-elim` test; contracts get
-  `pr.is_none`/`pr.is_some` (`o ≡ none` / `¬ (o ≡ none)`). Caveat: body
+  `pa.is_none`/`pa.is_some` (`o ≡ none` / `¬ (o ≡ none)`). Caveat: body
   `==` on tuple/Option values is rejected — no Bool decider; value
   equality is contract-level only.
 - **dataclasses / Enum**: AnTT `record`/`data` exist, but bodies need
@@ -327,7 +327,7 @@ def sign(x: int) -> int | None:                    # → Option ℤ
   "translation sketch" below). Element-dependent deltas become shadow
   functions `E` — the element-sum/element-map — and the loop spec is a
   proved clause-style induction per accumulator. Contracts get
-  `pr.len(xs)`, `xs[i]` (`get_elem?`, an `Option`), and list literals.
+  `pa.len(xs)`, `xs[i]` (`get_elem?`, an `Option`), and list literals.
   **Still open (6b):** per-element facts of a shadow (`E xs ≥ 0`,
   `length (E xs) ≡ length xs`) are real list inductions the generated
   specs don't emit — `E` stays opaque to the caller — and nothing like

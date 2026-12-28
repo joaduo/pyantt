@@ -23,7 +23,7 @@ lowers contract-annotated functions to a small verification IR, renders
 ### Statements and expressions that work
 
 - Module-level `def` (not `async def`, not nested) decorated with
-  `@pr.contract(...)` — the decorator call is mandatory.
+  `@pa.contract(...)` — the decorator call is mandatory.
 - Type annotations `-> int` / `-> float` / `-> bool` /
   `-> tuple[int, bool, …]` / `-> Optional[int]` / `-> int | None` on
   parameters and return; every parameter must be annotated. Nesting
@@ -34,7 +34,7 @@ lowers contract-annotated functions to a small verification IR, renders
 - `if` / `elif` / `else`, including branches that assign different
   variables (environments merge through `cond`).
 - `pass`, docstrings.
-- Calls to other `@pr.contract` functions **in the same module** —
+- Calls to other `@pa.contract` functions **in the same module** —
   `g(a, b + 1)`, nested `g(h(x))`, in conditions and ternaries. The
   callee's signature fixes the arity and sorts; the caller's spec
   discharges each callee `requires` clause (instantiated at the call
@@ -91,10 +91,10 @@ rejects may be genuinely false, not just unprovable.
 ### Contracts
 
 ```python
-v = pr.var  # optional alias, module level, before the def
+v = pa.var  # optional alias, module level, before the def
 
-@pr.contract(
-    pr.requires(v.x >= 0, v.y >= 0),  # clause calls: positional, first
+@pa.contract(
+    pa.requires(v.x >= 0, v.y >= 0),  # clause calls: positional, first
     ensures=v.result >= v.x and v.result >= v.y,
 )
 ```
@@ -102,32 +102,32 @@ v = pr.var  # optional alias, module level, before the def
 - `requires` / `ensures` are AST-interpreted formulas, never evaluated.
   `and`/`or`/`not` are logical connectives (`×` / `⊎` / `¬`), *not*
   Python truthiness; `True`/`False` fold away.
-- Variables live under `pr.var`: `pr.var.<param>` names a parameter,
-  `pr.var.result` the return value. `v = pr.var` at module level (before
-  the `def`) aliases the namespace to `v.<name>`. This keeps `pr.*` free
-  for contract combinators: `pr.old(e)` (the pre-state — identical to
-  `e`: parameters are immutable), `pr.all(...)` / `pr.any(...)` n-ary
+- Variables live under `pa.var`: `pa.var.<param>` names a parameter,
+  `pa.var.result` the return value. `v = pa.var` at module level (before
+  the `def`) aliases the namespace to `v.<name>`. This keeps `pa.*` free
+  for contract combinators: `pa.old(e)` (the pre-state — identical to
+  `e`: parameters are immutable), `pa.all(...)` / `pa.any(...)` n-ary
   `×` / `⊎`. A parameter may be named `old`/`all`/`any`/`var` (reachable
-  as `pr.var.<name>`); `result` is reserved.
+  as `pa.var.<name>`); `result` is reserved.
 - **Multiple clauses**: `requires=`/`ensures=` kwargs take one clause (or
-  a tuple/list of them); positional `pr.requires(e1, e2, ...)` /
-  `pr.ensures(e1, e2, ...)` calls each contribute clauses (Python
+  a tuple/list of them); positional `pa.requires(e1, e2, ...)` /
+  `pa.ensures(e1, e2, ...)` calls each contribute clauses (Python
   requires positional args before kwargs). Requires clauses become
   separate spec hypotheses; ensures clauses conjoin with `×`.
 - Comparisons produce propositions; a bare `bool` expression coerces via
-  `b ≡ true`. `pr.var.result` is forbidden in `requires`.
+  `b ≡ true`. `pa.var.result` is forbidden in `requires`.
 - **Tuples and options in contracts**: `v.t[<int literal>]` projects a
   tuple parameter/result (`v.result[0]`); tuple literals and `==`/`!=`
   on tuples compare componentwise via `≡`. `v.o == None`,
-  `v.o is None`, `pr.is_none(v.o)` all mean `o ≡ none`;
-  `pr.is_some(v.o)` / `v.o is not None` mean `¬ (o ≡ none)`. `pr.some(e)`
-  builds an `Option` for comparisons (`v.result == pr.some(5)`).
+  `v.o is None`, `pa.is_none(v.o)` all mean `o ≡ none`;
+  `pa.is_some(v.o)` / `v.o is not None` mean `¬ (o ≡ none)`. `pa.some(e)`
+  builds an `Option` for comparisons (`v.result == pa.some(5)`).
   Ordering ops (`<`, `<=`, …) on tuples/options stay rejected.
 - **Lists in contracts**: parameters/results may be `list[T]`.
-  `pr.len(v.xs)` is `of_nat (length xs)` — an `int`. `v.xs[i]` (any
+  `pa.len(v.xs)` is `of_nat (length xs)` — an `int`. `v.xs[i]` (any
   `int` index expression) is `get_elem? xs (up i)` — an `Option`, so
   `v.xs[0] == 5` compares `Option`-wise: the plain side is implicitly
-  `some`-wrapped, matching `pr.some(5)`. List literals in contracts
+  `some`-wrapped, matching `pa.some(5)`. List literals in contracts
   (`v.result == [1, 2]`) work element-type-checked. Ordering ops on
   lists stay rejected; there is no quantification over elements (§3.1).
 
@@ -229,10 +229,10 @@ Semantic deltas vs Python:
 
 A function may call **itself** when a decreasing measure is known:
 
-- `decreases=<expr>` on `@pr.contract` — a single `int`-sorted
+- `decreases=<expr>` on `@pa.contract` — a single `int`-sorted
   expression over the parameters (the same contract-expression language
-  as `requires`, minus `pr.var.result`). Example:
-  `decreases=pr.var.b` for `gcd`, `decreases=pr.var.n - pr.var.m` for a
+  as `requires`, minus `pa.var.result`). Example:
+  `decreases=pa.var.b` for `gcd`, `decreases=pa.var.n - pa.var.m` for a
   compound measure.
 - If `decreases=` is omitted, it defaults to the **first `int`
   parameter** — `fact`/`fib`/`sum_to` need no annotation. A function
@@ -336,7 +336,7 @@ The contract language only sees parameters, `result`, `old`, `all`,
   so `ensures` of `f` cannot name `g` (bodies may call `g` — the caller
   then reasons through `g`'s contract, never its body).
 - No quantification over list elements: `list[T]` values exist and
-  `pr.len`/literal indexing (`v.xs[i]`, an `Option`) are contract-level,
+  `pa.len`/literal indexing (`v.xs[i]`, an `Option`) are contract-level,
   but "for all `i`, `xs[i] ≥ 0`" cannot be said — per-element facts of
   a loop's shadow `E` (`E xs ≥ 0`, `length (E xs) ≡ length xs`) are
   real list inductions that the generated specs do not emit (the
@@ -345,7 +345,7 @@ The contract language only sees parameters, `result`, `old`, `all`,
   user-defined.
 - No state: nothing like Rattle's `now`/`old`/`new`, so frame and
   mutation properties do not exist here.
-- `pr.old` is a no-op (parameters are immutable), so it cannot express
+- `pa.old` is a no-op (parameters are immutable), so it cannot express
   "the old value of a mutated variable" — there is nothing mutable.
 
 ### 3.2 Automation gaps — the property is statable but the tactic fails
@@ -369,7 +369,7 @@ imported rulesets. Its budget is finite (a step limit per call).
 
 Concrete failures this produces:
 
-- **Nonlinear arithmetic.** `ensures=pr.result >= pr.x * pr.x` for
+- **Nonlinear arithmetic.** `ensures=pa.result >= pa.x * pa.x` for
   `x ** 2` needs `x^2 = x·x` — a ring identity `omega` cannot use and
   `grind` will not multiply out. True, statable, rejected.
 - **Disjunctions from order.** `x ≤ y → (x < y) ⊎ (x ≡ y)` (trichotomy
@@ -393,7 +393,7 @@ Concrete failures this produces:
   `-7 % -3` is `2` in AnTT's `ℤ`, versus `2` and `-1` in Python), and
   `x // 0` yields `0` instead of raising `ZeroDivisionError`. A contract
   proved here is a theorem about AnTT's operators, so it can be *false
-  in Python* for negative divisors — put `pr.y > 0` in `requires` when
+  in Python* for negative divisors — put `pa.y > 0` in `requires` when
   it matters.
 - `int` is unbounded `ℤ` — actually *more* faithful to Python than
   Rattle's fixed-width `u32`/`i32` (whose specs must reason about
@@ -456,7 +456,7 @@ open goals" — not "verified". Trust strict `check` (or a hole-free
   differences, and `==` on results of straight-line arithmetic.
 - `if`-returning bodies verify when the postcondition is a `×`/`⊎`
   combination `grind` can split — `max_of` is the canonical example.
-- Bool-returning functions verify well when `ensures=pr.result` and the
+- Bool-returning functions verify well when `ensures=pa.result` and the
   body is a comparison the `linear` ruleset can reflect (`x > 0` →
   `ltb 𝟘 x ≡ true`).
 - If a contract fails, first check whether it is *false* (AnTT prints

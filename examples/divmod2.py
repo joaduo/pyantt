@@ -1,9 +1,9 @@
-import pyantt as pr
+import pyantt as pa
 
-v = pr.var
+v = pa.var
 
 
-@pr.contract(
+@pa.contract(
     requires=v.b != 0,
     ensures=(v.result[0] == v.a // v.b, v.result[1] == v.a % v.b),
 )
@@ -15,7 +15,7 @@ def divmod2(a: int, b: int) -> tuple[int, int]:
     return (q, r)
 
 
-@pr.contract(ensures=v.result == 6)
+@pa.contract(ensures=v.result == 6)
 def eleven_halved() -> int:
     """Tuple unpacking `q, r = f()` binds names to projections of the
     callee's returned pair."""

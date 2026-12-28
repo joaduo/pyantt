@@ -24,14 +24,14 @@ def parse_file(path: str | Path) -> list[Function]:
         raise PyanttError(f"cannot parse {path.name}: {e}", Loc(e.lineno or 0, e.offset or 0)) from e
 
     module_name = path.stem
-    pr_aliases, contract_names = _pyantt_names(tree)
+    module_aliases, contract_names = _pyantt_names(tree)
 
     top_level_ids = {id(n) for n in tree.body}
     for node in ast.walk(tree):
         if (
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and id(node) not in top_level_ids
-            and _contract_decorator(node, pr_aliases, contract_names) is not None
+            and _contract_decorator(node, module_aliases, contract_names) is not None
         ):
             raise PyanttError(
                 "@pyantt.contract is only supported on module-level functions",
@@ -44,17 +44,17 @@ def parse_file(path: str | Path) -> list[Function]:
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if _contract_decorator(node, pr_aliases, contract_names) is not None:
+        if _contract_decorator(node, module_aliases, contract_names) is not None:
             sigs[node.name] = _extract_signature(node)
 
-    # Ordered pass over module level: `v = pr.var` aliases accumulate and
+    # Ordered pass over module level: `v = pa.var` aliases accumulate and
     # must precede the functions that use them.
     var_aliases: set[str] = set()
     functions: list[Function] = []
     for node in tree.body:
-        alias = _var_alias(node, pr_aliases)
+        alias = _var_alias(node, module_aliases)
         if alias is not None:
-            if alias in pr_aliases:
+            if alias in module_aliases:
                 raise PyanttError(
                     f"alias `{alias}` conflicts with the pyantt module alias",
                     Loc.from_node(node),
@@ -63,12 +63,12 @@ def parse_file(path: str | Path) -> list[Function]:
             continue
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        deco = _contract_decorator(node, pr_aliases, contract_names)
+        deco = _contract_decorator(node, module_aliases, contract_names)
         if deco is None:
             continue
         functions.append(
             _extract_function(
-                node, deco, module_name, pr_aliases, frozenset(var_aliases), sigs
+                node, deco, module_name, module_aliases, frozenset(var_aliases), sigs
             )
         )
     _check_call_cycles(functions)
@@ -129,8 +129,8 @@ def _check_call_cycles(functions: list[Function]) -> None:
             dfs(fn.name)
 
 
-def _var_alias(node: ast.stmt, pr_aliases: frozenset[str]) -> str | None:
-    """`v = pr.var` (or `v: _ = pr.var`) at module level -> alias name `v`."""
+def _var_alias(node: ast.stmt, module_aliases: frozenset[str]) -> str | None:
+    """`v = pa.var` (or `v: _ = pa.var`) at module level -> alias name `v`."""
     if isinstance(node, ast.Assign) and len(node.targets) == 1:
         target, value = node.targets[0], node.value
     elif isinstance(node, ast.AnnAssign):
@@ -143,7 +143,7 @@ def _var_alias(node: ast.stmt, pr_aliases: frozenset[str]) -> str | None:
         isinstance(value, ast.Attribute)
         and value.attr == "var"
         and isinstance(value.value, ast.Name)
-        and value.value.id in pr_aliases
+        and value.value.id in module_aliases
     ):
         return target.id
     return None
@@ -165,25 +165,25 @@ def _pyantt_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(module_aliases), frozenset(contract_names)
 
 
-def _is_contract_ref(node: ast.expr, pr_aliases: frozenset[str], contract_names: frozenset[str]) -> bool:
+def _is_contract_ref(node: ast.expr, module_aliases: frozenset[str], contract_names: frozenset[str]) -> bool:
     if isinstance(node, ast.Name):
         return node.id in contract_names
     return (
         isinstance(node, ast.Attribute)
         and node.attr == "contract"
         and isinstance(node.value, ast.Name)
-        and node.value.id in pr_aliases
+        and node.value.id in module_aliases
     )
 
 
 def _contract_decorator(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
-    pr_aliases: frozenset[str],
+    module_aliases: frozenset[str],
     contract_names: frozenset[str],
 ) -> ast.Call | None:
     for deco in fn.decorator_list:
         target = deco.func if isinstance(deco, ast.Call) else deco
-        if _is_contract_ref(target, pr_aliases, contract_names):
+        if _is_contract_ref(target, module_aliases, contract_names):
             if not isinstance(deco, ast.Call):
                 raise PyanttError(
                     "@pyantt.contract must be called, e.g. @pyantt.contract(requires=..., ensures=...)",
@@ -198,7 +198,7 @@ def _extract_function(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     deco: ast.Call,
     module_name: str,
-    pr_aliases: frozenset[str],
+    module_aliases: frozenset[str],
     var_aliases: frozenset[str],
     symbols: dict[str, Signature],
 ) -> Function:
@@ -225,7 +225,7 @@ def _extract_function(
     for arg in positional:
         if arg.arg == "result":
             raise PyanttError(
-                "parameter name `result` is reserved (it is `pr.var.result` in contracts)",
+                "parameter name `result` is reserved (it is `pa.var.result` in contracts)",
                 Loc.from_node(arg),
             )
         ty = annotation_ty(arg.annotation, f"parameter `{arg.arg}`", Loc.from_node(arg))
@@ -234,14 +234,14 @@ def _extract_function(
 
     return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
 
-    requires_asts, ensures_asts, decreases_ast = _contract_args(deco, pr_aliases, loc)
+    requires_asts, ensures_asts, decreases_ast = _contract_args(deco, module_aliases, loc)
 
     decreases_ir: Expr | None = None
     if decreases_ast is not None:
         # `decreases` is a *value-level* contract expression (an int-sorted
         # measure over the parameters), not a clause — `in_requires=True`
-        # rejects `pr.var.result`.
-        ctx = ContractContext(params, return_ty, pr_aliases, var_aliases, True)
+        # rejects `pa.var.result`.
+        ctx = ContractContext(params, return_ty, module_aliases, var_aliases, True)
         decreases_ir = _translate(decreases_ast, ctx)
         if decreases_ir.sort is not Sort.INT:
             raise PyanttError(
@@ -261,10 +261,10 @@ def _extract_function(
     body = body_compiler.compile(node.body)
 
     requires_ir = _translate_clauses(
-        requires_asts, params, return_ty, pr_aliases, var_aliases, in_requires=True
+        requires_asts, params, return_ty, module_aliases, var_aliases, in_requires=True
     )
     ensures_ir = _translate_clauses(
-        ensures_asts, params, return_ty, pr_aliases, var_aliases, in_requires=False
+        ensures_asts, params, return_ty, module_aliases, var_aliases, in_requires=False
     )
 
     calls: set[str] = set()
@@ -303,7 +303,7 @@ def _translate_clauses(
     asts: list[ast.expr],
     params: dict[str, Ty],
     return_ty: Ty,
-    pr_aliases: frozenset[str],
+    module_aliases: frozenset[str],
     var_aliases: frozenset[str],
     *,
     in_requires: bool,
@@ -311,7 +311,7 @@ def _translate_clauses(
     """Translate clause ASTs to PROP IR, dropping vacuous `True` clauses."""
     out = []
     for expr in asts:
-        ctx = ContractContext(params, return_ty, pr_aliases, var_aliases, in_requires)
+        ctx = ContractContext(params, return_ty, module_aliases, var_aliases, in_requires)
         clause = translate_contract(expr, ctx)
         if clause.kind == "pconst" and clause.value:
             continue  # `True` clause: vacuous
@@ -320,12 +320,12 @@ def _translate_clauses(
 
 
 def _contract_args(
-    deco: ast.Call, pr_aliases: frozenset[str], loc: Loc
+    deco: ast.Call, module_aliases: frozenset[str], loc: Loc
 ) -> tuple[list[ast.expr], list[ast.expr], ast.expr | None]:
     """Collect requires/ensures clause expressions from the decorator call.
 
     Sources: `requires=`/`ensures=` kwargs (a tuple/list literal splits
-    into clauses) and positional `pr.requires(...)`/`pr.ensures(...)`
+    into clauses) and positional `pa.requires(...)`/`pa.ensures(...)`
     calls (each argument is one clause). `decreases=` is a single
     int-sorted measure expression (not a clause) for recursive functions.
     """
@@ -333,7 +333,7 @@ def _contract_args(
     ensures_clauses: list[ast.expr] = []
     decreases: ast.expr | None = None
     for arg in deco.args:
-        kind, exprs = _clause_call(arg, pr_aliases)
+        kind, exprs = _clause_call(arg, module_aliases)
         (requires_clauses if kind == "requires" else ensures_clauses).extend(exprs)
     for kw in deco.keywords:
         if kw.arg not in ("requires", "ensures", "decreases"):
@@ -366,12 +366,12 @@ def _clause_exprs(value: ast.expr, loc: Loc) -> list[ast.expr]:
     return [value]
 
 
-def _clause_call(arg: ast.expr, pr_aliases: frozenset[str]) -> tuple[str, list[ast.expr]]:
-    """A positional decorator arg: `pr.requires(e1, ...)` / `pr.ensures(e1, ...)`."""
+def _clause_call(arg: ast.expr, module_aliases: frozenset[str]) -> tuple[str, list[ast.expr]]:
+    """A positional decorator arg: `pa.requires(e1, ...)` / `pa.ensures(e1, ...)`."""
     loc = Loc.from_node(arg)
     msg = (
         "positional @pyantt.contract arguments must be "
-        "`pr.requires(...)` or `pr.ensures(...)` calls"
+        "`pa.requires(...)` or `pa.ensures(...)` calls"
     )
     if not isinstance(arg, ast.Call):
         raise PyanttError(msg, loc)
@@ -380,11 +380,11 @@ def _clause_call(arg: ast.expr, pr_aliases: frozenset[str]) -> tuple[str, list[a
         isinstance(func, ast.Attribute)
         and func.attr in ("requires", "ensures")
         and isinstance(func.value, ast.Name)
-        and func.value.id in pr_aliases
+        and func.value.id in module_aliases
     ):
         raise PyanttError(msg, loc)
     if arg.keywords:
-        raise PyanttError(f"`pr.{func.attr}` takes only positional arguments", loc)
+        raise PyanttError(f"`pa.{func.attr}` takes only positional arguments", loc)
     if not arg.args:
-        raise PyanttError(f"`pr.{func.attr}` takes at least one clause", loc)
+        raise PyanttError(f"`pa.{func.attr}` takes at least one clause", loc)
     return func.attr, list(arg.args)

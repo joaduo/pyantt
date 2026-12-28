@@ -3,10 +3,10 @@
 Contract expressions are interpreted from the AST, never evaluated. The
 contract namespace is syntactic:
 
-- ``pr.var.<param>`` / ``pr.var.result`` — bound variables, also
-  reachable through a module-level alias ``v = pr.var`` as ``v.<name>``
-- ``pr.old(e)``, ``pr.all(...)``, ``pr.any(...)`` — combinators
-- ``pr.requires(...)`` / ``pr.ensures(...)`` — clause constructors,
+- ``pa.var.<param>`` / ``pa.var.result`` — bound variables, also
+  reachable through a module-level alias ``v = pa.var`` as ``v.<name>``
+- ``pa.old(e)``, ``pa.all(...)``, ``pa.any(...)`` — combinators
+- ``pa.requires(...)`` / ``pa.ensures(...)`` — clause constructors,
   valid only as ``@pyantt.contract`` arguments, never in expressions
 
 Every contract subexpression is assigned a *sort*:
@@ -152,13 +152,13 @@ class ContractContext:
         self,
         params: dict[str, Ty],
         return_ty: Ty,
-        pr_aliases: frozenset[str],
+        module_aliases: frozenset[str],
         var_aliases: frozenset[str],
         in_requires: bool,
     ) -> None:
         self.params = params
         self.return_ty = return_ty
-        self.pr_aliases = pr_aliases
+        self.module_aliases = module_aliases
         self.var_aliases = var_aliases
         self.in_requires = in_requires
 
@@ -184,21 +184,21 @@ def as_prop(expr: Expr, ctx: ContractContext | None = None) -> Expr:
     )
 
 
-def _is_pr(node: ast.expr, ctx: ContractContext) -> bool:
+def _is_module(node: ast.expr, ctx: ContractContext) -> bool:
     return (
         isinstance(node, ast.Name)
-        and node.id in ctx.pr_aliases
+        and node.id in ctx.module_aliases
     )
 
 
 def _is_var_ns(node: ast.expr, ctx: ContractContext) -> bool:
-    """Whether `node` denotes the variable namespace: `pr.var` or an alias."""
+    """Whether `node` denotes the variable namespace: `pa.var` or an alias."""
     if isinstance(node, ast.Name):
         return node.id in ctx.var_aliases
     return (
         isinstance(node, ast.Attribute)
         and node.attr == "var"
-        and _is_pr(node.value, ctx)
+        and _is_module(node.value, ctx)
     )
 
 
@@ -270,21 +270,21 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         if inner.ty is None or inner.ty.kind != "tuple":
             raise PyanttError(
                 "subscripts in contracts are only supported on tuple-typed and "
-                "list-typed values (e.g. `pr.var.result[0]`, `pr.var.xs[i]`)",
+                "list-typed values (e.g. `pa.var.result[0]`, `pa.var.xs[i]`)",
                 Loc.from_node(node.value),
             )
         return Expr.proj(inner, tuple_index(node.slice, inner.ty, loc), loc=loc)
 
     if isinstance(node, ast.Name):
         raise PyanttError(
-            "bare names are not allowed in contracts; use `pr.<parameter>`", loc
+            "bare names are not allowed in contracts; use `pa.var.<parameter>`", loc
         )
 
     if isinstance(node, ast.Attribute):
         if _is_var_ns(node.value, ctx):
             return _translate_var_attr(node.attr, loc, ctx)
-        if _is_pr(node.value, ctx):
-            return _translate_pr_attr(node.attr, loc, ctx)
+        if _is_module(node.value, ctx):
+            return _translate_module_attr(node.attr, loc, ctx)
         raise PyanttError(
             f"unsupported attribute access `{ast.unparse(node)}` in contracts", loc
         )
@@ -463,10 +463,10 @@ def promote_pair(left: Expr, right: Expr, loc: Loc) -> tuple[Expr, Expr]:
 
 
 def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
-    """`pr.var.<name>` / `<alias>.<name>`: parameters and `result`."""
+    """`pa.var.<name>` / `<alias>.<name>`: parameters and `result`."""
     if attr == "result":
         if ctx.in_requires:
-            raise PyanttError("`pr.var.result` cannot be used in `requires`", loc)
+            raise PyanttError("`pa.var.result` cannot be used in `requires`", loc)
         return Expr.result(ctx.return_ty, loc=loc)
     if attr in ctx.params:
         return Expr.var(attr, ctx.params[attr], loc=loc)
@@ -476,29 +476,29 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     )
 
 
-def _translate_pr_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
+def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     if attr in ("old", "all", "any", "some", "is_some", "is_none", "len"):
-        raise PyanttError(f"`pr.{attr}` must be called: `pr.{attr}(...)`", loc)
+        raise PyanttError(f"`pa.{attr}` must be called: `pa.{attr}(...)`", loc)
     if attr in ("requires", "ensures"):
         raise PyanttError(
-            f"`pr.{attr}(...)` is only valid as a `@pyantt.contract` argument", loc
+            f"`pa.{attr}(...)` is only valid as a `@pyantt.contract` argument", loc
         )
     if attr == "var":
         raise PyanttError(
-            "`pr.var` is a namespace, not a value; write `pr.var.<name>`", loc
+            "`pa.var` is a namespace, not a value; write `pa.var.<name>`", loc
         )
     if attr == "none":
         return Expr.none(loc=loc)
     raise PyanttError(
-        f"unknown contract symbol `pr.{attr}`; expected `var`, `old`, `all`, `any`, "
+        f"unknown contract symbol `pa.{attr}`; expected `var`, `old`, `all`, `any`, "
         "`some`, `is_some`, `is_none`, `none`, `len`, `requires` or `ensures` — "
-        "parameters live under `pr.var`",
+        "parameters live under `pa.var`",
         loc,
     )
 
 
 def _none_prop(e: Expr, negated: bool, loc: Loc) -> Expr:
-    """`e is None`/`e == None`/`pr.is_none(e)` -> `e ≡ none` (or `≢`).
+    """`e is None`/`e == None`/`pa.is_none(e)` -> `e ≡ none` (or `≢`).
 
     The proposition encoding deliberately uses `≡` rather than `IsNone`/
     `IsSome`: those are `unfoldable` and would force the spec's `unfolding`
@@ -506,7 +506,7 @@ def _none_prop(e: Expr, negated: bool, loc: Loc) -> Expr:
     """
     if e.sort is not Sort.OPTION:
         raise PyanttError(
-            "`is None` / `== None` / `pr.is_none` need an Optional-typed operand",
+            "`is None` / `== None` / `pa.is_none` need an Optional-typed operand",
             e.loc or loc,
         )
     return Expr(
@@ -517,7 +517,7 @@ def _none_prop(e: Expr, negated: bool, loc: Loc) -> Expr:
 
 def _check_no_result(expr: Expr, loc: Loc) -> None:
     if expr.kind == "result":
-        raise PyanttError("`pr.result` cannot appear inside `pr.old(...)`", loc)
+        raise PyanttError("`pa.result` cannot appear inside `pa.old(...)`", loc)
     for child in expr.children:
         _check_no_result(child, loc)
 
@@ -525,54 +525,54 @@ def _check_no_result(expr: Expr, loc: Loc) -> None:
 def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
     loc = Loc.from_node(node)
     func = node.func
-    if not (isinstance(func, ast.Attribute) and _is_pr(func.value, ctx)):
+    if not (isinstance(func, ast.Attribute) and _is_module(func.value, ctx)):
         raise PyanttError(
-            "only `pr.old(...)`, `pr.all(...)`, `pr.any(...)`, `pr.some(...)`, "
-            "`pr.is_some(...)`, `pr.is_none(...)` and `pr.len(...)` calls are "
+            "only `pa.old(...)`, `pa.all(...)`, `pa.any(...)`, `pa.some(...)`, "
+            "`pa.is_some(...)`, `pa.is_none(...)` and `pa.len(...)` calls are "
             "supported in contracts",
             loc,
         )
     kind = func.attr
     if kind in ("requires", "ensures"):
         raise PyanttError(
-            f"`pr.{kind}(...)` is only valid as a `@pyantt.contract` argument", loc
+            f"`pa.{kind}(...)` is only valid as a `@pyantt.contract` argument", loc
         )
     if kind == "len":
         if len(node.args) != 1 or node.keywords:
-            raise PyanttError("`pr.len` takes exactly one argument", loc)
+            raise PyanttError("`pa.len` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
         if inner.ty is not None and inner.ty.kind == "tuple":
             return Expr.const(len(inner.ty.args), loc=loc)
         if inner.sort is not Sort.LIST:
-            raise PyanttError("`pr.len` requires a list (or tuple) operand", loc)
+            raise PyanttError("`pa.len` requires a list (or tuple) operand", loc)
         return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
     if kind == "some":
         if len(node.args) != 1 or node.keywords:
-            raise PyanttError("`pr.some` takes exactly one argument", loc)
+            raise PyanttError("`pa.some` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
         if inner.sort is Sort.PROP:
-            raise PyanttError("`pr.some` wraps a value, not a proposition", loc)
+            raise PyanttError("`pa.some` wraps a value, not a proposition", loc)
         return Expr.some(inner, loc=loc)
     if kind in ("is_some", "is_none"):
         if len(node.args) != 1 or node.keywords:
-            raise PyanttError(f"`pr.{kind}` takes exactly one argument", loc)
+            raise PyanttError(f"`pa.{kind}` takes exactly one argument", loc)
         return _none_prop(
             _translate(node.args[0], ctx), negated=kind == "is_some", loc=loc
         )
     if kind == "old":
         if len(node.args) != 1 or node.keywords:
-            raise PyanttError("`pr.old` takes exactly one argument", loc)
+            raise PyanttError("`pa.old` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
         _check_no_result(inner, loc)
         if inner.sort is Sort.PROP:
-            raise PyanttError("`pr.old` applies to values (int or bool), not propositions", loc)
+            raise PyanttError("`pa.old` applies to values (int or bool), not propositions", loc)
         return Expr.old(inner, loc=loc)
     if kind in ("all", "any"):
         if node.keywords:
-            raise PyanttError(f"`pr.{kind}` takes only positional arguments", loc)
+            raise PyanttError(f"`pa.{kind}` takes only positional arguments", loc)
         args = tuple(as_prop(_translate(a, ctx), ctx) for a in node.args)
         return Expr.all_of(args, loc=loc) if kind == "all" else Expr.any_of(args, loc=loc)
-    raise PyanttError(f"unsupported contract call `pr.{kind}(...)`", loc)
+    raise PyanttError(f"unsupported contract call `pa.{kind}(...)`", loc)
 
 
 def _operand_sort(left: Expr, right: Expr, loc: Loc) -> Sort:

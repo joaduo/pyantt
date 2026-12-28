@@ -1,6 +1,6 @@
 # PyAnTT — agent guide
 
-Python-subset → AnTT verification pipeline. `@pr.contract` functions are
+Python-subset → AnTT verification pipeline. `@pa.contract` functions are
 parsed from the AST (the module is **never executed or imported**), lowered
 to a small IR (`ir.py`), rendered to `.antt` files (`backend.py`), and
 discharged by `antt check` (`verify.py`).
@@ -22,7 +22,7 @@ Read first, in order:
 src/pyantt/
   frontend.py   AST -> IR entry point (parse_file, signature pass, alias
                 scan, clauses, call-graph cycle check)
-  contracts.py  contract-expression AST -> PROP IR (`pr.var`, `old/all/any`)
+  contracts.py  contract-expression AST -> PROP IR (`pa.var`, `old/all/any`)
   body.py       statement/expression bodies -> value IR (SSA-ish env merge,
                 `call` nodes for same-module contract functions)
   loops.py      `for i in range(…)` + `for x in xs` recognition —
@@ -118,8 +118,8 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
 
 ## Conventions
 
-- Contract syntax is **AST-interpreted, never evaluated**; `v = pr.var`
-  aliases and `pr.requires(...)`/`pr.ensures(...)` clause calls are the
+- Contract syntax is **AST-interpreted, never evaluated**; `v = pa.var`
+  aliases and `pa.requires(...)`/`pa.ensures(...)` clause calls are the
   current surface — see `docs/subset.md` §1 before touching
   `contracts.py`/`frontend.py`.
 - `int` → AnTT `ℤ` (unbounded), `bool` → `Bool`, `float` →
@@ -146,7 +146,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `unfolding` line when a body uses it). Body `==`/`!=` between two
   tuple/Option values is rejected — no Bool decider; contract `==` is
   `≡` and works on every ty. Contracts get `v.t[j]`, tuple literals,
-  `x is None`, and `pr.is_some`/`pr.is_none`/`pr.some`/`pr.none`.
+  `x is None`, and `pa.is_some`/`pa.is_none`/`pa.some`/`pa.none`.
 - Proofs are a fixed cascade `first_of (omega (linear[, division]),
   grind (linear[, division]))` — hand-fillable via `?` holes since the
   Stage-1 manual-proofs overlay; still no rule-set extension.
@@ -161,7 +161,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   `×`-ensures need no projections.
 - Self-recursion lands via `decreases=<int expr>` on `@contract`
   (`Function.decreases`; auto-defaults to the first `int` param;
-  `pr.var.result` is out of scope in the measure). The backend emits
+  `pa.var.result` is out of scope in the measure). The backend emits
   the native-ℕ fuel encoding — worker `f_rec` (`zero` clause = body
   with self-calls deadified via `_deadify`/`_dead_expr`, `suc k` =
   `f_rec k` at each site) + wrapper `f p = f_rec (up m) p` +
@@ -192,7 +192,7 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   (imports deferred until a tactic list is actually emitted — trivial
   `tt` goals stay import-free). Recomputed vars use
   `cond (len xs ≡ 0) v_pre e[elem ↦ get_or …, acc ↦ penult]`.
-- List contracts: `pr.len(xs)` → `len` node (`of_nat ∘ length`),
+- List contracts: `pa.len(xs)` → `len` node (`of_nat ∘ length`),
   `xs[i]` → `getelem` (`get_elem?`, OPTION-sorted; literal negative
   indices rejected, non-literal negatives clamp via `up`), and
   `xs[i] == v` auto-wraps the plain side in `Expr.some`. Body `xs[i]`
