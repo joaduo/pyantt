@@ -611,6 +611,102 @@ def tally(n: int) -> int:
     assert result.returncode == 1
 
 
+def test_while_countdown_verifies(tmp_path):
+    """`while` with a user invariant and measure: worker `W`, its
+    pres/dec obligations, and `W_spec` all check."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=v.result == 0,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def countdown(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_while_multi_acc_verifies(tmp_path):
+    """Two accumulators and a captured bound; tuple-valued invariant."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=v.result >= 0,
+    invariants={"sum": (v.i >= 0, v.i <= v.n, v.s >= 0)},
+    measure=v.n - v.i,
+)
+def sum_to(n: int) -> int:
+    s = 0
+    i = 0
+    while i < n:
+        s += i
+        i += 1
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_while_under_if_verifies(tmp_path):
+    """A `while` inside an `if` branch: the loop's facts are conditional
+    on the path, and the entry obligation is discharged under it."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=True,
+    ensures=v.result >= 0,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    if n > 0:
+        while n > 0:
+            n -= 1
+    else:
+        n = 0
+    return n
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_while_bad_invariant_rejected(tmp_path):
+    """`n >= 5` is not preserved by `n -= 1` — `f_loop_pres` refuses."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=True,
+    invariants={"loop": v.n >= 5},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
 # -- tuples and Optional (Stage 4) -------------------------------------------
 
 

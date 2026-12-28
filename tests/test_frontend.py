@@ -7,7 +7,7 @@ import pytest
 from pyantt import backend
 from pyantt.errors import PyanttError
 from pyantt.frontend import parse_file
-from pyantt.ir import ListLoopHelper, Sort
+from pyantt.ir import ListLoopHelper, Sort, Ty, WhileLoopHelper
 
 
 def write(tmp_path, source: str, name: str = "example.py"):
@@ -1141,6 +1141,312 @@ def f(n: int) -> int:
         n -= 1
     return n
 """))
+
+
+def test_while_helper_ir(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=v.result == 0,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def countdown(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+"""))
+    fn = fns[0]
+    assert len(fn.loops) == 1
+    h = fn.loops[0]
+    assert isinstance(h, WhileLoopHelper)
+    assert h.label == "loop"
+    assert h.accs == (("n", Ty.INT),)
+    assert h.caps == ()
+    # post-loop `n` is the helper applied to `up` fuel at entry values
+    assert fn.body.kind == "loopcall"
+    assert fn.body.children[0].kind == "tonat"
+
+
+def test_while_multi_acc_projects(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=v.result >= 0,
+    invariants={"sum": (v.i >= 0, v.i <= v.n, v.s >= 0)},
+    measure=v.n - v.i,
+)
+def sum_to(n: int) -> int:
+    s = 0
+    i = 0
+    while i < n:
+        s += i
+        i += 1
+    return s
+"""))
+    fn = fns[0]
+    h = fn.loops[0]
+    assert [a for a, _ in h.accs] == ["i", "s"]
+    assert [c for c, _ in h.caps] == ["n"]
+    assert fn.body.kind == "proj"
+    assert fn.body.value == 1  # `s`
+
+
+def test_while_missing_measure_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="termination measure"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+)
+def f(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+"""))
+
+
+def test_while_measure_without_invariants_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`invariants=`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=True, measure=v.n)
+def f(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+"""))
+
+
+def test_while_invariants_without_while_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`invariants=`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    return n
+"""))
+
+
+def test_while_measure_dict(tmp_path):
+    """Several `while` loops take a per-label measure dict."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=(v.a >= 0, v.b >= 0),
+    ensures=v.result == 0,
+    invariants={"down": v.a >= 0, "up": v.b >= 0},
+    measure={"down": v.a, "up": v.b},
+)
+def f(a: int, b: int) -> int:
+    while a > 0:
+        a -= 1
+    while b > 0:
+        b -= 1
+    return a + b
+"""))
+    assert len(fns[0].loops) == 2
+    assert [h.label for h in fns[0].loops] == ["down", "up"]
+
+
+def test_while_measure_dict_bad_label_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="no matching"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure={"oops": v.n},
+)
+def f(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+"""))
+
+
+def test_while_break_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`break`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    while n > 0:
+        if n == 1:
+            break
+        n -= 1
+    return n
+"""))
+
+
+def test_while_return_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`return`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    while n > 0:
+        if n == 1:
+            return n
+        n -= 1
+    return n
+"""))
+
+
+def test_while_nested_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="nested"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    while n > 0:
+        while n > 1:
+            n -= 1
+        n -= 1
+    return n
+"""))
+
+
+def test_while_else_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="`while … else`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    while n > 0:
+        n -= 1
+    else:
+        n = 0
+    return n
+"""))
+
+
+def test_while_call_inside_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="may not call"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(requires=v.x >= 1, ensures=v.result >= 0)
+def dec(x: int) -> int:
+    return x - 1
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    while n > 0:
+        n = dec(n)
+    return n
+"""))
+
+
+def test_while_fresh_var_unbound_after(tmp_path):
+    """A name bound only inside the loop may not exist afterwards."""
+    with pytest.raises(PyanttError, match="unbound"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=True,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def f(n: int) -> int:
+    while n > 0:
+        last = n
+        n -= 1
+    return last
+"""))
+
+
+def test_while_renders(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    ensures=v.result == 0,
+    invariants={"loop": v.n >= 0},
+    measure=v.n,
+)
+def countdown(n: int) -> int:
+    while n > 0:
+        n -= 1
+    return n
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "countdown_loop : ℕ → ℤ → ℤ" in antt
+    assert "countdown_loop zero n = n" in antt
+    assert "cond (ltb (𝟘) (n)) (countdown_loop k (n - 𝟙)) (n)" in antt
+    assert "countdown_loop_pres" in antt
+    assert "countdown_loop_dec" in antt
+    assert "up (n) ≤ₙ k" in antt  # fuel premise instantiates the measure
+    assert "unfolding countdown_loop" in antt
+    assert "let rq1" in antt and "let en1" in antt
 
 
 def test_for_iterable_rejected(tmp_path):

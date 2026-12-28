@@ -543,8 +543,8 @@ def _extract_function(
 
     return_ty = annotation_ty(node.returns, f"return type of `{node.name}`", loc)
 
-    requires_asts, ensures_asts, decreases_ast, tactics = _contract_args(
-        deco, module_aliases, tactics_names, loc
+    requires_asts, ensures_asts, decreases_ast, tactics, invariant_items, measure_ast = (
+        _contract_args(deco, module_aliases, tactics_names, loc)
     )
 
     decreases_ir: Expr | None = None
@@ -563,6 +563,40 @@ def _extract_function(
                 Loc.from_node(decreases_ast),
             )
 
+    # `while` annotations: `invariants={label: prop}` matched to `while`
+    # statements in source order; `measure=` is a bare expression (one
+    # loop only) or a `{label: expr}` dict keyed by the same labels.
+    while_specs: list[tuple[str, ast.expr, ast.expr | None]] = []
+    if invariant_items:
+        measure_map: dict[str, ast.expr] = {}
+        if measure_ast is None:
+            pass
+        elif isinstance(measure_ast, ast.Dict):
+            measure_map = _measure_map(measure_ast)
+            labels = {l for l, _ in invariant_items}
+            bad = [l for l in measure_map if l not in labels]
+            if bad:
+                raise PyanttError(
+                    f"`measure=` names loop(s) {bad!r} with no matching "
+                    "`invariants=` label",
+                    Loc.from_node(measure_ast),
+                )
+        elif len(invariant_items) == 1:
+            measure_map[invariant_items[0][0]] = measure_ast
+        else:
+            raise PyanttError(
+                "`measure=` must be a dict `{label: <int expr>}` when the "
+                "contract has several `while` loops",
+                Loc.from_node(measure_ast),
+            )
+        while_specs = [(l, inv, measure_map.get(l)) for l, inv in invariant_items]
+    elif measure_ast is not None:
+        raise PyanttError(
+            "`measure=` needs `invariants=` — a `while` loop is verified "
+            "by its invariant plus a termination measure",
+            Loc.from_node(measure_ast),
+        )
+
     # Self-recursion is allowed when a measure is available: explicit
     # `decreases=`, or the auto-default first `int` parameter.
     allow_recursion = decreases_ir is not None or any(
@@ -571,8 +605,23 @@ def _extract_function(
     body_compiler = BodyCompiler(
         params, return_ty, symbols=symbols, self_name=node.name,
         allow_recursion=allow_recursion,
+        while_specs=while_specs,
+        contract_kwargs={
+            "module_aliases": module_aliases,
+            "var_aliases": var_aliases,
+            "base_dir": base_dir,
+            "specs": spec_sigs,
+            "imported": imported,
+        },
     )
     body = body_compiler.compile(node.body)
+    if body_compiler.while_index < len(while_specs):
+        raise PyanttError(
+            f"`invariants=` provides {len(while_specs)} loop(s) but "
+            f"`{node.name}` contains {body_compiler.while_index} `while` "
+            "statement(s) — labels match `while` statements in source order",
+            loc,
+        )
 
     requires_ir = _translate_clauses(
         requires_asts, params, return_ty, module_aliases, var_aliases,
@@ -590,7 +639,7 @@ def _extract_function(
         for test, _ in path:
             _call_names(test, calls)
     for helper in body_compiler.loop_helpers:
-        for delta in helper.deltas:
+        for delta in getattr(helper, "deltas", ()):
             delta_calls: set[str] = set()
             _call_names(delta, delta_calls)
             if node.name in delta_calls:
@@ -658,7 +707,14 @@ def _contract_args(
     module_aliases: frozenset[str],
     tactics_names: frozenset[str],
     loc: Loc,
-) -> tuple[list[ast.expr], list[ast.expr], ast.expr | None, str | None]:
+) -> tuple[
+    list[ast.expr],
+    list[ast.expr],
+    ast.expr | None,
+    str | None,
+    list[tuple[str, ast.expr]],
+    ast.expr | None,
+]:
     """Collect requires/ensures clause expressions from the decorator call.
 
     Sources: `requires=`/`ensures=` kwargs (a tuple/list literal splits
@@ -667,19 +723,29 @@ def _contract_args(
     int-sorted measure expression (not a clause) for recursive functions.
     `tactics=` is a verbatim `first_of` argument list — a string literal
     or `pa.tactics("...", "...")` — replacing the default cascade in the
-    function's spec proof.
+    function's spec proof. `invariants={label: prop}` names `while` loop
+    invariants (matched to statements in source order); `measure=` is a
+    single int-sorted expression (one `while`) or a `{label: expr}` dict
+    keyed by the same labels — each is a contract expression, read from
+    the AST, never evaluated.
     """
     requires_clauses: list[ast.expr] = []
     ensures_clauses: list[ast.expr] = []
     decreases: ast.expr | None = None
     tactics: str | None = None
+    invariants: list[tuple[str, ast.expr]] | None = None
+    measure: ast.expr | None = None
     for arg in deco.args:
         kind, exprs = _clause_call(arg, module_aliases)
         (requires_clauses if kind == "requires" else ensures_clauses).extend(exprs)
     for kw in deco.keywords:
-        if kw.arg not in ("requires", "ensures", "decreases", "tactics"):
+        if kw.arg not in (
+            "requires", "ensures", "decreases", "tactics",
+            "invariants", "measure",
+        ):
             raise PyanttError(
-                f"unknown @pyantt.contract argument `{kw.arg}` (expected requires=/ensures=/decreases=/tactics=)",
+                f"unknown @pyantt.contract argument `{kw.arg}` (expected "
+                "requires=/ensures=/decreases=/tactics=/invariants=/measure=)",
                 Loc.from_node(kw),
             )
         if kw.arg == "decreases":
@@ -700,9 +766,66 @@ def _contract_args(
                 kw.value, module_aliases, tactics_names, Loc.from_node(kw)
             )
             continue
+        if kw.arg == "invariants":
+            if invariants is not None:
+                raise PyanttError("duplicate `invariants=` argument", Loc.from_node(kw))
+            invariants = _parse_invariants(kw.value, Loc.from_node(kw))
+            continue
+        if kw.arg == "measure":
+            if measure is not None:
+                raise PyanttError("duplicate `measure=` argument", Loc.from_node(kw))
+            measure = kw.value
+            continue
         target = requires_clauses if kw.arg == "requires" else ensures_clauses
         target.extend(_clause_exprs(kw.value, Loc.from_node(kw)))
-    return requires_clauses, ensures_clauses, decreases, tactics
+    return requires_clauses, ensures_clauses, decreases, tactics, (
+        invariants or []
+    ), measure
+
+
+def _label_keys(node: ast.Dict, what: str, loc: Loc) -> list[tuple[str, ast.expr]]:
+    """`{label: expr}` dict literal -> ordered (label, expr) pairs."""
+    if not node.keys:
+        raise PyanttError(f"`{what}=` is an empty dict", loc)
+    out: list[tuple[str, ast.expr]] = []
+    for k, v in zip(node.keys, node.values):
+        if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+            raise PyanttError(
+                f"`{what}=` keys must be string literals (the `while` "
+                "loop's label)",
+                Loc.from_node(k) if k is not None else loc,
+            )
+        out.append((k.value, v))
+    labels = [l for l, _ in out]
+    if len(set(labels)) != len(labels):
+        raise PyanttError(f"`{what}=` has duplicate loop labels", loc)
+    return out
+
+
+def _parse_invariants(value: ast.expr, loc: Loc) -> list[tuple[str, ast.expr]]:
+    """`invariants={label: prop}` -> ordered (label, proposition-AST)
+    pairs. Labels match `while` statements in source order. A tuple/
+    list value is a multi-clause invariant — the conjunction of its
+    elements, like top-level `requires=` splitting."""
+    if not isinstance(value, ast.Dict):
+        raise PyanttError(
+            '`invariants=` must be a dict literal `{"<label>": <prop>}` — '
+            "one entry per `while` statement, in source order",
+            loc,
+        )
+    out = []
+    for label, prop in _label_keys(value, "invariants", loc):
+        if isinstance(prop, (ast.Tuple, ast.List)):
+            prop = ast.copy_location(
+                ast.BoolOp(op=ast.And(), values=list(prop.elts)), prop
+            )
+        out.append((label, prop))
+    return out
+
+
+def _measure_map(node: ast.Dict) -> dict[str, ast.expr]:
+    """`measure={label: expr}` -> {label: expression-AST}."""
+    return dict(_label_keys(node, "measure", Loc.from_node(node)))
 
 
 _TACTICS_BANNED = set("\n\r\t;\"'`{}[]\\=")

@@ -33,9 +33,14 @@ from .ir import (
     Sort,
     SpecDecl,
     Ty,
+    WhileLoopHelper,
     dead_expr,
     ty_of_sort,
 )
+
+# `param_names` key for a `while` worker's fuel binder — an impossible
+# python identifier, so it can't collide with a state variable.
+_WHILE_FUEL = "!fuel"
 
 # AnTT keywords a generated name must avoid.
 ANTT_KEYWORDS = frozenset(
@@ -126,10 +131,12 @@ class _RenderCtx:
     module_fns: dict[str, Function] = field(default_factory=dict)  # python name -> Function
     antt_names: dict[str, str] = field(default_factory=dict)  # python fn name -> antt name
     spec_names: dict[str, str] = field(default_factory=dict)  # python fn name -> its spec's name
-    loop_helpers: dict[str, "LoopHelper | ListLoopHelper"] = field(default_factory=dict)
+    loop_helpers: dict[str, "LoopHelper | ListLoopHelper | WhileLoopHelper"] = field(default_factory=dict)
     loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
     shadow_names: dict[tuple[str, int], str] = field(default_factory=dict)  # (helper id, acc j) -> E name
+    # helper id -> (preservation name, decrease name) for `while` helpers
+    while_aux_names: dict[str, tuple[str, str]] = field(default_factory=dict)
     antt_ref_mods: dict[str, str] = field(default_factory=dict)  # resolved path -> qualified module
     # @pa.spec/@pa.lemma decls of this module:
     spec_abbrev_names: dict[str, str] = field(default_factory=dict)  # spec emitted name -> abbrev antt name
@@ -998,6 +1005,221 @@ class _Renderer:
         lines.append("")
         return "\n".join(lines)
 
+    def render_while_helper(
+        self,
+        h: WhileLoopHelper,
+        antt_name: str,
+        spec_name: str,
+        pres_name: str,
+        dec_name: str,
+        param_names: dict[str, str],
+        fuel_name: str,
+    ) -> str:
+        """Render a `while` helper: the fuel-recursive worker `W`, the
+        preservation and decrease obligation decls, and `W_spec` — the
+        clause-style proof that the invariant plus negated exit condition
+        hold of `W k <state>` whenever `k` exceeds the measure.
+
+        ```antt
+        W : ℕ → capTys… → accTys… → accTys        -- or (t1 × t2)
+        W zero c… a… = (a…)
+        W (suc k) c… a… = cond (test) (W k c… σ…) (a…)
+
+        W_pres : state… → I → C → I[a ↦ σ]
+        W_dec  : state… → I → C → (𝟙 ≤ m) × (m[a ↦ σ] < m)
+
+        W_spec : (k : ℕ) → state… → (up m ≤ₙ k) → I → (I × ¬C)[a ↦ W k …]
+        unfolding W
+        W_spec zero c… a…    = first_of (omega (…, W_dec…, W_pres…), grind (…))
+        W_spec (suc k) c… a… = first_of (omega (…, IH, …), grind (…))
+        ```
+
+        `param_names` maps the python state names (caps and accs — the
+        `var` values in `h.cond`/`h.steps`/`h.invariant`/`h.measure`) to
+        antt binder names; `param_names[_WHILE_FUEL]` maps the fuel
+        binder key.
+        """
+        assert self.ctx is not None
+        ctx = self.ctx
+        ctx.fn_name = antt_name
+        ctx.param_names = param_names
+        ctx.result_args = ""
+        ctx.self_pyname = ""
+        ctx.fuel_name = ""
+        param_names[_WHILE_FUEL] = fuel_name
+        ctx.use("ℕ")
+        ctx.use("zero")
+        ctx.use("suc")
+        ctx.use("cond")
+
+        cap_binders = [param_names[c] for c, _ in h.caps]
+        acc_binders = [param_names[a] for a, _ in h.accs]
+        binders = " ".join(cap_binders + acc_binders)
+        state_rhs = acc_binders[0] if len(h.accs) == 1 else f"({', '.join(acc_binders)})"
+        state_tele = [
+            f"({param_names[c]} : {self._ty(t)})" for c, t in h.caps
+        ] + [
+            f"({param_names[a]} : {self._ty(t)})" for a, t in h.accs
+        ]
+
+        # substitutions used by the obligations:
+        #   step_map: invariant/measure at the *next* state (accs ↦ σ)
+        #   post_map: at the helper's result (accs ↦ (W k state).j)
+        step_map: dict[str, Expr] = {
+            c: Expr.var(c, t) for c, t in h.caps
+        }
+        step_map.update(
+            {a: s for (a, _), s in zip(h.accs, h.steps)}
+        )
+        fuel_var = Expr("var", Sort.NAT, value=_WHILE_FUEL)
+        ret_ty = (
+            h.accs[0][1] if len(h.accs) == 1 else Ty.tuple(*(t for _, t in h.accs))
+        )
+        w_app = Expr(
+            "loopcall", ret_ty.sort, value=h.id,
+            children=(
+                fuel_var,
+                *(Expr.var(c, t) for c, t in h.caps),
+                *(Expr.var(a, t) for a, t in h.accs),
+            ),
+            ty=ret_ty,
+        )
+        post_map: dict[str, Expr] = {
+            c: Expr.var(c, t) for c, t in h.caps
+        }
+        post_map.update(
+            {
+                a: (w_app if len(h.accs) == 1 else Expr.proj(w_app, j))
+                for j, (a, _) in enumerate(h.accs)
+            }
+        )
+        c_prop = _bool_prop(h.cond, True)
+        not_c_prop = _bool_prop(h.cond, False)
+        i_step = _subst_contract(h.invariant, step_map, h.cond)
+        m_step = _subst_contract(h.measure, step_map, h.cond)
+        i_post = _subst_contract(h.invariant, post_map, h.cond)
+        exit_post = _subst_contract(not_c_prop, post_map, h.cond)
+        post = Expr("all", Sort.PROP, children=(i_post, exit_post))
+
+        lines: list[str] = []
+        if h.loc:
+            lines.append(
+                f"-- {h.owner} `while` `{h.label}` "
+                f"(loop {h.index}, line {h.loc.line})"
+            )
+        acc_tys_s = [self._ty(t) for _, t in h.accs]
+        ret = acc_tys_s[0] if len(h.accs) == 1 else "(" + " × ".join(acc_tys_s) + ")"
+        sig_tys = ["ℕ", *(self._ty(t) for _, t in h.caps), *acc_tys_s, ret]
+        lines.append(f"{antt_name} : {' → '.join(sig_tys)}")
+        lines.append(f"{antt_name} zero {binders} = {state_rhs}".rstrip())
+        step_args = self._app_args(h.steps)
+        rec_app = (
+            f"{antt_name} {fuel_name} "
+            f"{' '.join([*cap_binders, step_args])}".rstrip()
+        )
+        lines.append(
+            f"{antt_name} (suc {fuel_name}) {binders} = "
+            f"cond ({self.render(h.cond)}) ({rec_app}) ({state_rhs})".rstrip()
+        )
+        lines.append("")
+
+        holes = ctx.holes
+        inv_unfolds = _ext_decls(h.invariant, h.measure, c_prop)
+
+        # preservation: `I ∧ C ⇒ I[a ↦ σ]`
+        h1 = self._hyp_name(set(param_names.values()) | {pres_name})
+        h2 = self._hyp_name(set(param_names.values()) | {pres_name, h1})
+        lines.append(
+            f"{pres_name} : "
+            f"{' → '.join([*state_tele, f'({self.render(h.invariant)})', f'({self.render(c_prop)})'])}"
+            f" → ({self.render(i_step)})"
+        )
+        if inv_unfolds:
+            lines.append(f"unfolding {' '.join(inv_unfolds)}")
+        if holes:
+            lines.append(f"{pres_name} {binders} {h1} {h2} = ?{pres_name}".rstrip())
+        else:
+            sets = self._arith_args([h.invariant, c_prop, i_step], [])
+            lst = f"({', '.join(sets)})"
+            lines.append(
+                f"{pres_name} {binders} {h1} {h2} = "
+                f"first_of (omega {lst}, grind {lst})".rstrip()
+            )
+        lines.append("")
+
+        # decrease: `I ∧ C ⇒ 1 ≤ m ∧ m[a ↦ σ] < m`
+        dec_goal = Expr(
+            "all", Sort.PROP,
+            children=(
+                Expr("cmp", Sort.PROP, value="<=",
+                     children=(Expr.const(1), h.measure)),
+                Expr("cmp", Sort.PROP, value="<",
+                     children=(m_step, h.measure)),
+            ),
+        )
+        lines.append(
+            f"{dec_name} : "
+            f"{' → '.join([*state_tele, f'({self.render(h.invariant)})', f'({self.render(c_prop)})'])}"
+            f" → ({self.render(dec_goal)})"
+        )
+        if inv_unfolds:
+            lines.append(f"unfolding {' '.join(inv_unfolds)}")
+        if holes:
+            lines.append(f"{dec_name} {binders} {h1} {h2} = ?{dec_name}".rstrip())
+        else:
+            sets = self._arith_args(
+                [h.invariant, c_prop, h.measure, m_step, dec_goal], []
+            )
+            lst = f"({', '.join(sets)})"
+            lines.append(
+                f"{dec_name} {binders} {h1} {h2} = "
+                f"first_of (omega {lst}, grind {lst})".rstrip()
+            )
+        lines.append("")
+
+        # worker spec: fuel premise + invariant in, invariant ∧ ¬cond out
+        ctx.use("up")
+        ctx.use("◌≤ₙ◌")
+        fuel_prem = f"(up ({self.render(h.measure)}) ≤ₙ {fuel_name})"
+        lines.append(
+            f"{spec_name} : ({fuel_name} : ℕ) → "
+            f"{' → '.join(state_tele)} → {fuel_prem} → "
+            f"({self.render(h.invariant)}) → ({self.render(post)})"
+        )
+        lines.append(
+            f"unfolding {' '.join([antt_name, *inv_unfolds])}"
+        )
+        pres_app = f"{pres_name} {binders}".rstrip()
+        dec_app = f"{dec_name} {binders}".rstrip()
+        ih = (
+            f"{spec_name} {fuel_name} "
+            f"{' '.join([*cap_binders, step_args])}".rstrip()
+        )
+        if holes:
+            lines.append(
+                f"{spec_name} zero {binders} = ?{spec_name}_base".rstrip()
+            )
+            lines.append(
+                f"{spec_name} (suc {fuel_name}) {binders} = "
+                f"?{spec_name}_step".rstrip()
+            )
+        else:
+            sets = self._arith_args(
+                [h.invariant, c_prop, not_c_prop, h.measure, m_step, post],
+                [h.measure, m_step],
+            ) + [dec_app, pres_app]
+            lines.append(
+                f"{spec_name} zero {binders} = "
+                f"first_of (omega ({', '.join(sets)}), grind ({', '.join(sets)}))".rstrip()
+            )
+            step_sets = [*sets, ih]
+            lines.append(
+                f"{spec_name} (suc {fuel_name}) {binders} = "
+                f"first_of (omega ({', '.join(step_sets)}), grind ({', '.join(step_sets)}))".rstrip()
+            )
+        lines.append("")
+        return "\n".join(lines)
+
     def render_rec_function(
         self,
         fn: Function,
@@ -1520,8 +1742,88 @@ class _Renderer:
 
         loop_lets: list[str] = []
         loop_goal_exprs: list[Expr] = []
-        for site in _loop_sites(body):
+        for site, site_path in _loop_sites_with_paths(body):
             h = self.ctx.loop_helpers[str(site.value)]  # type: ignore[union-attr]
+            if isinstance(h, WhileLoopHelper):
+                # A `while` site yields the entry invariant `rq`, the
+                # fuel premise `rqm` (`up m₀ ≤ₙ up m₀`) and the exit fact
+                # `en` (invariant ∧ ¬cond at the result state). Under an
+                # `ite` path the facts take implication shape `P → …`:
+                # the loop only ran under that polarity, and the proof is
+                # unconditional (an implication needn't hold to be let).
+                ncap = len(h.caps)
+                arg_map = {
+                    c: site.children[1 + i]
+                    for i, (c, _) in enumerate(h.caps)
+                }
+                arg_map.update(
+                    {
+                        a: site.children[1 + ncap + j]
+                        for j, (a, _) in enumerate(h.accs)
+                    }
+                )
+                i0 = _subst_contract(h.invariant, arg_map, site)
+                m0 = _subst_contract(h.measure, arg_map, site)
+                post_map = dict(arg_map)
+                post_map.update(
+                    {
+                        a: (site if len(h.accs) == 1 else Expr.proj(site, j, loc=site.loc))
+                        for j, (a, _) in enumerate(h.accs)
+                    }
+                )
+                post = Expr(
+                    "all", Sort.PROP,
+                    children=(
+                        _subst_contract(h.invariant, post_map, site),
+                        _subst_contract(_bool_prop(h.cond, False), post_map, site),
+                    ),
+                )
+                for t in (i0, m0, post):
+                    instantiate_calls_in(t)
+                path_props = [_bool_prop(c, pol) for c, pol in site_path]
+                self.ctx.use("up")  # type: ignore[union-attr]
+                self.ctx.use("◌≤ₙ◌")  # type: ignore[union-attr]
+                sets = self._arith_args(
+                    [i0, m0, post, *path_props], [m0]
+                )
+                rlst = f"({', '.join(sets)})"
+                rq = _fresh("rq", taken)
+                rq_ty = " → ".join(
+                    [*(f"({self.render(p)})" for p in path_props),
+                     f"({self.render(i0)})"]
+                )
+                loop_lets.append(
+                    f"let {rq} : {rq_ty} = "
+                    f"first_of (omega {rlst}, grind {rlst}) in"
+                )
+                rqm = _fresh("rq", taken)
+                m0s = self.render(m0)
+                loop_lets.append(
+                    f"let {rqm} : (up ({m0s}) ≤ₙ up ({m0s})) = "
+                    f"first_of (omega {rlst}, grind {rlst}) in"
+                )
+                en = _fresh("en", taken)
+                post_s = self.render(post)
+                app = (
+                    f"{self.ctx.loop_spec_names[h.id]} "  # type: ignore[union-attr]
+                    f"{self._app_args(site.children)}"
+                ).rstrip()
+                if not path_props:
+                    loop_lets.append(
+                        f"let {en} : ({post_s}) = {app} {rqm} {rq} in"
+                    )
+                else:
+                    en_ty = " → ".join(
+                        [*(f"({self.render(p)})" for p in path_props),
+                         f"({post_s})"]
+                    )
+                    elst = f"({', '.join([*sets, app, rqm, rq])})"
+                    loop_lets.append(
+                        f"let {en} : {en_ty} = "
+                        f"first_of (omega {elst}, grind {elst}) in"
+                    )
+                loop_goal_exprs += [i0, post]
+                continue
             ncap = len(h.caps)
             if isinstance(h, LoopHelper):
                 pmap = {LOOP_FUEL: site.children[0]}
@@ -1716,19 +2018,27 @@ def _expr_has_kind(e: Expr, kind: str) -> bool:
     return e.kind == kind or any(_expr_has_kind(c, kind) for c in e.children)
 
 
-def _loop_sites(body: Expr) -> list[Expr]:
-    """`loopcall` nodes in post-order (same discipline as `_call_sites`)."""
-    out: list[Expr] = []
+def _loop_sites_with_paths(body: Expr) -> list[tuple[Expr, tuple[tuple[Expr, bool], ...]]]:
+    """`loopcall` nodes in post-order, each with its `ite` path —
+    `(cond, polarity)` pairs like `_self_call_paths`. A `while` site
+    under a branch only produces its facts under that polarity."""
+    out: list[tuple[Expr, tuple[tuple[Expr, bool], ...]]] = []
     seen: set[Expr] = set()
 
-    def walk(e: Expr) -> None:
-        for c in e.children:
-            walk(c)
+    def walk(e: Expr, path: tuple[tuple[Expr, bool], ...]) -> None:
+        if e.kind == "ite":
+            c, t, el = e.children
+            walk(c, path)
+            walk(t, (*path, (c, True)))
+            walk(el, (*path, (c, False)))
+            return
+        for ch in e.children:
+            walk(ch, path)
         if e.kind == "loopcall" and e not in seen:
             seen.add(e)
-            out.append(e)
+            out.append((e, path))
 
-    walk(body)
+    walk(body, ())
     return out
 
 
@@ -1872,7 +2182,10 @@ def _project_uses_float(decls: list["Function | SpecDecl"]) -> bool:
             return True
         trees = [fn.body, *fn.requires, *fn.ensures]
         for h in fn.loops:
-            trees += h.deltas
+            if isinstance(h, WhileLoopHelper):
+                trees += [h.cond, *h.steps, h.invariant, h.measure]
+            else:
+                trees += h.deltas
             if any(t is Ty.FLOAT for _, t in h.caps):
                 return True
         if any(_expr_uses_float(t) for t in trees):
@@ -1914,6 +2227,9 @@ def _fn_antt_refs(fn: Function) -> list[AnttRef]:
     if fn.decreases is not None:
         trees.append(fn.decreases)
     for h in fn.loops:
+        if isinstance(h, WhileLoopHelper):
+            trees.extend([h.cond, *h.steps, h.invariant, h.measure])
+            continue
         trees.extend(h.deltas)
         if isinstance(h, LoopHelper):
             trees.extend([h.a, h.b, h.q])
@@ -2106,12 +2422,18 @@ def render_project(
                 for i in range(n_sites)
             ]
             rec_names[fn.name] = (worker, worker_spec, sizes)
+        while_aux_names: dict[str, tuple[str, str]] = {}
         for fn in fns:
             for h in fn.loops:
                 loop_helpers[h.id] = h
-                loop_names[h.id] = sanitize(
-                    f"{antt_names[fn.name]}_loop_{h.index}", used_names
-                )
+                if isinstance(h, WhileLoopHelper):
+                    loop_names[h.id] = sanitize(
+                        f"{antt_names[fn.name]}_{h.label}", used_names
+                    )
+                else:
+                    loop_names[h.id] = sanitize(
+                        f"{antt_names[fn.name]}_loop_{h.index}", used_names
+                    )
                 loop_spec_names[h.id] = sanitize(
                     f"{loop_names[h.id]}_spec", used_names
                 )
@@ -2121,6 +2443,11 @@ def render_project(
                             shadow_names[(h.id, j)] = sanitize(
                                 f"{loop_names[h.id]}_e{j + 1}", used_names
                             )
+                if isinstance(h, WhileLoopHelper):
+                    while_aux_names[h.id] = (
+                        sanitize(f"{loop_names[h.id]}_pres", used_names),
+                        sanitize(f"{loop_names[h.id]}_dec", used_names),
+                    )
         # `assert` obligations: one `f_assert_i` decl per site
         assert_names: dict[str, list[str]] = {}
         for fn in fns:
@@ -2140,6 +2467,7 @@ def render_project(
             loop_names=loop_names,
             loop_spec_names=loop_spec_names,
             shadow_names=shadow_names,
+            while_aux_names=while_aux_names,
             antt_ref_mods=ref_mods,
             spec_abbrev_names=spec_abbrev_names,
             spec_bodies=spec_bodies,
@@ -2175,6 +2503,23 @@ def render_project(
             for h in fn.loops:
                 # helper + spec must precede the function that calls them
                 h_used = {loop_names[h.id], loop_spec_names[h.id]}
+                if isinstance(h, WhileLoopHelper):
+                    pres, dec = while_aux_names[h.id]
+                    h_used |= {pres, dec}
+                    h_params = {
+                        n: sanitize(n, h_used)
+                        for n, _ in (*h.caps, *h.accs)
+                    }
+                    fuel = sanitize(
+                        "k", {*h_params.values(), *h_used}
+                    )
+                    chunks.append(
+                        renderer.render_while_helper(
+                            h, loop_names[h.id], loop_spec_names[h.id],
+                            pres, dec, h_params, fuel,
+                        )
+                    )
+                    continue
                 if isinstance(h, ListLoopHelper):
                     h_shadows = {
                         j: shadow_names[(h.id, j)]

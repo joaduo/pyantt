@@ -136,7 +136,8 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #            @pyantt.contract function (contracts may not contain calls)
 #   loopcall value: loop helper id — a generated loop-helper application;
 #            for range loops children: (fuel, *cap args, *acc args) where
-#            fuel is `tonat`; for list loops: (source, *cap args, *acc args)
+#            fuel is `tonat`; for list loops: (source, *cap args, *acc args);
+#            for `while` loops: (tonat m₀, *cap args, *acc args)
 #   shadowcall value: (ListLoopHelper id, acc index) — a generated shadow
 #            function application; children: (source, *cap args)
 #   proj     value: int index, children: (tuple-sorted e,) — `.j`
@@ -379,6 +380,46 @@ class LoopHelper:
 
 
 @dataclasses.dataclass(frozen=True)
+class WhileLoopHelper:
+    """A user-invariant `while` loop, lowered to native-ℕ fuel recursion.
+
+    Unlike the `for` helpers (whose invariants are synthesized), the
+    invariant and termination measure come from `invariants=`/`measure=`
+    on `@pyantt.contract`; verification is the standard three
+    obligations — entry (the invariant holds before the loop),
+    preservation (`I ∧ cond ⇒ I` after the body), and a measure decrease
+    (`I ∧ cond ⇒ 1 ≤ m ∧ m' < m`) — discharged by generated `pres`/`dec`
+    declarations plus a clause-style `W_spec` mirroring the worker.
+
+    The worker is `W : ℕ → caps… → accs… → accs…` with
+    `W zero … = state` and `W (suc k) … = cond test (W k … σ…) state`:
+    fuel `up m` bounds the iterations because `I ∧ C ⇒ m ≥ 1` and each
+    back-edge strictly decreases `m`. Its spec is
+    `(k : ℕ) → state… → up m ≤ₙ k → I → (I × ¬C)[state ↦ W k state]`.
+
+    `cond`, `steps`, `invariant` and `measure` are Exprs over `var`
+    nodes keyed by plain python names: `caps` are the read-only state
+    variables (passed unchanged), `accs` the loop-carried ones (stepped
+    by `steps[j]`). `loopcall` children at use sites are
+    `(tonat m₀, *cap entry exprs, *acc entry exprs)` — the same shape as
+    `LoopHelper` — where `m₀` is `measure` instantiated at the entry
+    environment.
+    """
+
+    id: str  # unique per module: "<owner>#while<index>"
+    owner: str
+    index: int  # 1-based per-function `while` counter
+    label: str  # the `invariants` dict key (names the emitted decls)
+    cond: Expr  # BOOL test over `var` binders
+    caps: tuple[tuple[str, Ty], ...]  # (name, ty) read-only state vars
+    accs: tuple[tuple[str, Ty], ...]  # (name, ty) loop-carried vars
+    steps: tuple[Expr, ...]  # per-acc next value over `var` binders
+    invariant: Expr  # PROP over `var` binders
+    measure: Expr  # INT over `var` binders
+    loc: Loc | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class ListLoopHelper:
     """A generated spine-recursive helper for one `for x in xs` loop.
 
@@ -445,7 +486,8 @@ class Function:
     requires: tuple[Expr, ...] = ()  # PROP clauses; empty = no requires
     ensures: tuple[Expr, ...] = ()  # PROP clauses; empty = Unit goal
     calls: tuple[str, ...] = ()  # python names of callees in `body` (sorted, deduped)
-    loops: tuple["LoopHelper | ListLoopHelper", ...] = ()  # generated `for` helpers
+    # generated `for`/`while` loop helpers
+    loops: tuple["LoopHelper | ListLoopHelper | WhileLoopHelper", ...] = ()
     decreases: Expr | None = None  # INT-sorted measure over params (`decreases=`)
     # `assert` proof obligations: (BOOL-sorted cond, ite path conditions
     # `(test, polarity)` enclosing the statement); discharged by generated

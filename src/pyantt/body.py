@@ -11,9 +11,15 @@ Supported subset (everything else is rejected with a source location):
 - ``for x in xs`` — iteration over ``list[T]`` via spine recursion
 - ``assert cond`` — a proof obligation discharged by a generated
   ``f_assert_i`` declaration (the optional message is ignored)
+- ``while cond`` — when the contract names it: ``invariants={label:
+  <prop>}`` and ``measure=<int expr>`` on ``@pyantt.contract`` (labels
+  match ``while`` statements in source order; the dict-measure form
+  ``measure={label: <expr>}`` handles several loops). No nesting,
+  ``break``/``continue``/``return``/``for``/``assert``/calls inside
 - ``pass``
 
-Every path must end in ``return``. There is no ``while``, attribute or
+Every path must end in ``return``. There is no ``while`` without
+invariants, attribute or
 subscript targets, ``try``, ``with``, walrus, or comprehensions.
 Calls to other same-module ``@pyantt.contract`` functions are supported;
 cross-module and uncontracted calls are rejected. Self-recursion needs a
@@ -23,16 +29,20 @@ cross-module and uncontracted calls are rejected. Self-recursion needs a
 from __future__ import annotations
 
 import ast
+import dataclasses
 
 from .contracts import (
     FLOAT_ARITH_OPS,
+    ContractContext,
     annotation_ty,
     float_arith,
     is_none_literal,
     num_builtin,
     power_expr,
     promote_pair,
+    translate_contract,
     tuple_index,
+    _translate,
 )
 from .errors import Loc, PyanttError
 from .ir import (
@@ -42,8 +52,10 @@ from .ir import (
     Signature,
     Sort,
     Ty,
+    WhileLoopHelper,
     dead_expr,
     tys_compatible,
+    ty_of_sort,
 )
 from .loops import analyze_for
 
@@ -88,14 +100,24 @@ class BodyCompiler:
         symbols: dict[str, Signature] | None = None,
         self_name: str | None = None,
         allow_recursion: bool = False,
+        while_specs: list[tuple[str, ast.expr, ast.expr | None]] | None = None,
+        contract_kwargs: dict | None = None,
     ) -> None:
         self.return_ty = return_ty
         self.params = params
         self.symbols = symbols if symbols is not None else {}
         self.self_name = self_name
         self.allow_recursion = allow_recursion
+        # `while` annotations in source order: (label, invariant AST,
+        # measure AST|None) — one entry consumed per `while` statement.
+        self.while_specs = list(while_specs or ())
+        # ContractContext kwargs (module/var aliases, specs, base_dir, …)
+        # for translating `while` invariants and measures.
+        self.contract_kwargs = contract_kwargs if contract_kwargs is not None else {}
+        self.while_index = 0  # how many `while` statements compiled so far
+        self._while_depth = 0  # >0 inside a `while` body (nesting rejected)
         self.possibly_unbound: set[str] = set()
-        self.loop_helpers: list[LoopHelper | ListLoopHelper] = []
+        self.loop_helpers: list[LoopHelper | ListLoopHelper | WhileLoopHelper] = []
         self.loop_locals: set[str] = set()  # names scoped to a completed loop
         # `assert` obligations: (cond, enclosing `ite` path conditions)
         self.asserts: list[tuple[Expr, tuple[tuple[Expr, bool], ...]]] = []
@@ -162,11 +184,8 @@ class BodyCompiler:
                 env = self._for(stmt, env)
                 i += 1
             elif isinstance(stmt, ast.While):
-                raise PyanttError(
-                    "`while` loops are not supported (needs invariants — "
-                    "Stage 1 manual proofs or a later roadmap stage)",
-                    Loc.from_node(stmt),
-                )
+                env = self._while(stmt, env)
+                i += 1
             elif isinstance(stmt, ast.Pass):
                 i += 1
             elif (
@@ -423,6 +442,167 @@ class BodyCompiler:
             self.loop_locals.add(name)
         for name in outcome.fresh:
             self.possibly_unbound.add(name)
+        return new_env
+
+    def _while(self, stmt: ast.While, env: dict[str, Expr]) -> dict[str, Expr]:
+        """Compile an annotated `while` loop to env entries.
+
+        The body is compiled once over a symbolic state (each pre-loop
+        variable stands for a `var` binder), yielding the step exprs
+        `acc ↦ σ(state)`; the contract's `invariants`/`measure` are
+        translated in the same scope and ride the generated
+        `WhileLoopHelper` whose fuel-recursive worker the backend emits.
+        Post-loop each accumulator is a projection of the helper call —
+        `env[acc] = W (up m₀) caps… accs…` — matching `analyze_for`'s
+        `loopcall` convention.
+        """
+        loc = Loc.from_node(stmt)
+        if self._while_depth:
+            raise PyanttError("nested `while` loops are not supported yet", loc)
+        if stmt.orelse:
+            raise PyanttError(
+                "`while … else` is not supported", Loc.from_node(stmt.orelse[0])
+            )
+        _while_scan(stmt.body)
+        if self.while_index >= len(self.while_specs):
+            raise PyanttError(
+                "`while` loops need a loop invariant and a termination "
+                'measure — pass `invariants={"<label>": <prop>}` and '
+                "`measure=<int expr>` to @pyantt.contract "
+                "(labels match `while` statements in source order)",
+                loc,
+            )
+        label, inv_ast, measure_ast = self.while_specs[self.while_index]
+        self.while_index += 1
+        if measure_ast is None:
+            raise PyanttError(
+                f"`while` loop `{label}` has no termination measure — "
+                "add `measure=<int expr>` (or a `measure={label: expr}` "
+                "entry) to @pyantt.contract",
+                loc,
+            )
+
+        assigned = _while_assigned_names(stmt.body)
+        acc_names = sorted(n for n in assigned if n in env)
+        fresh = sorted(n for n in assigned if n not in env)
+        if not acc_names:
+            raise PyanttError(
+                "a `while` body must assign at least one variable bound "
+                "before the loop (nothing else can be tracked as loop "
+                "state)",
+                loc,
+            )
+
+        # The invariant's scope is the pre-loop environment: every
+        # variable a `pa.var.<name>` may denote needs a type.
+        state_tys: dict[str, Ty] = {}
+        for name, e in env.items():
+            ty = e.ty or ty_of_sort(e.sort)
+            if ty is None:
+                raise PyanttError(
+                    f"cannot determine the type of `{name}` (needed for "
+                    "the `while` invariant's scope)",
+                    e.loc or loc,
+                )
+            state_tys[name] = ty
+        sym_env = {name: Expr.var(name, ty) for name, ty in state_tys.items()}
+        cond = self._bool_test(stmt.test, sym_env)
+        self._while_depth += 1
+        try:
+            seq = self._seq(stmt.body, 0, sym_env)
+        finally:
+            self._while_depth -= 1
+        env2 = seq.env
+        for node in (cond, *(env2[a] for a in acc_names)):
+            if _has_call(node):
+                raise PyanttError(
+                    "`while` bodies may not call @pyantt.contract functions "
+                    "(a call's contract facts cannot reach the loop's "
+                    "preservation proof)",
+                    node.loc or loc,
+                )
+        steps: list[Expr] = []
+        acc_tys: list[Ty] = []
+        for a in acc_names:
+            entry, step = env[a], env2[a]
+            if not tys_compatible(entry.ty, step.ty):
+                raise PyanttError(
+                    f"loop variable `{a}` changes type across the `while` "
+                    f"body ({entry.ty.value if entry.ty else entry.sort.value} "
+                    f"vs {step.ty.value if step.ty else step.sort.value})",
+                    loc,
+                )
+            steps.append(step)
+            acc_tys.append(state_tys[a])
+
+        ctx = ContractContext(
+            state_tys,
+            self.return_ty,
+            self.contract_kwargs.get("module_aliases", frozenset()),
+            self.contract_kwargs.get("var_aliases", frozenset()),
+            True,
+            self.contract_kwargs["base_dir"],
+            specs=self.contract_kwargs.get("specs"),
+            imported=self.contract_kwargs.get("imported", frozenset()),
+        )
+        invariant = translate_contract(inv_ast, ctx)
+        measure = _translate(measure_ast, ctx)
+        if measure.sort is not Sort.INT:
+            raise PyanttError(
+                f"`measure` for `while` loop `{label}` must be an "
+                f"int-sorted expression, got {measure.sort.value}",
+                Loc.from_node(measure_ast),
+            )
+
+        referenced: set[str] = set()
+        for t in (cond, *steps, invariant, measure):
+            _var_names(t, referenced)
+        caps = tuple(
+            sorted(
+                (n, state_tys[n])
+                for n in referenced
+                if n in env and n not in assigned
+            )
+        )
+        helper = WhileLoopHelper(
+            id=f"{self.self_name}#while{self.while_index}",
+            owner=str(self.self_name),
+            index=self.while_index,
+            label=label,
+            cond=cond,
+            caps=caps,
+            accs=tuple(zip(acc_names, acc_tys)),
+            steps=tuple(steps),
+            invariant=invariant,
+            measure=measure,
+            loc=loc,
+        )
+        self.loop_helpers.append(helper)
+
+        n_acc = len(acc_names)
+        loopcall = Expr(
+            "loopcall",
+            acc_tys[0].sort if n_acc == 1 else Sort.TUPLE,
+            children=(
+                Expr(
+                    "tonat", Sort.NAT,
+                    children=(_subst_vars(measure, env),), loc=loc,
+                ),
+                *(env[c] for c, _ in caps),
+                *(env[a] for a in acc_names),
+            ),
+            value=helper.id,
+            loc=loc,
+            ty=acc_tys[0] if n_acc == 1 else Ty.tuple(*acc_tys),
+        )
+        new_env = env.copy()
+        for j, a in enumerate(acc_names):
+            new_env[a] = loopcall if n_acc == 1 else Expr.proj(loopcall, j, loc=loc)
+            self.possibly_unbound.discard(a)
+        # Names bound only inside the loop are unbound after zero
+        # iterations — like `for`, they become possibly-unbound.
+        for n in fresh:
+            self.possibly_unbound.add(n)
         return new_env
 
     # -- expressions ----------------------------------------------------
@@ -985,3 +1165,97 @@ class BodyCompiler:
             "(use `x is None` / `x is not None` for Optional values)",
             e.loc,
         )
+
+
+_WHILE_REJECT: tuple = (
+    (
+        ast.Break,
+        "`break` inside `while` is not supported (the invariant only "
+        "applies at loop boundaries)",
+    ),
+    (
+        ast.Continue,
+        "`continue` inside `while` is not supported (the invariant only "
+        "applies at loop boundaries)",
+    ),
+    (ast.Return, "`return` inside `while` is not supported (early exit)"),
+    (
+        (ast.For, ast.AsyncFor, ast.While),
+        "nested loops inside `while` are not supported yet",
+    ),
+    (ast.Try, "`try` inside `while` is not supported"),
+    ((ast.With, ast.AsyncWith), "`with` inside `while` is not supported"),
+    (
+        ast.Assert,
+        "`assert` inside `while` is not supported yet — put the fact in "
+        "the `invariants=` proposition instead",
+    ),
+)
+
+
+def _while_scan(stmts: list[ast.stmt]) -> None:
+    """Reject constructs the `while` encoding cannot state."""
+    for st in stmts:
+        for node in ast.walk(st):
+            for types, msg in _WHILE_REJECT:
+                if isinstance(node, types):
+                    raise PyanttError(msg, Loc.from_node(node))
+            if isinstance(
+                node,
+                (
+                    ast.NamedExpr, ast.Global, ast.Nonlocal, ast.Raise,
+                    ast.Delete, ast.Await, ast.Yield, ast.YieldFrom,
+                ),
+            ):
+                raise PyanttError(
+                    f"unsupported inside `while`: {type(node).__name__}",
+                    Loc.from_node(node),
+                )
+
+
+def _target_names(t: ast.expr, out: set[str]) -> None:
+    if isinstance(t, ast.Name):
+        out.add(t.id)
+    elif isinstance(t, (ast.Tuple, ast.List)):
+        for e in t.elts:
+            _target_names(e, out)
+
+
+def _while_assigned_names(stmts: list[ast.stmt]) -> set[str]:
+    """All names assigned anywhere in a `while` body (including `if`
+    branches and unpacking targets — unlike `loops._assigned_names`,
+    which only sees a `for` body's flat statement list)."""
+    out: set[str] = set()
+    for st in stmts:
+        for node in ast.walk(st):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    _target_names(t, out)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                _target_names(node.target, out)
+    return out
+
+
+def _var_names(e: Expr, out: set[str]) -> None:
+    if e.kind == "var":
+        out.add(str(e.value))
+    for c in e.children:
+        _var_names(c, out)
+
+
+def _subst_vars(e: Expr, env: dict[str, Expr]) -> Expr:
+    """`var` nodes renamed to their env exprs — the measure instantiated
+    at the loop's entry environment."""
+    if e.kind == "var":
+        return env.get(str(e.value), e)
+    if e.children:
+        return dataclasses.replace(
+            e, children=tuple(_subst_vars(c, env) for c in e.children)
+        )
+    return e
+
+
+def _has_call(e: Expr) -> bool:
+    return e.kind in ("call", "loopcall", "shadowcall") or any(
+        _has_call(c) for c in e.children
+    )
