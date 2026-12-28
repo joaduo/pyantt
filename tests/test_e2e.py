@@ -925,6 +925,127 @@ def bad(n: int) -> int:
     assert result.returncode == 1
 
 
+def test_mutual_recursion_pair_verifies(tmp_path):
+    """A mutual pair shares one fuel binder: each call consumes one unit
+    of the caller's fuel, so each member's scalar measure must strictly
+    decrease at every group call site."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def countdown(n: int) -> int:
+    if n == 0:
+        return 0
+    return bounce(n - 1) + 1
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def bounce(n: int) -> int:
+    if n == 0:
+        return 0
+    return countdown(n - 1) + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_mutual_recursion_distinct_measures_verifies(tmp_path):
+    """Each member carries its own scalar measure — `merge`'s is `n + m`
+    (explicit), `split`'s is `k` (auto-default first int param) — and
+    each call site must decrease the *callee's* measure."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=(pa.var.n >= 0, pa.var.m >= 0),
+    ensures=pa.var.result >= 0,
+    decreases=pa.var.n + pa.var.m,
+)
+def merge(n: int, m: int) -> int:
+    if n + m == 0:
+        return 0
+    return split(n + m - 1) + 1
+
+@pa.contract(requires=pa.var.k >= 0, ensures=pa.var.result >= 0)
+def split(k: int) -> int:
+    if k == 0:
+        return 0
+    return merge(k - 1, 0) + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_mutual_recursion_broken_measure_rejected(tmp_path):
+    """`f` calls `g` without decreasing — the `f_size` obligation fails."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int) -> int:
+    if n <= 0:
+        return 0
+    return g(n) + 1
+
+@pa.contract(ensures=True)
+def g(n: int) -> int:
+    if n <= 0:
+        return 0
+    return f(n - 1) + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_mutual_recursion_three_cycle_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def a(n: int) -> int:
+    if n <= 0:
+        return 0
+    return b(n - 1) + 1
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def b(n: int) -> int:
+    if n <= 0:
+        return 0
+    return c(n - 1) + 1
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def c(n: int) -> int:
+    if n <= 0:
+        return 0
+    return a(n - 1) + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_mutual_recursion_caller_verifies(tmp_path):
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def countdown(n: int) -> int:
+    if n == 0:
+        return 0
+    return bounce(n - 1) + 1
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def bounce(n: int) -> int:
+    if n == 0:
+        return 0
+    return countdown(n - 1) + 1
+
+@pa.contract(ensures=pa.var.result >= 0)
+def main() -> int:
+    return countdown(3)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_recursion_calls_other_contract(tmp_path):
     src = _src(tmp_path, """
 import pyantt as pa

@@ -6,7 +6,9 @@ The checked unit is a *package*: one root directory, indexed as python
 modules (`core` → `core.py`, `sub.x` → `sub/x.py`, `sub` →
 `sub/__init__.py`). `parse_package` parses the entry modules plus
 everything their `import`/`from` statements reach, in dependency order,
-and rejects circular imports (mutual recursion is Stage E10).
+and rejects circular imports. Call-graph SCCs of size ≥ 2 become mutual
+recursion groups (`Function.group`), verified through shared-fuel
+workers in an AnTT `mutual` block (Stage E10).
 """
 
 from __future__ import annotations
@@ -156,7 +158,11 @@ def parse_package(root: str | Path, entries: Iterable[Path]) -> list[Function | 
             raise PyanttError(f"`{p}` is not a checkable module")
         pkg.load(name)
     decls = [d for u in pkg.units.values() for d in u.decls]
-    _check_call_cycles([d for d in decls if isinstance(d, Function)])
+    fns = _link_groups([d for d in decls if isinstance(d, Function)])
+    by_ref = {f.ref: f for f in fns}
+    decls = [
+        by_ref.get(d.ref, d) if isinstance(d, Function) else d for d in decls
+    ]
     _check_spec_cycles([d for d in decls if isinstance(d, SpecDecl)])
     return decls
 
@@ -320,39 +326,131 @@ def _call_names(e: Expr, out: set[CalleeRef]) -> None:
         _call_names(c, out)
 
 
-def _check_call_cycles(functions: list[Function]) -> None:
-    """Reject call-graph cycles of length >= 2 across the whole checked
-    package (self-loops are the `decreases`-measured recursion this stage
-    supports)."""
+def _call_graph_sccs(functions: list[Function]) -> list[list[CalleeRef]]:
+    """Strongly-connected components of the contract call graph (Tarjan,
+    iterative). A component with one node is a plain callee or a
+    self-recursion (`decreases`); ≥ 2 nodes is a mutual-recursion group."""
     graph = {fn.ref: fn.calls for fn in functions}
-    locs = {fn.ref: fn.loc for fn in functions}
-    color: dict[CalleeRef, int] = {}  # 1 = on stack, 2 = done
+    index: dict[CalleeRef, int] = {}
+    low: dict[CalleeRef, int] = {}
+    on_stack: set[CalleeRef] = set()
     stack: list[CalleeRef] = []
+    sccs: list[list[CalleeRef]] = []
+    counter = 0
+    for root in graph:
+        if root in index:
+            continue
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        work = [(root, iter(graph[root]))]
+        while work:
+            node, it = work[-1]
+            descended = False
+            for m in it:
+                if m not in graph:
+                    continue  # callees are always contract functions
+                if m not in index:
+                    index[m] = low[m] = counter
+                    counter += 1
+                    stack.append(m)
+                    on_stack.add(m)
+                    work.append((m, iter(graph[m])))
+                    descended = True
+                    break
+                if m in on_stack:
+                    low[node] = min(low[node], index[m])
+            if descended:
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == index[node]:
+                comp: list[CalleeRef] = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    comp.append(w)
+                    if w == node:
+                        break
+                sccs.append(comp)
+    return sccs
 
-    def dfs(n: CalleeRef) -> None:
-        color[n] = 1
-        stack.append(n)
-        for m in graph.get(n, ()):
-            if m == n:
-                continue  # self-recursion is allowed (carries `decreases`)
-            if m not in graph:
-                continue  # callee is verifiable, so it is in `functions`
-            c = color.get(m, 0)
-            if c == 1:
-                i = stack.index(m)
-                raise PyanttError(
-                    "mutual recursion is not supported: "
-                    + " -> ".join([*(str(s) for s in stack[i:]), str(m)]),
-                    locs.get(m),
-                )
-            if c == 0:
-                dfs(m)
-        stack.pop()
-        color[n] = 2
 
+def _link_groups(functions: list[Function]) -> list[Function]:
+    """Find mutual-recursion groups — call-graph SCCs of size ≥ 2 — and
+    tag each member's `group` with the component's refs (source order).
+
+    Every member needs a measure (explicit `decreases=` or the
+    auto-default first `int` parameter): the group's shared-fuel workers
+    consume one fuel unit per call, so each call site must decrease the
+    *callee's* measure below the *caller's*. Rejected shapes:
+
+    - a cycle reaching across modules (v1 is same-module groups; in
+      practice the circular-import check fires first anyway);
+    - `tactics=` on a member (the generated induction hypotheses must
+      stay in the tactic list — same reason as self-recursion);
+    - a call back into the group inside a member's `for`-loop delta
+      (the loop helper is emitted before the group's workers);
+    - a member with no `int` parameter and no `decreases=`."""
+    by_ref = {fn.ref: fn for fn in functions}
+    order = {fn.ref: i for i, fn in enumerate(functions)}
+    groups: dict[CalleeRef, tuple[CalleeRef, ...]] = {}
+    for comp in _call_graph_sccs(functions):
+        if len(comp) < 2:
+            continue
+        members = tuple(sorted(comp, key=lambda r: order[r]))
+        mods = {r.module for r in members}
+        if len(mods) != 1:
+            raise PyanttError(
+                "mutual recursion across modules is not supported: "
+                + " -> ".join(str(r) for r in members),
+                by_ref[members[0]].loc,
+            )
+        for r in members:
+            groups[r] = members
+    out: list[Function] = []
     for fn in functions:
-        if color.get(fn.ref, 0) == 0:
-            dfs(fn.ref)
+        group = groups.get(fn.ref)
+        if group is None:
+            out.append(fn)
+            continue
+        names = " -> ".join([*(r.name for r in group), group[0].name])
+        if fn.tactics is not None:
+            raise PyanttError(
+                "`tactics=` is not supported on mutually recursive "
+                "functions — the generated induction hypotheses must "
+                "stay in the tactic list",
+                fn.loc,
+            )
+        refs = set(group)
+        for helper in fn.loops:
+            deltas = list(getattr(helper, "deltas", ()))
+            deltas += [s for s in getattr(helper, "shadows", ()) if s is not None]
+            for delta in deltas:
+                delta_calls: set[CalleeRef] = set()
+                _call_names(delta, delta_calls)
+                if delta_calls & refs:
+                    raise PyanttError(
+                        "recursive calls inside `for` loop bodies are not "
+                        "supported (the loop helper is emitted before the "
+                        "function)",
+                        helper.loc,
+                    )
+        decreases = fn.decreases
+        if decreases is None:
+            first_int = next((p for p in fn.params if p.ty is Ty.INT), None)
+            if first_int is None:
+                raise PyanttError(
+                    f"`{fn.name}` is mutually recursive ({names}) — "
+                    "it needs `decreases=` (no `int` parameter to "
+                    "default the measure to)",
+                    fn.loc,
+                )
+            decreases = Expr.var(first_int.name, Ty.INT, loc=first_int.loc)
+        out.append(dataclasses.replace(fn, group=group, decreases=decreases))
+    return out
 
 
 def _var_alias(node: ast.stmt, module_aliases: frozenset[str]) -> str | None:

@@ -386,7 +386,7 @@ class BodyCompiler:
         # When a branch returns early the continuation sits in the `ite`'s
         # other slot — it executes under the test's opposite polarity
         # (`if c: return …` continues under `¬c`); `assert` obligations
-        # there carry that path condition, matching `_self_call_paths`.
+        # there carry that path condition, matching `_group_call_paths`.
         if nr_t:
             cont_path = (*path, (test, False))
         elif nr_e:

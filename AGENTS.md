@@ -22,7 +22,8 @@ Read first, in order:
 src/pyantt/
   frontend.py   AST -> IR entry point (parse_package/parse_file, _Package
                 unit loader, signature pass, alias scan, clauses,
-                call-graph cycle check)
+                call-graph SCC pass (`_link_groups` tags mutual
+                groups))
   imports.py    ModuleIndex + `scan_imports`: dotted names of `*.py`
                 under the root, `import`/`from` → name bindings
                 (module | symbol | outside), dep graph feeding `load`
@@ -233,8 +234,9 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   (`call` IR node, `value` = `CalleeRef(module, name)` — python dotted
   module + name): `parse_package` loads each module's signatures first
   (forward refs OK), `BodyCompiler` gets `symbols`/`imports`/`pkg` and
-  resolves `mod.f(…)`/`f(…)` through the import bindings (cycles of
-  length ≥ 2 → "mutual recursion"). The backend emits every unit's
+  resolves `mod.f(…)`/`f(…)` through the import bindings. Call cycles
+  of length ≥ 2 are detected as SCCs by `_link_groups` and become
+  mutual groups (`Function.group`); the backend emits every unit's
   decls as `pub` into one `src/<mod>.antt` per module (`sub.x` →
   `sub__x`), a `use pyantt.<foreign>` header per imported module, and
   topologically sorts emission (callees first, per module). The
@@ -251,13 +253,22 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   clause-style `f_rec_spec` (fuel premise `up m ≤ₙ k`; IHs and other
   callees' specs are unapplied tactic *entries*, not lets — requires
   live inside the clause goal) + one `f_size_i` decl per self-call site
-  (`_self_call_paths` collects `ite` path conditions, `_bool_prop`
+  (`_group_call_paths` collects `ite` path conditions, `_bool_prop`
   turns them into prop binders, goal `m' < m`). Self-calls inside
   `for` deltas are rejected in the frontend (helpers precede `f`).
+  Mutual groups (SCCs ≥ 2, `Function.group`) reuse the encoding inside
+  AnTT `mutual` blocks: one workers block + one specs block (single
+  block-wide `unfolding` line) sharing the clause's fuel binder —
+  AnTT termination-checks mutual calls (the fuel arg must be the
+  `suc`-bound var), so each site obligates the *callee's* scalar
+  measure below the caller's; `decreases=` tuples are rejected (no
+  lex encoding possible), as are member `tactics=`, group calls in
+  `for` deltas, and cross-module cycles. `ctx.workers`/`worker_specs`
+  map the group's refs to worker/spec names during worker emission.
 - `assert cond` in a body becomes a `Function.asserts` entry `(cond,
   ite-path)` recorded by `BodyCompiler` (the `path` threaded through
   `_seq`/`_if` — continuations after early-returning `if`s append the
-  flipped polarity, same as `_self_call_paths`); the backend emits one
+  flipped polarity, same as `_group_call_paths`); the backend emits one
   `f_assert_i` decl per site, same telescope shape as `f_size_i`
   (params + requires + `_bool_prop` path premises). `assert` in `for`
   bodies and at module level is rejected. Bare `abs`/`min`/`max` calls

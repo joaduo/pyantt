@@ -246,8 +246,12 @@ class _RenderCtx:
     # `solver` lib call or a `solver.OrderLaws` search ruleset.
     solver_mod: str = "pyantt.SolverZ"
     # recursion encoding (set while rendering a recursive fn's worker):
-    self_ref: CalleeRef | None = None  # the recursive function's own ref
-    worker_name: str = ""  # antt name of its fuel-taking worker `f_rec`
+    # `workers` maps the refs whose `call` nodes re-emit as worker calls
+    # (`<worker> <fuel> args`) — the self-ref of a single recursive fn,
+    # or every member of a mutual group; `worker_specs` maps them to
+    # their `f_rec_spec` names (the IH entries of a clause proof).
+    workers: dict[CalleeRef, str] = field(default_factory=dict)
+    worker_specs: dict[CalleeRef, str] = field(default_factory=dict)
     fuel_name: str = ""  # antt name of the fuel binder in scope ("" = none)
     # `result` renders `f <params>` — the param binders only (forall
     # binders pushed into `param_names` during rendering must not leak in).
@@ -335,9 +339,10 @@ class _Renderer:
         if kind == "call":
             ref = e.value
             assert isinstance(ref, CalleeRef)
-            # Inside a recursive worker a self-call is `f_rec <fuel> args`.
-            if ref == self.ctx.self_ref and self.ctx.fuel_name:
-                name = self.ctx.worker_name
+            # Inside a fuel worker a call into the recursion group (self
+            # or mutual sibling) is `<member>_rec <fuel> args`.
+            if self.ctx.fuel_name and ref in self.ctx.workers:
+                name = self.ctx.workers[ref]
                 args = self._app_args(e.children)
                 return f"{name} {self.ctx.fuel_name} {args}".rstrip()
             name = self.ctx.qual(ref.module, self.ctx.antt_names[ref])
@@ -562,7 +567,9 @@ class _Renderer:
         for pair in ctx.shadow_aux_names.values():
             taken.update(pair)
         taken.update(ctx.quals)
-        taken.update((ctx.fn_name, ctx.worker_name))
+        taken.add(ctx.fn_name)
+        taken.update(ctx.workers.values())
+        taken.update(ctx.worker_specs.values())
         taken.discard("")
         return taken
 
@@ -841,7 +848,8 @@ class _Renderer:
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
         self.ctx.result_args = " ".join(param_names.values())
-        self.ctx.self_ref = None
+        self.ctx.workers = {}
+        self.ctx.worker_specs = {}
         self.ctx.fuel_name = ""
 
         lines: list[str] = []
@@ -921,7 +929,8 @@ class _Renderer:
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
         self.ctx.result_args = " ".join(param_names.values())
-        self.ctx.self_ref = None
+        self.ctx.workers = {}
+        self.ctx.worker_specs = {}
         self.ctx.fuel_name = ""
         f_name = param_names[LOOP_FUEL]
         cap_binders = [param_names[LOOP_CAP + c] for c, _ in h.caps]
@@ -1075,7 +1084,8 @@ class _Renderer:
         self.ctx.fn_name = antt_name
         self.ctx.param_names = param_names
         self.ctx.result_args = " ".join(param_names.values())
-        self.ctx.self_ref = None
+        self.ctx.workers = {}
+        self.ctx.worker_specs = {}
         self.ctx.fuel_name = ""
 
         x = param_names[LOOP_ELEM]
@@ -1347,7 +1357,8 @@ class _Renderer:
         ctx.fn_name = antt_name
         ctx.param_names = param_names
         ctx.result_args = ""
-        ctx.self_ref = None
+        ctx.workers = {}
+        ctx.worker_specs = {}
         ctx.fuel_name = ""
         param_names[_WHILE_FUEL] = fuel_name
         ctx.use("ℕ")
@@ -1579,8 +1590,8 @@ class _Renderer:
         ctx.fn_name = antt_name
         ctx.param_names = param_names
         ctx.result_args = " ".join(param_names.values())
-        ctx.self_ref = fn.ref
-        ctx.worker_name = worker_name
+        ctx.workers = {fn.ref: worker_name}
+        ctx.worker_specs = {fn.ref: worker_spec_name}
         ctx.fuel_name = ""
 
         lines: list[str] = []
@@ -1590,8 +1601,8 @@ class _Renderer:
                 f"(recursive, decreases {fn.decreases.kind})"
             )
         binders = " ".join(param_names[p.name] for p in fn.params)
-        dead = _deadify(fn.body, fn.ref, fn.return_ty)
-        sites = _self_call_paths(fn.body, fn.ref)
+        dead = _deadify(fn.body, {fn.ref: fn.return_ty})
+        sites = _group_call_paths(fn.body, frozenset((fn.ref,)))
         ctx.use("ℕ")
         ctx.use("zero")
         ctx.use("suc")
@@ -1611,13 +1622,7 @@ class _Renderer:
         # wrapper: `f p = f_rec (up m) p`
         ctx.fn_name = antt_name
         ctx.fuel_name = ""
-        lines.append(f"pub {antt_name} : {' → '.join(sig_tys[1:])}")
-        fuel_arg = Expr("tonat", Sort.NAT, children=(m,))
-        arg_exprs = (fuel_arg, *(Expr.var(p.name, p.ty) for p in fn.params))
-        lines.append(
-            f"{antt_name} {binders} = {worker_name} {self._app_args(arg_exprs)}".rstrip()
-        )
-        lines.append("")
+        lines.extend(self._wrapper(fn, antt_name, worker_name, param_names))
 
         # worker spec: clause-style recursive proof. `result` renders as
         # `f_rec <fuel> <params>` while `ctx.fuel_name` is set.
@@ -1646,11 +1651,11 @@ class _Renderer:
         lines.append(f"unfolding {' '.join(unfold_names)}")
         taken = set(param_names.values()) | {fuel_name} | set(ctx.antt_names.values()) | set(ctx.quals)
         zero_proof = self._worker_proof(
-            fn, dead, worker_spec_name, fuel_name, taken, f"{worker_spec_name}_base"
+            fn, dead, fuel_name, taken, f"{worker_spec_name}_base"
         )
         lines.append(f"{worker_spec_name} zero {binders} = {zero_proof}".rstrip())
         suc_proof = self._worker_proof(
-            fn, fn.body, worker_spec_name, fuel_name, taken, f"{worker_spec_name}_step"
+            fn, fn.body, fuel_name, taken, f"{worker_spec_name}_step"
         )
         lines.append(
             f"{worker_spec_name} (suc {fuel_name}) {binders} = {suc_proof}".rstrip()
@@ -1661,6 +1666,59 @@ class _Renderer:
         # the worker spec at the actual fuel `up m` — `f_rec` stays opaque.
         ctx.fn_name = antt_name
         ctx.fuel_name = ""
+        lines.extend(
+            self._pub_spec(fn, antt_name, spec_name, worker_spec_name, param_names)
+        )
+
+        # size obligations — after `f`/`f_spec` since instantiated measures
+        # and path conditions may mention self-calls, rendered via the
+        # public `f`.
+        for i, (site, path) in enumerate(sites):
+            lines.append(self._size_decl(fn, fn, size_names[i], site, path, param_names))
+        return "\n".join(lines)
+
+    def _wrapper(
+        self,
+        fn: Function,
+        antt_name: str,
+        worker_name: str,
+        param_names: dict[str, str],
+    ) -> list[str]:
+        """`pub f : T… → R` / `f p = f_rec (up m) p` — the public entry
+        that seeds the shared fuel with the measure's ℕ-part."""
+        ctx = self.ctx
+        assert ctx is not None
+        m = fn.decreases
+        assert m is not None
+        binders = " ".join(param_names[p.name] for p in fn.params)
+        sig = " → ".join(
+            [*(self._ty(p.ty) for p in fn.params), self._ty(fn.return_ty)]
+        )
+        fuel_arg = Expr("tonat", Sort.NAT, children=(m,))
+        arg_exprs = (fuel_arg, *(Expr.var(p.name, p.ty) for p in fn.params))
+        return [
+            f"pub {antt_name} : {sig}",
+            f"{antt_name} {binders} = {worker_name} {self._app_args(arg_exprs)}".rstrip(),
+            "",
+        ]
+
+    def _pub_spec(
+        self,
+        fn: Function,
+        antt_name: str,
+        spec_name: str,
+        worker_spec_name: str,
+        param_names: dict[str, str],
+    ) -> list[str]:
+        """`pub f_spec`: the caller-facing contract, discharged by
+        applying the member's worker spec at the actual fuel `up m` —
+        `f_rec` stays opaque."""
+        ctx = self.ctx
+        assert ctx is not None
+        m = fn.decreases
+        assert m is not None
+        binders = " ".join(param_names[p.name] for p in fn.params)
+        lines: list[str] = []
         telescope = [f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params]
         for r in fn.requires:
             telescope.append(f"({self.render(r)})")
@@ -1686,30 +1744,209 @@ class _Renderer:
                 f"first_of (omega {lst}, grind {lst})".rstrip()
             )
         lines.append("")
+        return lines
 
-        # size obligations — after `f`/`f_spec` since instantiated measures
-        # and path conditions may mention self-calls, rendered via the
-        # public `f`.
-        for i, (site, path) in enumerate(sites):
-            lines.append(self._size_decl(fn, size_names[i], site, path, param_names))
+    def render_mutual_group(
+        self,
+        fns: list[Function],
+        antt_names: dict[str, str],
+        spec_names: dict[str, str],
+        worker_names: dict[str, str],
+        worker_spec_names: dict[str, str],
+        size_names: dict[str, list[str]],
+        param_names: dict[str, dict[str, str]],
+        fuel_names: dict[str, str],
+    ) -> str:
+        """A mutual-recursion group (a call-graph SCC of size ≥ 2): one
+        shared-fuel encoding over AnTT `mutual` blocks.
+
+        AnTT termination-checks `mutual` clauses: a mutual call may only
+        pass a fuel variable bound by the clause's own `suc` pattern, so
+        every cross-call consumes exactly one unit of the caller's fuel
+        — the shared fuel `up m` bounds the call depth iff every member's
+        (scalar) measure strictly decreases at every group call site.
+        Lexicographic measures can't be encoded here — each member
+        carries its own int `decreases` (explicit or the first-`int`-param
+        default) and each site obligates the *callee's* measure below the
+        *caller's*:
+
+        ```antt
+        mutual
+          f_rec : ℕ → T_f → R_f          -- g's fuel is the same binder k
+          f_rec zero x = <body, group calls ↦ dead consts>
+          f_rec (suc k) x = <body, call g a ↦ g_rec k a>
+          g_rec : ℕ → T_g → R_g
+          …
+
+        mutual
+          unfolding f_rec g_rec …        -- one line, block-wide
+          f_rec_spec : (k : ℕ) → (x : T_f)… → up m_f ≤ₙ k → req_f → ens_f[f_rec k x/result]
+          f_rec_spec (suc k) x = first_of (…, g_rec_spec k a)   -- sibling IHs
+          g_rec_spec : …
+
+        f : T_f → R_f                    -- public wrappers + specs + size
+        f x = f_rec (up m_f) x           -- decls, per member, like the
+        pub f_spec …                     -- single-function encoding
+        f_size_i : … → m_g(args') < m_f
+        ```
+        """
+        ctx = self.ctx
+        assert ctx is not None
+        group = frozenset(fn.ref for fn in fns)
+        ret_tys = {fn.ref: fn.return_ty for fn in fns}
+        ctx.workers = {fn.ref: worker_names[fn.name] for fn in fns}
+        ctx.worker_specs = {fn.ref: worker_spec_names[fn.name] for fn in fns}
+        ctx.use("ℕ")
+        ctx.use("zero")
+        ctx.use("suc")
+        ctx.use("◌≤ₙ◌")
+
+        lines: list[str] = []
+        first = fns[0]
+        if first.loc:
+            cycle = " → ".join([*(fn.name for fn in fns), first.name])
+            lines.append(
+                f"-- {_module_file(first.module)}:{first.loc.line} "
+                f"mutual recursion: {cycle}"
+            )
+
+        # workers — one `mutual` block; each member's calls into the
+        # group pass the clause's own fuel binder to the callee's worker.
+        lines.append("mutual")
+        for fn in fns:
+            worker = worker_names[fn.name]
+            pn = param_names[fn.name]
+            ctx.fn_name = worker
+            ctx.param_names = pn
+            ctx.result_args = " ".join(pn.values())
+            ctx.fuel_name = ""
+            binders = " ".join(pn[p.name] for p in fn.params)
+            dead = _deadify(fn.body, ret_tys)
+            sig_tys = [
+                "ℕ",
+                *(self._ty(p.ty) for p in fn.params),
+                self._ty(fn.return_ty),
+            ]
+            lines.append(f"  {worker} : {' → '.join(sig_tys)}")
+            lines.append(
+                f"  {worker} zero {binders} = {self.render(dead)}".rstrip()
+            )
+            fuel = fuel_names[fn.name]
+            ctx.fuel_name = fuel
+            lines.append(
+                f"  {worker} (suc {fuel}) {binders} = {self.render(fn.body)}".rstrip()
+            )
+            lines.append("")
+
+        # worker specs — a second `mutual` block whose single `unfolding`
+        # line covers every member's needs (the block unfolds as a whole).
+        unfold_names: list[str] = [worker_names[fn.name] for fn in fns]
+        for fn in fns:
+            for h in fn.loops:
+                unfold_names.append(ctx.loop_names[h.id])
+            if any(
+                _expr_has_kind(t, "isnone")
+                for t in (fn.body, *fn.requires, *fn.ensures)
+            ):
+                unfold_names.append("Option-elim")
+                ctx.use("Option-elim")
+            unfold_names.extend(self._spec_unfolds(fn))
+        lines.append("mutual")
+        lines.append(f"  unfolding {' '.join(dict.fromkeys(unfold_names))}")
+        for fn in fns:
+            m = fn.decreases
+            assert m is not None and m.sort is Sort.INT
+            worker = worker_names[fn.name]
+            wspec = worker_spec_names[fn.name]
+            fuel = fuel_names[fn.name]
+            pn = param_names[fn.name]
+            ctx.fn_name = worker
+            ctx.param_names = pn
+            ctx.result_args = " ".join(pn.values())
+            ctx.fuel_name = fuel
+            binders = " ".join(pn[p.name] for p in fn.params)
+            fuel_prem = f"({self.render(Expr('tonat', Sort.NAT, children=(m,)))} ≤ₙ {fuel})"
+            spec_goal = " → ".join(
+                [
+                    fuel_prem,
+                    *(f"({self.render(r)})" for r in fn.requires),
+                    f"({self._ensures_goal(fn)})",
+                ]
+            )
+            telescope = [
+                f"({fuel} : ℕ)",
+                *(f"({pn[p.name]} : {self._ty(p.ty)})" for p in fn.params),
+            ]
+            lines.append(f"  {wspec} : {' → '.join(telescope)} → {spec_goal}")
+            taken = (
+                set(pn.values())
+                | {fuel}
+                | set(ctx.antt_names.values())
+                | set(ctx.quals)
+            )
+            taken |= set(ctx.workers.values()) | set(ctx.worker_specs.values())
+            dead = _deadify(fn.body, ret_tys)
+            zero_proof = self._worker_proof(
+                fn, dead, fuel, taken, f"{wspec}_base"
+            )
+            lines.append(
+                f"  {wspec} zero {binders} = {zero_proof}".rstrip()
+            )
+            suc_proof = self._worker_proof(
+                fn, fn.body, fuel, taken, f"{wspec}_step"
+            )
+            lines.append(
+                f"  {wspec} (suc {fuel}) {binders} = {suc_proof}".rstrip()
+            )
+            lines.append("")
+
+        # public wrappers + specs + per-site size decls, per member —
+        # after the mutual blocks since measures/path conditions may
+        # mention group calls, rendered via the public members.
+        ctx.fuel_name = ""
+        for fn in fns:
+            worker = worker_names[fn.name]
+            wspec = worker_spec_names[fn.name]
+            pn = param_names[fn.name]
+            ctx.fn_name = antt_names[fn.name]
+            ctx.param_names = pn
+            ctx.result_args = " ".join(pn.values())
+            lines.extend(self._wrapper(fn, antt_names[fn.name], worker, pn))
+            lines.extend(
+                self._pub_spec(
+                    fn, antt_names[fn.name], spec_names[fn.name], wspec, pn
+                )
+            )
+            sites = _group_call_paths(fn.body, group)
+            for i, (site, path) in enumerate(sites):
+                callee = ctx.module_fns[site.value]  # type: ignore[index]
+                lines.append(
+                    self._size_decl(fn, callee, size_names[fn.name][i], site, path, pn)
+                )
+        ctx.workers = {}
+        ctx.worker_specs = {}
         return "\n".join(lines)
 
     def _size_decl(
         self,
         fn: Function,
+        callee: Function,
         size_name: str,
         site: Expr,
         path: tuple[tuple[Expr, bool], ...],
         param_names: dict[str, str],
     ) -> str:
-        """One `f_size` decl: under `requires` and the `ite` path
-        conditions leading to `site`, the measure at the call arguments
-        is strictly below the measure at the parameters (`m' < m`)."""
+        """One `f_size` decl: under `fn`'s `requires` and the `ite` path
+        conditions leading to `site`, the *callee's* measure at the call
+        arguments is strictly below `fn`'s measure at its parameters
+        (`m' < m`). For a self-call `callee is fn`; in a mutual group it
+        is whichever member the site calls."""
         assert self.ctx is not None
         m = fn.decreases
-        assert m is not None
-        pmap = {p.name: a for p, a in zip(fn.params, site.children)}
-        m_inst = _subst_contract(m, pmap, site)
+        m_c = callee.decreases
+        assert m is not None and m_c is not None
+        pmap = {p.name: a for p, a in zip(callee.params, site.children)}
+        m_inst = _subst_contract(m_c, pmap, site)
         goal = Expr("cmp", Sort.PROP, value="<", children=(m_inst, m))
         props = [_bool_prop(c, pol) for c, pol in path]
 
@@ -1773,7 +2010,8 @@ class _Renderer:
         ctx.fn_name = name
         ctx.param_names = param_names
         ctx.result_args = " ".join(param_names.values())
-        ctx.self_ref = None
+        ctx.workers = {}
+        ctx.worker_specs = {}
         ctx.fuel_name = ""
         goal = _bool_prop(cond, True)
         props = [_bool_prop(c, pol) for c, pol in path]
@@ -1854,34 +2092,43 @@ class _Renderer:
         self,
         fn: Function,
         clause_body: Expr,
-        worker_spec_name: str,
         fuel_name: str,
         taken: set[str],
         hole: str,
     ) -> str:
         """Proof term for one `f_rec_spec` clause: one IH entry
-        `f_rec_spec <fuel> <args'>` per self-call site and one unapplied
+        `<member>_rec_spec <fuel> <args'>` per call site into the group
+        (self-sites of a single recursive fn — `worker_specs[fn.ref]` —
+        or every member's sites of a mutual group) and one unapplied
         `callee_spec <args'>` entry per other call site — both are
         implication-shaped hypotheses the goal's tactics fire under the
         in-goal requires/fuel premises (unlike `render_function`'s spec,
         a clause proof can't `let rq` — the function's requires aren't
         binders here). Loop-helper en-lets are unconditional equations and
-        stay lets. The `zero` clause's body is deadified — no self-sites."""
+        stay lets. The `zero` clause's body is deadified — no group sites."""
         assert self.ctx is not None
+        ctx = self.ctx
         m = fn.decreases
         assert m is not None
-        self.ctx.fuel_name = fuel_name
-        self_sites = [s for s, _ in _self_call_paths(clause_body, fn.ref)]
+        ctx.fuel_name = fuel_name
+        group = frozenset(ctx.workers)
+        sites = [s for s, _ in _group_call_paths(clause_body, group)]
         ihs = [
-            f"{worker_spec_name} {fuel_name} {self._app_args(s.children)}".rstrip()
-            for s in self_sites
+            (
+                f"{ctx.worker_specs[s.value]} {fuel_name} "  # type: ignore[index]
+                f"{self._app_args(s.children)}"
+            ).rstrip()
+            for s in sites
         ]
         measures = [m]
-        for s in self_sites:
-            pmap = {p.name: a for p, a in zip(fn.params, s.children)}
-            measures.append(_subst_contract(m, pmap, s))
+        for s in sites:
+            callee = ctx.module_fns[s.value]  # type: ignore[index]
+            m_c = callee.decreases
+            assert m_c is not None
+            pmap = {p.name: a for p, a in zip(callee.params, s.children)}
+            measures.append(_subst_contract(m_c, pmap, s))
         instantiated, loop_lets, loop_goal_exprs = self._collect_sites(
-            clause_body, fn.ref, taken
+            clause_body, group, taken
         )
         entries = [
             f"{self.ctx.qual(callee.module, self.ctx.spec_names[callee.ref])} "
@@ -2205,20 +2452,21 @@ class _Renderer:
         )
 
     def _collect_sites(
-        self, body: Expr, skip_value: CalleeRef | None, taken: set[str]
+        self, body: Expr, skip: "frozenset[CalleeRef] | None", taken: set[str]
     ) -> tuple[
         list[tuple[Function, Expr, list[Expr], list[Expr]]],
         list[str],
         list[Expr],
     ]:
         """Instantiate callee contracts at `call` sites (post-order) and
-        build `en` lets for `loopcall` sites. A site whose `value` is
-        `skip_value` — a self-call being re-encoded as an IH entry by the
-        recursion worker — is excluded. Returns (instantiated sites, loop
+        build `en` lets for `loopcall` sites. A site whose `value` is in
+        `skip` — the recursion group's calls, re-encoded as IH entries by
+        the fuel workers — is excluded. Returns (instantiated sites, loop
         en-let lines, loop goal exprs for the ruleset scan)."""
+        skip = skip or frozenset()
         instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
         for site in _call_sites(body):
-            if site.value == skip_value:
+            if site.value in skip:
                 continue
             callee = self.ctx.module_fns[site.value]  # type: ignore[union-attr]
             pmap = {p.name: a for p, a in zip(callee.params, site.children)}
@@ -2240,7 +2488,7 @@ class _Renderer:
         # Callees inside instantiated Ψs get their own rq/en lets too.
         def instantiate_calls_in(psi: Expr) -> None:
             for cs in _call_sites(psi):
-                if cs.value == skip_value:
+                if cs.value in skip:
                     continue
                 callee = self.ctx.module_fns[cs.value]  # type: ignore[union-attr]
                 cpmap = {p.name: a for p, a in zip(callee.params, cs.children)}
@@ -2443,13 +2691,16 @@ def _scalar_ty(sort: Sort) -> Ty:
     return ty
 
 
-def _deadify(e: Expr, self_ref: CalleeRef, ret_ty: Ty) -> Expr:
-    """Replace self-`call` nodes with dead constants — the body of the
-    `f_rec zero` clause, where no fuel remains for a nested call."""
-    if e.kind == "call" and e.value == self_ref:
-        return dead_expr(ret_ty)
+def _deadify(e: Expr, refs: dict[CalleeRef, Ty]) -> Expr:
+    """Replace `call` nodes into the recursion group with dead constants
+    — the body of an `f_rec zero` clause, where no fuel remains for a
+    nested call. `refs` maps the call refs to deadify (the self-ref of a
+    single recursive fn, or every member of a mutual group) to their
+    return types."""
+    if e.kind == "call" and e.value in refs:
+        return dead_expr(refs[e.value])
     if e.children:
-        children = tuple(_deadify(c, self_ref, ret_ty) for c in e.children)
+        children = tuple(_deadify(c, refs) for c in e.children)
         if e.kind == "proj" and children[0].kind == "tuple":
             # proj on the fresh dead literal — collapse like the frontend does
             return children[0].children[int(e.value)]
@@ -2457,12 +2708,14 @@ def _deadify(e: Expr, self_ref: CalleeRef, ret_ty: Ty) -> Expr:
     return e
 
 
-def _self_call_paths(
-    body: Expr, self_ref: CalleeRef
+def _group_call_paths(
+    body: Expr, refs: frozenset[CalleeRef]
 ) -> list[tuple[Expr, tuple[tuple[Expr, bool], ...]]]:
-    """Self-`call` nodes in post-order, each with the `ite` path
-    conditions enclosing it — `(Bool test, taken polarity)` pairs. A call
-    inside a test sits at the enclosing path level."""
+    """`call` nodes into `refs` — the recursion group's call sites:
+    self-calls of one `decreases` fn, or all member calls of a mutual
+    group — in post-order, each with the `ite` path conditions enclosing
+    it (`(Bool test, taken polarity)` pairs). A call inside a test sits
+    at the enclosing path level."""
     out: list[tuple[Expr, tuple[tuple[Expr, bool], ...]]] = []
 
     def walk(e: Expr, path: tuple[tuple[Expr, bool], ...]) -> None:
@@ -2474,7 +2727,7 @@ def _self_call_paths(
             return
         for ch in e.children:
             walk(ch, path)
-        if e.kind == "call" and e.value == self_ref:
+        if e.kind == "call" and e.value in refs:
             out.append((e, path))
 
     walk(body, ())
@@ -2630,7 +2883,7 @@ def _right_tuple(terms: list[str]) -> str:
 
 def _loop_sites_with_paths(body: Expr) -> list[tuple[Expr, tuple[tuple[Expr, bool], ...]]]:
     """`loopcall` nodes in post-order, each with its `ite` path —
-    `(cond, polarity)` pairs like `_self_call_paths`. A `while` site
+    `(cond, polarity)` pairs like `_group_call_paths`. A `while` site
     under a branch only produces its facts under that polarity."""
     out: list[tuple[Expr, tuple[tuple[Expr, bool], ...]]] = []
     seen: set[Expr] = set()
@@ -2759,26 +3012,42 @@ def _fresh(base: str, taken: set[str]) -> str:
     return name
 
 
-def _topo_sort(fns: list[Function]) -> list[Function]:
-    """Order functions so every callee precedes its callers — AnTT names
-    see only what stands above them. Call cycles were already rejected.
-    Foreign-module callees live in their own `pub mod` — not ordered here."""
-    by_name = {f.ref: f for f in fns}
-    done: set[CalleeRef] = set()
-    out: list[Function] = []
-
-    def emit(f: Function) -> None:
-        if f.ref in done:
-            return
-        done.add(f.ref)
-        for callee in f.calls:
-            g = by_name.get(callee)
-            if g is not None:
-                emit(g)
-        out.append(f)
-
+def _topo_units(fns: list[Function]) -> list[list[Function]]:
+    """Order emission units so every callee's unit precedes its callers'
+    — AnTT names see only what stands above them. A unit is one function
+    or one mutual-recursion group (a call-graph SCC: its members emit
+    together as `mutual` blocks, in source order). Cross-group call
+    cycles can't exist — the members' callers/callees edge whole units.
+    Foreign-module callees live in their own `pub mod` — not ordered
+    here."""
+    by_ref = {f.ref: f for f in fns}
+    ref_to_unit: dict[CalleeRef, int] = {}
+    units: list[list[Function]] = []
     for f in fns:
-        emit(f)
+        if f.ref in ref_to_unit:
+            continue
+        idx = len(units)
+        members = [by_ref[r] for r in f.group] if f.group else [f]
+        units.append(members)
+        for g in members:
+            ref_to_unit[g.ref] = idx
+
+    done: set[int] = set()
+    out: list[list[Function]] = []
+
+    def emit(u: int) -> None:
+        if u in done:
+            return
+        done.add(u)
+        for f in units[u]:
+            for callee in f.calls:
+                v = ref_to_unit.get(callee)
+                if v is not None:
+                    emit(v)
+        out.append(units[u])
+
+    for i in range(len(units)):
+        emit(i)
     return out
 
 
@@ -3026,7 +3295,8 @@ def render_project(
         spec_decls = _topo_spec_decls(
             [d for d in mod_decls if isinstance(d, SpecDecl)]
         )
-        fns = _topo_sort([d for d in mod_decls if isinstance(d, Function)])
+        units = _topo_units([d for d in mod_decls if isinstance(d, Function)])
+        fns = [f for u in units for f in u]
         used_names: set[str] = set(quals)
         spec_abbrev_names = {
             d.name: sanitize(d.name, used_names) for d in spec_decls
@@ -3057,14 +3327,15 @@ def render_project(
         # E9 scaffolding decls per shadow: (fold-char name, property name)
         shadow_aux_names: dict[tuple[str, int], tuple[str, str]] = {}
         # recursion encoding: worker `f_rec`, its spec, and one `f_size_i`
-        # decl per self-call site
+        # decl per group call site (self-call sites for a lone recursive
+        # fn; all member calls for a mutual group)
         rec_names: dict[str, tuple[str, str, list[str]]] = {}
         for fn in fns:
-            if not fn.recursive:
+            if not fn.fueled:
                 continue
             worker = sanitize(f"{antt_names[fn.name]}_rec", used_names)
             worker_spec = sanitize(f"{worker}_spec", used_names)
-            n_sites = len(_self_call_paths(fn.body, fn.ref))
+            n_sites = len(_group_call_paths(fn.body, frozenset(fn.group or (fn.ref,))))
             sizes = [
                 sanitize(f"{antt_names[fn.name]}_size_{i + 1}", used_names)
                 for i in range(n_sites)
@@ -3135,6 +3406,7 @@ def render_project(
             "quals": quals,
             "spec_decls": spec_decls,
             "fns": fns,
+            "units": units,
             "spec_abbrev_names": spec_abbrev_names,
             "lemma_proof_names": lemma_proof_names,
             "antt_names": antt_names,
@@ -3159,6 +3431,7 @@ def render_project(
         quals = t["quals"]  # type: ignore[assignment]
         spec_decls = t["spec_decls"]  # type: ignore[assignment]
         fns = t["fns"]  # type: ignore[assignment]
+        units = t["units"]  # type: ignore[assignment]
         spec_abbrev_names = t["spec_abbrev_names"]  # type: ignore[assignment]
         lemma_proof_names = t["lemma_proof_names"]  # type: ignore[assignment]
         antt_names = t["antt_names"]  # type: ignore[assignment]
@@ -3233,92 +3506,132 @@ def render_project(
                     renderer.ctx.lemmas.append(
                         (lemma_proof_names[d.name], None)
                     )
-        for fn in fns:
-            antt_fn = antt_names[fn.name]
-            for h in fn.loops:
-                # helper + spec must precede the function that calls them
-                h_used = {loop_names[h.id], loop_spec_names[h.id], *quals}
-                if isinstance(h, WhileLoopHelper):
-                    pres, dec = while_aux_names[h.id]
-                    h_used |= {pres, dec}
-                    h_params = {
-                        n: sanitize(n, h_used)
-                        for n, _ in (*h.caps, *h.accs)
-                    }
-                    fuel = sanitize(
-                        "k", {*h_params.values(), *h_used}
-                    )
-                    chunks.append(
-                        renderer.render_while_helper(
-                            h, loop_names[h.id], loop_spec_names[h.id],
-                            pres, dec, h_params, fuel,
+        for unit in units:
+            for fn in unit:
+                antt_fn = antt_names[fn.name]
+                for h in fn.loops:
+                    # helper + spec must precede the function that calls them
+                    h_used = {loop_names[h.id], loop_spec_names[h.id], *quals}
+                    if isinstance(h, WhileLoopHelper):
+                        pres, dec = while_aux_names[h.id]
+                        h_used |= {pres, dec}
+                        h_params = {
+                            n: sanitize(n, h_used)
+                            for n, _ in (*h.caps, *h.accs)
+                        }
+                        fuel = sanitize(
+                            "k", {*h_params.values(), *h_used}
                         )
-                    )
-                    continue
-                if isinstance(h, ListLoopHelper):
-                    h_shadows = {
-                        j: shadow_names[(h.id, j)]
-                        for j in range(len(h.accs))
-                        if h.shadows[j] is not None
-                    }
-                    h_shadow_aux = {
-                        j: shadow_aux_names[(h.id, j)] for j in h_shadows
-                    }
-                    h_used |= set(h_shadows.values())
-                    for pair in h_shadow_aux.values():
-                        h_used |= set(pair)
-                    elem_base = h.x_name if h.x_name.isidentifier() else "x"
-                    h_params = {
-                        LOOP_ELEM: sanitize(elem_base, h_used),
-                        LOOP_REST: sanitize("rest", h_used),
-                        LOOP_SRC: sanitize("xs", h_used),
-                    }
+                        chunks.append(
+                            renderer.render_while_helper(
+                                h, loop_names[h.id], loop_spec_names[h.id],
+                                pres, dec, h_params, fuel,
+                            )
+                        )
+                        continue
+                    if isinstance(h, ListLoopHelper):
+                        h_shadows = {
+                            j: shadow_names[(h.id, j)]
+                            for j in range(len(h.accs))
+                            if h.shadows[j] is not None
+                        }
+                        h_shadow_aux = {
+                            j: shadow_aux_names[(h.id, j)] for j in h_shadows
+                        }
+                        h_used |= set(h_shadows.values())
+                        for pair in h_shadow_aux.values():
+                            h_used |= set(pair)
+                        elem_base = h.x_name if h.x_name.isidentifier() else "x"
+                        h_params = {
+                            LOOP_ELEM: sanitize(elem_base, h_used),
+                            LOOP_REST: sanitize("rest", h_used),
+                            LOOP_SRC: sanitize("xs", h_used),
+                        }
+                        for c, _ in h.caps:
+                            h_params[LOOP_CAP + c] = sanitize(c, h_used)
+                        for a in h.accs:
+                            h_params[LOOP_ACC + a] = sanitize(a, h_used)
+                        chunks.append(
+                            renderer.render_list_loop_helper(
+                                h, loop_names[h.id], loop_spec_names[h.id],
+                                h_shadows, h_shadow_aux, h_params,
+                            )
+                        )
+                        continue
+                    h_params = {LOOP_FUEL: sanitize("f", h_used)}
                     for c, _ in h.caps:
                         h_params[LOOP_CAP + c] = sanitize(c, h_used)
                     for a in h.accs:
                         h_params[LOOP_ACC + a] = sanitize(a, h_used)
                     chunks.append(
-                        renderer.render_list_loop_helper(
-                            h, loop_names[h.id], loop_spec_names[h.id],
-                            h_shadows, h_shadow_aux, h_params,
+                        renderer.render_loop_helper(
+                            h, loop_names[h.id], loop_spec_names[h.id], h_params
                         )
                     )
-                    continue
-                h_params = {LOOP_FUEL: sanitize("f", h_used)}
-                for c, _ in h.caps:
-                    h_params[LOOP_CAP + c] = sanitize(c, h_used)
-                for a in h.accs:
-                    h_params[LOOP_ACC + a] = sanitize(a, h_used)
-                chunks.append(
-                    renderer.render_loop_helper(
-                        h, loop_names[h.id], loop_spec_names[h.id], h_params
+
+            if len(unit) == 1:
+                fn = unit[0]
+                antt_fn = antt_names[fn.name]
+                fn_used = {antt_fn, *quals}
+                if fn.name in rec_names:
+                    w, ws, sz = rec_names[fn.name]
+                    fn_used |= {w, ws, *sz}
+                param_names = {p.name: sanitize(p.name, fn_used) for p in fn.params}
+                if fn.recursive:
+                    worker, worker_spec, sizes = rec_names[fn.name]
+                    fuel = sanitize(
+                        "k", {*param_names.values(), antt_fn, worker, worker_spec, *sizes}
                     )
-                )
-            fn_used = {antt_fn, *quals}
-            param_names = {p.name: sanitize(p.name, fn_used) for p in fn.params}
-            if fn.recursive:
-                worker, worker_spec, sizes = rec_names[fn.name]
-                fuel = sanitize(
-                    "k", {*param_names.values(), antt_fn, worker, worker_spec, *sizes}
-                )
-                chunks.append(
-                    renderer.render_rec_function(
-                        fn, antt_fn, spec_names[fn.name], worker, worker_spec,
-                        sizes, param_names, fuel,
+                    chunks.append(
+                        renderer.render_rec_function(
+                            fn, antt_fn, spec_names[fn.name], worker, worker_spec,
+                            sizes, param_names, fuel,
+                        )
                     )
-                )
+                else:
+                    chunks.append(
+                        renderer.render_function(
+                            fn, antt_fn, spec_names[fn.name], param_names
+                        )
+                    )
+                for i, (cond, path) in enumerate(fn.asserts):
+                    chunks.append(
+                        renderer._assert_decl(
+                            fn, assert_names[fn.name][i], cond, path, param_names
+                        )
+                    )
             else:
+                # mutual group: all members' names reserved before
+                # binders are chosen so params can't shadow them in
+                # the shared `mutual` blocks
+                group_decls: set[str] = set()
+                for fn in unit:
+                    w, ws, sz = rec_names[fn.name]
+                    group_decls |= {antt_names[fn.name], spec_names[fn.name], w, ws, *sz}
+                g_params: dict[str, dict[str, str]] = {}
+                fuel_names: dict[str, str] = {}
+                for fn in unit:
+                    fn_used = {antt_names[fn.name], *quals, *group_decls}
+                    g_params[fn.name] = {p.name: sanitize(p.name, fn_used) for p in fn.params}
+                    fuel_names[fn.name] = sanitize(
+                        "k", {*g_params[fn.name].values(), *group_decls}
+                    )
+                worker_names = {fn.name: rec_names[fn.name][0] for fn in unit}
+                worker_spec_names = {fn.name: rec_names[fn.name][1] for fn in unit}
+                size_names = {fn.name: rec_names[fn.name][2] for fn in unit}
                 chunks.append(
-                    renderer.render_function(
-                        fn, antt_fn, spec_names[fn.name], param_names
+                    renderer.render_mutual_group(
+                        unit, antt_names, spec_names, worker_names,
+                        worker_spec_names, size_names, g_params, fuel_names,
                     )
                 )
-            for i, (cond, path) in enumerate(fn.asserts):
-                chunks.append(
-                    renderer._assert_decl(
-                        fn, assert_names[fn.name][i], cond, path, param_names
-                    )
-                )
+                for fn in unit:
+                    for i, (cond, path) in enumerate(fn.asserts):
+                        chunks.append(
+                            renderer._assert_decl(
+                                fn, assert_names[fn.name][i], cond, path, g_params[fn.name]
+                            )
+                        )
         imports = renderer.ctx.imports
         if any(
             k == solver_mod_qual or k.startswith("solver.") for k in imports

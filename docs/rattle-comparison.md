@@ -75,8 +75,10 @@ let-bound facts in scope for the tactics, so the final
 `×`-shaped ensures is usable conjunct-by-conjunct without projections.
 Callees are emitted before callers (topological order — AnTT names see
 only what stands above them); self-recursion verifies via `decreases=`
-(§4), mutual recursion stays rejected, as do cross-module/uncontracted
-calls and calls in contract expressions.
+(§4) and call cycles of length ≥ 2 become mutual groups sharing one
+fuel binder inside AnTT `mutual` blocks (same scalar-measure regime;
+cross-module/uncontracted calls and calls in contract expressions stay
+rejected).
 
 ## 3. Loops — ✅ `for` + `while` landed (`while` needs user invariants)
 
@@ -196,9 +198,15 @@ takes fuel `k` — `f_rec zero` runs the body with self-calls deadified,
 so IHs stay valid implications under dead base-clause calls; `fact`,
 `fib` (two IHs, `one_part` args) and `gcd` (`decreases=b`,
 `a % b` measure via `mod-lt-abs`/`mod_nonneg`) all verify. Mutual
-recursion and self-calls inside `for` bodies stay rejected;
-`ackermann`-style nested self-calls fail `f_size` — the manual
-channel (§5) is the fallback.
+recursion lands through the same encoding: a call-graph SCC of size
+≥ 2 emits its members' workers and specs inside AnTT `mutual` blocks
+(one shared fuel binder per clause — AnTT termination-checks mutual
+calls, so every cross-call consumes one fuel unit and each site
+obligates the *callee's* scalar measure below the caller's;
+tuple/lexicographic measures can't be encoded). Self-calls and
+group calls inside `for` bodies stay rejected, as do `tactics=` on
+members and cross-module cycles; `ackermann`-style nested self-calls
+fail `f_size` — the manual channel (§5) is the fallback.
 
 ## 5. Manual proofs — ✅ landed (in-place hole editing)
 

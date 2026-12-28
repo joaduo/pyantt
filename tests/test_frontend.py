@@ -844,19 +844,190 @@ def fact(n: int) -> int:
     assert "(n - 𝟙) < n" in antt
 
 
-def test_mutual_recursion_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="mutual recursion"):
+def test_mutual_recursion_group_tagged(tmp_path):
+    """A call cycle of length ≥ 2 becomes a mutual group; members get
+    the auto-default first-`int`-param measure."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= 0)
+def f(x: int) -> int:
+    if x == 0:
+        return 0
+    return g(x - 1) + 1
+
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= 0)
+def g(x: int) -> int:
+    if x == 0:
+        return 0
+    return f(x - 1) + 1
+"""))
+    f, g = fns
+    assert f.in_group and g.in_group
+    assert f.group == g.group == (f.ref, g.ref)
+    assert not f.recursive and not g.recursive  # no self-calls
+    assert f.fueled and g.fueled
+    assert f.decreases is not None and g.decreases is not None
+    assert f.decreases.kind == "var" and f.decreases.value == "x"
+
+
+def test_mutual_recursion_three_cycle(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, decreases=pa.var.n)
+def a(n: int) -> int:
+    return b(n - 1)
+
+@pa.contract(ensures=True, decreases=pa.var.n)
+def b(n: int) -> int:
+    return c(n)
+
+@pa.contract(ensures=True, decreases=pa.var.n)
+def c(n: int) -> int:
+    return a(n)
+"""))
+    a, b, c = fns
+    for fn in fns:
+        assert fn.in_group
+        assert fn.group == (a.ref, b.ref, c.ref)
+
+
+def test_mutual_member_needs_measure(tmp_path):
+    with pytest.raises(PyanttError, match="mutually recursive"):
         parse_file(write(tmp_path, """
 import pyantt as pa
 
 @pa.contract(ensures=True)
-def f(x: int) -> int:
-    return g(x)
+def f(b: bool) -> int:
+    return g(b)
 
 @pa.contract(ensures=True)
-def g(x: int) -> int:
-    return f(x)
+def g(b: bool) -> int:
+    return f(b)
 """))
+
+
+def test_mutual_recursion_for_delta_rejected(tmp_path):
+    """A call back into the group inside a member's `for` delta — the
+    loop helper is emitted before the group's workers."""
+    with pytest.raises(PyanttError, match="recursive calls inside `for`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += g(0)
+    return s
+
+@pa.contract(ensures=True)
+def g(n: int) -> int:
+    return f(n - 1)
+"""))
+
+
+def test_mutual_recursion_tactics_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="not supported on mutually"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, tactics="omega (linear)")
+def f(n: int) -> int:
+    return g(n - 1)
+
+@pa.contract(ensures=True)
+def g(n: int) -> int:
+    return f(n - 1)
+"""))
+
+
+def test_mutual_render_smoke(tmp_path):
+    """Mutual functions emit `mutual` worker/spec blocks sharing one
+    fuel binder per clause."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def countdown(n: int) -> int:
+    if n == 0:
+        return 0
+    return bounce(n - 1) + 1
+
+@pa.contract(requires=pa.var.n >= 0, ensures=pa.var.result >= 0)
+def bounce(n: int) -> int:
+    if n == 0:
+        return 0
+    return countdown(n - 1) + 1
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "mutual\n" in antt
+    assert "  countdown_rec : ℕ → ℤ → ℤ" in antt
+    assert "  bounce_rec : ℕ → ℤ → ℤ" in antt
+    assert "countdown_rec (suc k) n = cond (eqb (n) (𝟘)) (𝟘) ((bounce_rec k (n - 𝟙) + 𝟙))" in antt
+    assert "unfolding countdown_rec bounce_rec" in antt
+    assert "bounce_rec_spec k (n - 𝟙)" in antt
+    assert "countdown_rec_spec k (n - 𝟙)" in antt
+    assert "pub countdown : ℤ → ℤ" in antt
+    assert "countdown n = countdown_rec (up (n)) n" in antt
+    assert "countdown_size_1" in antt and "bounce_size_1" in antt
+    assert "(n - 𝟙) < n" in antt
+
+
+def test_mutual_member_self_recursion(tmp_path):
+    """A group member may also call itself — self- and cross-calls share
+    the clause's fuel binder."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, decreases=pa.var.n)
+def f(n: int) -> int:
+    if n <= 0:
+        return 0
+    return f(n - 1) + g(n - 1)
+
+@pa.contract(ensures=True, decreases=pa.var.n)
+def g(n: int) -> int:
+    return f(n - 1)
+"""))
+    f, g = fns
+    assert f.recursive and f.in_group
+    assert not g.recursive and g.in_group
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_rec k (n - 𝟙)" in antt
+    assert "g_rec k (n - 𝟙)" in antt
+    # one size decl per group call site: f has two (self + g), g has one
+    assert "f_size_1" in antt and "f_size_2" in antt and "g_size_1" in antt
+
+
+def test_mutual_caller_uses_public_spec(tmp_path):
+    """A function outside the group calls members through their public
+    wrappers/specs and emits after the group's `mutual` blocks."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0)
+def f(n: int) -> int:
+    if n <= 0:
+        return 0
+    return g(n - 1) + 1
+
+@pa.contract(ensures=pa.var.result >= 0)
+def g(n: int) -> int:
+    if n <= 0:
+        return 0
+    return f(n - 1) + 1
+
+@pa.contract(ensures=pa.var.result >= 0)
+def h() -> int:
+    return f(3)
+"""))
+    f, g, h = fns
+    assert f.in_group and g.in_group and not h.in_group
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert antt.index("mutual") < antt.index("pub h")
+    assert "h_spec" in antt
 
 
 def test_call_arity_mismatch_rejected(tmp_path):

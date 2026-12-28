@@ -457,9 +457,36 @@ decl. The worker's spec is proved by clauses mirroring `f_rec`; each
 call site's induction hypothesis carries an `up m' ≤ₙ k` premise, and
 requires live *inside* the goal so IHs are usable as implications.
 
+#### Mutual recursion
+
+A call cycle of length ≥ 2 (`f → g → f`, or longer) is a
+**mutual-recursion group**: the frontend detects it as a
+strongly-connected component of the call graph, and the backend emits
+the members' workers and worker specs inside AnTT `mutual` blocks.
+Every group member needs a measure — `decreases=` or the first-`int`-param
+default, independently per member — because AnTT termination-checks
+`mutual` clauses: a mutual call may only pass the fuel variable bound
+by the clause's own `suc` pattern, so each call consumes exactly one
+unit of the *caller's* fuel. Each call site inside the group therefore
+gets a size obligation "the **callee's** measure at the call arguments
+is strictly below the **caller's** measure" — the same `f_size` shape,
+generalized across the group. Functions outside the group call the
+members through their ordinary public specs.
+
 Caveats:
 
-- **Mutual recursion stays rejected** (`f → g → f` reports the cycle).
+- **Scalar measures only.** `decreases=(n, m)` — a tuple/lexicographic
+  measure — is rejected: no shared-fuel bound exists (chains keeping one
+  component fixed can be unbounded, and AnTT rejects non-pattern fuel
+  arguments). Write one `int` measure per member such that every
+  cross-call strictly decreases it (e.g. a common `n + m` — see
+  `examples/mutual_recursion.py`).
+- Only same-module groups; a cross-module cycle reports an error (in
+  practice the circular-import check fires first).
+- `tactics=` is not supported on group members (generated IHs must stay
+  in the tactic list — same reason as self-recursion).
+- Calls back into the group inside a member's `for` loop body are
+  rejected (the loop helper is emitted before the group's workers).
 - Self-calls inside `for` loop bodies are rejected (the loop helper is
   emitted before the function exists).
 - The measure only needs to *decrease* at each site — the arguments
@@ -473,8 +500,10 @@ Caveats:
 
 Unannotated `while` loops (they need `invariants=`/`measure=` — see
 above), `break`/`continue`/`return`/`else`/nesting/`assert`/contract
-calls inside a `while` body, mutual recursion (a call cycle of length
-≥ 2 — self-recursion verifies via `decreases=`), calls to anything but a
+calls inside a `while` body, `decreases=` tuples (lexicographic
+measures — mutual recursion uses one scalar measure per member), mutual
+recursion across modules, `tactics=` on mutually recursive functions,
+calls to anything but a
 contract function or `@pa.spec`/`@pa.lemma` name in the checked package
 — builtins other than `len`/`abs`/`min`/`max`, uncontracted `def`s,
 `obj.m()`, module objects, names imported from outside the checked
@@ -517,7 +546,7 @@ native code. The contrast is instructive.
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
 | First-class types | `int` (`ℤ`), `bool`, `float`, `tuple[…]` (`×`), `Optional` (`Option`), `list[T]` (`List`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
-| Control flow | `if`/`elif`/`else` + `for i in range(…)` + `for x in xs` (list spine) + `while` (user invariant + measure) + calls between contracted functions + self-recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
+| Control flow | `if`/`elif`/`else` + `for i in range(…)` + `for x in xs` (list spine) + `while` (user invariant + measure) + calls between contracted functions + self-/mutual recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
 | Termination | `for` fuel is `up (b - a)`; `while`/recursion fuel is `up <measure>` + decrease obligations (`f_size` per call site, `<f>_<label>_dec` per `while`) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
 | Contracts | Multiple `requires`/`ensures` clauses | Multiple named `ensures` clauses, ghost specs, `specs/` libraries |
 | Proofs | `first_of (omega, grind)`, else hand-edited `?` holes via `check --project` | Interactive: `bazel run *.dev` lists open goals; users write AnTT lemmas in `proofs/` |

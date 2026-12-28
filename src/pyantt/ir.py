@@ -577,6 +577,11 @@ class Function:
     # generated `for`/`while` loop helpers
     loops: tuple["LoopHelper | ListLoopHelper | WhileLoopHelper", ...] = ()
     decreases: Expr | None = None  # INT-sorted measure over params (`decreases=`)
+    # Mutual recursion: the member refs of this function's call-graph SCC
+    # (source order, len ≥ 2); empty for non-mutual functions. Members
+    # share a `mutual` block of fuel workers — a call to another member
+    # consumes the caller's fuel like a self-call does.
+    group: tuple[CalleeRef, ...] = ()
     # `assert` proof obligations: (BOOL-sorted cond, ite path conditions
     # `(test, polarity)` enclosing the statement); discharged by generated
     # `f_assert_i` decls — asserts carry no runtime value.
@@ -595,6 +600,17 @@ class Function:
     def recursive(self) -> bool:
         """Whether `body` calls the function itself (needs `decreases`)."""
         return CalleeRef(self.module, self.name) in self.calls
+
+    @property
+    def in_group(self) -> bool:
+        """Whether the function is in a mutual-recursion group (SCC ≥ 2)."""
+        return len(self.group) >= 2
+
+    @property
+    def fueled(self) -> bool:
+        """Whether the function lowers to a fuel worker — a self-call
+        (`decreases` measure) or membership of a mutual group."""
+        return self.recursive or self.in_group
 
     @property
     def ref(self) -> CalleeRef:
