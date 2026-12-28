@@ -378,7 +378,7 @@ covered. `nonlocal`/`global` stay rejected.
 | `assert cond` | `requires`-style internal check | Reject, or lower to a generated spec obligation |
 | `raise` / exceptions | `Result`, panics (`#[never_panics]`) | Map `-> T` + `raise` paths to partiality; `ensures` already means "if it returns" |
 | `&`, `|`, `^`, `<<`, `>>` on ints | `bit_and`, `x * 2^k`, `native.Bits` | Two's-complement on unbounded `ℤ` is messy for negatives — restrict to `requires` nonneg or reject |
-| `str`, f-strings | `&str` → byte `List` | Skip; strings are a list problem plus encoding |
+| `str`, f-strings | `&str` → byte `List` | Landed (E12): `str`/`bytes` → `List ℤ` code points; f-strings still out |
 | `min`/`max`/`abs` builtins | `native.Int` has `max`/`min`/`abs` | **Cheap win**: map builtins to library names |
 | `range`, `len` | — | `range` only inside the §3 bounded-`for` translation |
 | `print`/IO | `#[unconfined]`, IO contracts | Out of scope — verification-only tool |

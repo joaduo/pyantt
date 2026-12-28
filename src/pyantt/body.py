@@ -46,13 +46,19 @@ from .contracts import (
     annotation_ty,
     field_access,
     float_arith,
+    fraction_literal,
     is_none_literal,
     num_builtin,
     power_expr,
     promote_pair,
+    rat_arith,
+    rat_of,
+    rat_power_expr,
     record_literal,
     translate_contract,
     tuple_index,
+    _fraction_attr,
+    _fraction_name,
     _translate,
 )
 from .errors import Loc, PyanttError
@@ -345,7 +351,22 @@ class BodyCompiler:
             new_env[name] = combined
             self.possibly_unbound.discard(name)
             return new_env
-        if current.sort is Sort.FLOAT or rhs.sort is Sort.FLOAT:
+        if current.sort is Sort.RAT or rhs.sort is Sort.RAT:
+            if current.sort is Sort.FLOAT or rhs.sort is Sort.FLOAT:
+                raise PyanttError(
+                    "cannot mix float and Fraction — Python's float "
+                    "result has no faithful model here",
+                    Loc.from_node(stmt),
+                )
+            if op in ("//", "%"):
+                raise PyanttError(
+                    f"`{op}=` is not supported on Fraction", Loc.from_node(stmt)
+                )
+            if op == "**":
+                combined = rat_power_expr(current, rhs, Loc.from_node(stmt))
+            else:
+                combined = rat_arith(op, current, rhs, Loc.from_node(stmt))
+        elif current.sort is Sort.FLOAT or rhs.sort is Sort.FLOAT:
             if op in ("**", "//", "%"):
                 raise PyanttError(f"`{op}` is not supported on floats", Loc.from_node(stmt))
             combined = float_arith(op, current, rhs, Loc.from_node(stmt))
@@ -386,6 +407,13 @@ class BodyCompiler:
                     f"variable `{name}` may be unbound on some path", loc
                 )
             raise PyanttError(f"`append` on undefined name `{name}`", loc)
+        if cur.ty is not None and cur.ty.kind in ("str", "bytes"):
+            raise PyanttError(
+                f"`{name}.append(…)` — `{cur.ty.value}` has no `append` "
+                f"method (use `{name} += <other {cur.ty.value}>` to "
+                "concatenate)",
+                loc,
+            )
         if cur.sort is not Sort.LIST:
             raise PyanttError(
                 f"`{name}.append(…)` needs a list target — `{name}` is "
@@ -798,8 +826,20 @@ class BodyCompiler:
                 )
             if isinstance(node.value, (bool, int, float)):
                 return Expr.const(node.value, loc=loc)
+            if isinstance(node.value, str):
+                # a `str` literal is a `List ℤ` of code points
+                return Expr.list(
+                    tuple(Expr.const(ord(c), loc=loc) for c in node.value),
+                    ty=Ty.STR, loc=loc,
+                )
+            if isinstance(node.value, bytes):
+                return Expr.list(
+                    tuple(Expr.const(b, loc=loc) for b in node.value),
+                    ty=Ty.BYTES, loc=loc,
+                )
             raise PyanttError(
-                f"unsupported constant {node.value!r} (only int, float, bool and None literals)", loc
+                f"unsupported constant {node.value!r} (only int, float, "
+                "bool, str, bytes and None literals)", loc
             )
 
         if isinstance(node, ast.Name):
@@ -839,10 +879,11 @@ class BodyCompiler:
 
         if isinstance(node, ast.Subscript):
             inner = self._value(node.value, env)
-            if inner.ty is not None and inner.ty.kind == "list":
+            if inner.ty is not None and inner.ty.listish:
                 raise PyanttError(
-                    "indexing a list is a proposition in PyAnTT — `xs[i]` "
-                    "exists only in contracts; use `for x in xs` to iterate",
+                    "indexing a list/str/bytes value is a proposition in "
+                    "PyAnTT — `xs[i]` exists only in contracts; use "
+                    "`for x in xs` to iterate",
                     Loc.from_node(node.value),
                 )
             if inner.ty is None or inner.ty.kind != "tuple":
@@ -878,6 +919,22 @@ class BodyCompiler:
                         )
                     ty = left.ty if left.ty is not None and left.ty.args else right.ty
                     return Expr("append", Sort.LIST, children=(left, right), loc=loc, ty=ty)
+                if left.sort is Sort.RAT or right.sort is Sort.RAT:
+                    if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
+                        raise PyanttError(
+                            "cannot mix float and Fraction — Python's "
+                            "float result has no faithful model here "
+                            "(both are exact rationals; convert explicitly)",
+                            loc,
+                        )
+                    if op_type in (ast.FloorDiv, ast.Mod):
+                        raise PyanttError(
+                            f"`{op_type.__name__}` is not supported on Fraction",
+                            loc,
+                        )
+                    if op_type is ast.Pow:
+                        return rat_power_expr(left, right, loc)
+                    return rat_arith(FLOAT_ARITH_OPS[op_type], left, right, loc)
                 if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
                     if op_type is ast.Pow:
                         raise PyanttError(
@@ -891,7 +948,7 @@ class BodyCompiler:
                 op = INT_BINOPS.get(op_type)
                 if op is None:
                     raise PyanttError(
-                        "`/` requires float operands (true division is not defined on int)", loc
+                        "`/` requires float or Fraction operands (true division is not defined on int)", loc
                     )
                 for e in (left, right):
                     if e.sort is not Sort.INT:
@@ -943,8 +1000,10 @@ class BodyCompiler:
                     if operand.kind == "const":
                         return Expr.const(-float(operand.value), loc=loc)
                     return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc, ty=operand.ty)
+                if operand.sort is Sort.RAT:
+                    return Expr("neg", Sort.RAT, children=(operand,), loc=loc, ty=operand.ty)
                 if operand.sort is not Sort.INT:
-                    raise PyanttError("unary minus requires an int or float", loc)
+                    raise PyanttError("unary minus requires an int, float or Fraction", loc)
                 if operand.kind == "const":
                     return Expr.const(-int(operand.value), loc=loc)
                 return Expr("neg", Sort.INT, children=(operand,), loc=loc, ty=operand.ty)
@@ -1085,6 +1144,13 @@ class BodyCompiler:
         loc = Loc.from_node(node)
         func = node.func
         if isinstance(func, ast.Attribute):
+            # `fractions.Fraction(...)` — the constructor of a type the
+            # annotations table recognizes.
+            if _fraction_attr(func, self.imports):
+                return fraction_literal(
+                    ast.unparse(func), node,
+                    lambda a: self._value(a, env), loc,
+                )
             if self.pkg is not None:
                 mod = self.pkg.index.module_expr(func.value, self.imports)
                 if mod is not None:
@@ -1124,6 +1190,10 @@ class BodyCompiler:
             )
         binding = self.imports.get(name)
         if binding is not None:
+            if _fraction_name(binding):
+                return fraction_literal(
+                    name, node, lambda a: self._value(a, env), loc
+                )
             return self._bound_call(name, binding, node, env, loc)
         rec = self.records.get(name)
         if rec is not None:
@@ -1511,8 +1581,13 @@ class BodyCompiler:
                 "cmp", Sort.BOOL, value="!=",
                 children=(e, Expr.const(0.0, loc=e.loc)), loc=e.loc, ty=Ty.BOOL,
             )
+        if e.sort is Sort.RAT:
+            return Expr(
+                "cmp", Sort.BOOL, value="!=",
+                children=(e, rat_of(Expr.const(0, loc=e.loc))), loc=e.loc, ty=Ty.BOOL,
+            )
         raise PyanttError(
-            "condition must be a bool, int or float "
+            "condition must be a bool, int, float or Fraction "
             "(use `x is None` / `x is not None` for Optional values)",
             e.loc,
         )

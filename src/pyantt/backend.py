@@ -82,6 +82,11 @@ _MODULE_OF = {
     "lengths": "native.List", "elements": "native.List",
     "◌≡◌": "std.Path", "sym": "std.Path", "refl": "std.Path",
     "ap": "std.Path",
+    # native.Rat (ℚ — `fractions.Fraction`); operator/lemma names that
+    # collide with native.Int's come in under `_IMPORT_ALIAS` `r*`.
+    "ℚ": "native.Rat", "of_int": "native.Rat", "fraction": "native.Rat",
+    "num": "native.Rat", "den": "native.Rat", "floor": "native.Rat",
+    "ceil": "native.Rat", "reduce": "native.Rat", "sound": "native.Rat",
     "◌⊎◌": "std.Logic", "◌↔◌": "std.Logic",
     # RattleIeee (vendored IEEE-754 binary64 model)
     "Float": "RattleIeee.Float", "binary64": "RattleIeee.Float",
@@ -102,6 +107,45 @@ _IMPORT_ALIAS = {
     "fneg": ("RattleIeee.Float", "neg"),
     "◌≤ₙ◌": ("Prim.Native.Nat", "◌≤◌"),
     "lget_or": ("native.List", "get_or"),
+    # native.Rat — every operation name collides with native.Int's, so
+    # ℚ arithmetic/comparison comes in `r`-prefixed.
+    "radd": ("native.Rat", "◌+◌"), "rsub": ("native.Rat", "◌-◌"),
+    "rmul": ("native.Rat", "◌*◌"), "rdiv": ("native.Rat", "◌/◌"),
+    "rpow": ("native.Rat", "◌^◌"), "rneg": ("native.Rat", "neg"),
+    "rinv": ("native.Rat", "inv"), "rabs": ("native.Rat", "abs"),
+    "rmin": ("native.Rat", "min"), "rmax": ("native.Rat", "max"),
+    "rleb": ("native.Rat", "leb"), "rltb": ("native.Rat", "ltb"),
+    "reqb": ("native.Rat", "eqb"),
+    "rle": ("native.Rat", "◌≤◌"), "rlt": ("native.Rat", "◌<◌"),
+    # native.Rat lemmas usable from `tactics=` (re-exported from
+    # FieldLaws/Order/Universal through `native.Rat`'s `use *`).
+    "radd_comm": ("native.Rat", "add_comm"),
+    "radd_assoc": ("native.Rat", "add_assoc"),
+    "radd_zero": ("native.Rat", "add-zero"),
+    "radd_neg": ("native.Rat", "add-neg"),
+    "rmul_comm": ("native.Rat", "mul_comm"),
+    "rmul_assoc": ("native.Rat", "mul_assoc"),
+    "rmul_one": ("native.Rat", "mul-one"),
+    "rmul_zero": ("native.Rat", "mul-zero"),
+    "rzero_mul": ("native.Rat", "zero-mul"),
+    "rmul_add": ("native.Rat", "mul-add"),
+    "rmul_inv": ("native.Rat", "mul-inv"),
+    "rle_refl": ("native.Rat", "≤_refl"),
+    "rle_trans": ("native.Rat", "≤_trans"),
+    "rle_antisymm": ("native.Rat", "≤_antisymm"),
+    "rle_dec": ("native.Rat", "≤_dec"),
+    "rlt_irrefl": ("native.Rat", "<_irrefl"),
+    "rlt_trans": ("native.Rat", "<_trans"),
+    "rlt_add_one": ("native.Rat", "<-add-one"),
+    "rsub_one_lt": ("native.Rat", "sub-one-<"),
+    "radd_mono": ("native.Rat", "add_mono"),
+    "rmul_nonneg": ("native.Rat", "mul_nonneg"),
+    "rmul_pos": ("native.Rat", "mul-pos"),
+    "rzero_lt_one": ("native.Rat", "zero-lt-one"),
+    "rle_stable": ("native.Rat", "stable"),
+    "rle_total": ("native.Rat", "total"),
+    "rinv_zero": ("native.Rat", "inv-zero"),
+    "rof_int_hom": ("native.Rat", "of_int_hom"),
 }
 
 _FLOAT_BINOP_FN = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
@@ -397,8 +441,24 @@ class _Renderer:
             if e.sort is Sort.FLOAT:
                 self.ctx.use("fneg")
                 return f"fneg ({self.render(e.children[0])})"
+            if e.sort is Sort.RAT:
+                self.ctx.use("rneg")
+                return f"rneg ({self.render(e.children[0])})"
             self.ctx.use("neg")
             return f"neg ({self.render(e.children[0])})"
+        if kind == "ofint":
+            self.ctx.use("of_int")
+            return f"of_int ({self.render(e.children[0])})"
+        if kind == "frac":
+            self.ctx.use("fraction")
+            return f"fraction ({self.render(e.children[0])}) {e.value}"
+        if kind == "rnum":
+            self.ctx.use("num")
+            return f"num ({self.render(e.children[0])})"
+        if kind == "rden":
+            self.ctx.use("of_nat")
+            self.ctx.use("den")
+            return f"of_nat (den ({self.render(e.children[0])}))"
         if kind == "not":
             self.ctx.use("not")
             return f"not ({self.render(e.children[0])})"
@@ -409,6 +469,10 @@ class _Renderer:
                 self.ctx.use(fn)
                 self.ctx.use("binary64")
                 return f"({fn} binary64 ({self.render(e.children[0])}) ({self.render(e.children[1])}))"
+            if e.sort is Sort.RAT:
+                fn = {"+": "radd", "-": "rsub", "*": "rmul", "/": "rdiv", "**": "rpow"}[op]
+                self.ctx.use(fn)
+                return f"({fn} ({self.render(e.children[0])}) ({self.render(e.children[1])}))"
             if e.sort is Sort.INT:
                 self.ctx.use(_ARITH_OPS[op])
             else:
@@ -607,6 +671,11 @@ class _Renderer:
                 self.ctx.use(test)
                 args = (l, r) if op in ("<", "<=", "==", "!=") else (r, l)
                 out = f"{test} ({args[0]}) ({args[1]})"
+            elif child_sort is Sort.RAT:
+                test = {"<": "rltb", "<=": "rleb", ">": "rltb", ">=": "rleb", "==": "reqb", "!=": "reqb"}[op]
+                self.ctx.use(test)
+                args = (l, r) if op in ("<", "<=", "==", "!=") else (r, l)
+                out = f"{test} ({args[0]}) ({args[1]})"
             elif child_sort is Sort.BOOL:
                 self.ctx.use("beq")
                 out = f"beq ({l}) ({r})"
@@ -624,6 +693,13 @@ class _Renderer:
         # contract-level comparison -> proposition
         child_sort = left.sort
         if op in ("<", "<=", ">", ">="):
+            if child_sort is Sort.RAT:
+                # ℚ `≤`/`<` are `Type 0` props — applied prefix (the
+                # aliased `rle`/`rlt` avoid clashing with ℤ's `◌≤◌`).
+                fn = "rlt" if op in ("<", ">") else "rle"
+                self.ctx.use(fn)
+                a, b = (l, r) if op in ("<", "<=") else (r, l)
+                return f"{fn} ({a}) ({b})"
             self.ctx.use("◌<◌" if op in ("<", ">") else "◌≤◌")
             sym = "<" if op in ("<", ">") else "≤"
             a, b = (l, r) if op in ("<", "<=") else (r, l)
@@ -698,7 +774,7 @@ class _Renderer:
         for tok in re.split(r"[^\w'\-]+", text):
             if not tok:
                 continue
-            if tok in _MODULE_OF:
+            if tok in _MODULE_OF or tok in _IMPORT_ALIAS:
                 self.ctx.use(tok)
             if tok in ("positive", "monotone"):
                 self._use_search_ruleset(tok)
@@ -742,7 +818,7 @@ class _Renderer:
             # grind instantiate the same ∀-prop unboundedly — pointwise
             # props don't need it anyway).
             list_idx = next(
-                (i for i, p in enumerate(decl.params) if p.ty.kind == "list"),
+                (i for i, p in enumerate(decl.params) if p.ty.listish),
                 None,
             )
             if list_idx is None:
@@ -826,7 +902,8 @@ class _Renderer:
             if " " in inner and not inner.startswith("("):
                 inner = f"({inner})"
             return f"Option {inner}"
-        if ty.kind == "list":
+        if ty.kind == "list" or ty.kind in ("str", "bytes"):
+            # `str`/`bytes` are `List ℤ` of code points
             if not ty.args:
                 raise PyanttError(
                     "cannot render `list[?]` — the element type is unknown"
@@ -836,6 +913,9 @@ class _Renderer:
             if " " in inner and not inner.startswith("("):
                 inner = f"({inner})"
             return f"List {inner}"
+        if ty.kind == "rat":
+            self.ctx.use("ℚ")  # type: ignore[union-attr]
+            return "ℚ"
         if ty.kind == "record":
             name = self.ctx.record_names[(ty.module, ty.name)]  # type: ignore[union-attr]
             return self.ctx.qual(ty.module, name)  # type: ignore[union-attr]
@@ -1157,13 +1237,13 @@ class _Renderer:
             ty = h.acc_tys[j]
             sig = " → ".join([list_ty, *(self._ty(t) for _, t in h.caps), self._ty(ty)])
             lines.append(f"{e_name} : {sig}")
-            zero = Expr.list((), ty=ty) if ty.kind == "list" else Expr.const(0)
+            zero = Expr.list((), ty=ty) if ty.listish else Expr.const(0)
             lines.append(f"{e_name} [] {' '.join(cap_binders)} = {self.render(zero)}".rstrip())
             e_rec = Expr(
                 "shadowcall", ty.sort, value=(h.id, j),
                 children=(rest_var, *cap_vars), ty=ty,
             )
-            if ty.kind == "list":
+            if ty.listish:
                 e_step = Expr("append", Sort.LIST, children=(sh, e_rec), ty=ty)
             else:
                 e_step = Expr("binop", Sort.INT, value="+", children=(sh, e_rec), ty=ty)
@@ -1183,7 +1263,7 @@ class _Renderer:
             aux_taken = self._binder_taken() | {fold_name, prop_name}
             a_name = sanitize("a", aux_taken)
             h_name = sanitize("h", aux_taken)
-            is_list = ty.kind == "list"
+            is_list = ty.listish
 
             # `E ys c… ≡ foldr (λ x a. d ⊕ a) e₀ ys` — proved by the same
             # spine clauses as `L_spec` (`?`s under `--holes` — `refl`
@@ -1300,7 +1380,7 @@ class _Renderer:
             ih = f"{spec_name} {rest} {' '.join([*cap_binders, step_args])}".rstrip()
             base_ps, step_ps = [], []
             for j in range(len(h.accs)):
-                if h.acc_tys[j].kind == "list":
+                if h.acc_tys[j].listish:
                     base_ps.append(f"sym (append-nil {acc_binders[j]})")
                     step_ps.append(
                         f"grind (append_assoc"
@@ -3364,7 +3444,7 @@ def render_project(
                                 f"{loop_names[h.id]}_e{j + 1}", used_names
                             )
                             shadow_names[(h.id, j)] = e_name
-                            prop = "_length" if h.acc_tys[j].kind == "list" else "_nonneg"
+                            prop = "_length" if h.acc_tys[j].listish else "_nonneg"
                             shadow_aux_names[(h.id, j)] = (
                                 sanitize(f"{e_name}_fold", used_names),
                                 sanitize(f"{e_name}{prop}", used_names),

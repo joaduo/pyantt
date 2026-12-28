@@ -2270,3 +2270,172 @@ def f() -> int:
 """)
     result = verify([pkg], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# -- E12: fractions.Fraction / str / bytes ------------------------------------
+
+
+def test_fraction_arith_refl_verifies(tmp_path):
+    """Refl-level ℚ specs close on the default cascade."""
+    src = _src(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x * Fraction(2, 3))
+def two_thirds(x: Fraction) -> Fraction:
+    return x * Fraction(2, 3)
+
+@pa.contract(ensures=pa.var.result == pa.var.x / pa.var.d)
+def split(x: Fraction, d: Fraction) -> Fraction:
+    return x / d
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fraction_comm_tactics_verifies(tmp_path):
+    """`x + y ≡ y + x` isn't definitional on the Frac rep — `grind`
+    instantiates the aliased `native.Rat.add_comm` (`radd_comm`)."""
+    src = _src(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.var.result == pa.var.y + pa.var.x,
+    tactics=pa.tactics("grind (linear, radd_comm)"),
+)
+def add(x: Fraction, y: Fraction) -> Fraction:
+    return x + y
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fraction_le_search_verifies(tmp_path):
+    """A `≤` chain over Fractions: `search` backward-applies `rle_trans`
+    (native.Rat's `≤_trans`) onto the requires binders."""
+    src = _src(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(
+    requires=(
+        pa.var.a <= pa.var.b,
+        pa.var.b <= pa.var.c,
+    ),
+    ensures=pa.var.a <= pa.var.c,
+    tactics=pa.tactics("search rle_trans"),
+)
+def trans(a: Fraction, b: Fraction, c: Fraction) -> Fraction:
+    return a
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fraction_int_promotion_verifies(tmp_path):
+    """`days` (int) promotes through `of_int` inside a formula."""
+    src = _src(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.p + pa.var.p * pa.var.r * pa.var.days / 360)
+def accrued(p: Fraction, r: Fraction, days: int) -> Fraction:
+    return p + p * r * days / 360
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fraction_num_den_verifies(tmp_path):
+    """`q.numerator`/`q.denominator` -> `num`/`of_nat (den …)` (`ℤ`-sorted —
+    `ring` discharges the product spec through the solver channel)."""
+    src = _src(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.q.numerator * pa.var.q.denominator)
+def num_den(q: Fraction) -> int:
+    return q.numerator * q.denominator
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_str_concat_len_verifies(tmp_path):
+    """`len (s ++ s) ≡ 2·len s` via the `lengths` ruleset."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.len(pa.var.result) == 2 * pa.len(pa.var.s))
+def doubled(s: str) -> str:
+    return s + s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_str_literal_verifies(tmp_path):
+    """`"hi"` lowers to the code-point list `[104, 105]` — refl `≡`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == "hi")
+def greet() -> str:
+    return "hi"
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bytes_iteration_verifies(tmp_path):
+    """`for b in data` — const delta `t += 1` closes to `of_nat (length …)`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.len(pa.var.data))
+def count(data: bytes) -> int:
+    t = 0
+    for b in data:
+        t += 1
+    return t
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bytes_forall_requires_verifies(tmp_path):
+    """Byte-bounds requires on `bytes` — the index-domain `all` premise
+    proves the element-read ensures (`v.data[i]` under the bound index
+    is the `get_or` payload)."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=(
+        pa.len(v.data) > 0,
+        all(0 <= v.data[i] and v.data[i] <= 255 for i in pa.range(pa.len(v.data))),
+    ),
+    ensures=all(0 <= v.data[i] for i in pa.range(pa.len(v.data))),
+)
+def first(data: bytes) -> int:
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fraction_false_rejected(tmp_path):
+    """A wrong commutativity order — a genuinely false ℚ contract."""
+    src = _src(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x - pa.var.y)
+def sub(x: Fraction, y: Fraction) -> Fraction:
+    return y - x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1

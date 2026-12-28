@@ -10,6 +10,7 @@ and AnTT's surface syntax. Expressions are tagged nodes carrying a *sort*:
 - ``Sort.OPTION`` — ``std.Option``
 - ``Sort.LIST``  — ``std.List.List`` (native-ℕ index/length functions)
 - ``Sort.RECORD`` — an AnTT ``record`` (a frozen ``@dataclass``)
+- ``Sort.RAT``   — ``native.Rat.ℚ`` (``fractions.Fraction``)
 - ``Sort.PROP``  — a proposition (a ``Type`` that is a proposition)
 
 The frontend produces well-sorted IR; the backend renders it to AnTT text.
@@ -34,6 +35,7 @@ class Sort(Enum):
     OPTION = "option"
     LIST = "list"
     RECORD = "record"
+    RAT = "rat"
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -55,7 +57,7 @@ class Ty:
     ``Point`` never satisfies an ``Account`` parameter).
     """
 
-    kind: str  # "int" | "bool" | "float" | "tuple" | "option" | "list" | "record"
+    kind: str  # "int"|"bool"|"float"|"tuple"|"option"|"list"|"record"|"rat"|"str"|"bytes"
     args: tuple["Ty", ...] = ()
     name: str = ""  # record/namedtuple class name ("" for plain types)
     fields: tuple[str, ...] = ()  # field names in declaration order
@@ -64,6 +66,9 @@ class Ty:
     INT: ClassVar["Ty"]
     BOOL: ClassVar["Ty"]
     FLOAT: ClassVar["Ty"]
+    RAT: ClassVar["Ty"]
+    STR: ClassVar["Ty"]
+    BYTES: ClassVar["Ty"]
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Ty):
@@ -92,7 +97,16 @@ class Ty:
             "option": Sort.OPTION,
             "list": Sort.LIST,
             "record": Sort.RECORD,
+            "rat": Sort.RAT,
+            "str": Sort.LIST,
+            "bytes": Sort.LIST,
         }[self.kind]
+
+    @property
+    def listish(self) -> bool:
+        """Whether the type lowers onto `List` machinery — `list[T]`,
+        `str` and `bytes` (both `List ℤ` of code points)."""
+        return self.kind in ("list", "str", "bytes")
 
     @property
     def value(self) -> str:
@@ -107,6 +121,8 @@ class Ty:
         if self.kind == "list":
             inner = self.args[0].value if self.args else "?"
             return f"list[{inner}]"
+        if self.kind == "rat":
+            return "Fraction"
         return self.kind
 
     @staticmethod
@@ -141,11 +157,15 @@ class Ty:
 Ty.INT = Ty("int")
 Ty.BOOL = Ty("bool")
 Ty.FLOAT = Ty("float")
+Ty.RAT = Ty("rat")
+Ty.STR = Ty("str", (Ty.INT,))
+Ty.BYTES = Ty("bytes", (Ty.INT,))
 
 _SORT_TY = {
     Sort.INT: Ty.INT,
     Sort.BOOL: Ty.BOOL,
     Sort.FLOAT: Ty.FLOAT,
+    Sort.RAT: Ty.RAT,
 }
 
 
@@ -210,9 +230,14 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #            the generated `==` decider only reads under `some` guards
 #   tonat    children: (e,)            ℤ -> ℕ saturating `up` (loop fuel)
 #   ofnat    children: (e,)            ℕ -> ℤ `of_nat` (fuel back to ℤ)
-#   neg      children: (e,)            int unary minus
+#   neg      children: (e,)            int/rat unary minus
 #   not      children: (e,)            Bool `not`   (value level)
-#   binop    value: op, children: (l, r)   arith on int, && / || on bool
+#   binop    value: op, children: (l, r)   arith on int/rat, && / || on bool
+#   ofint    children: (e,)            ℤ -> ℚ `of_int` promotion
+#   frac     value: int (denominator, a ℕ literal), children: (int e,) —
+#            `fraction e d` from a literal `Fraction(n, d)` constructor
+#   rnum     children: (rat e,)        `num e` — `x.numerator` (ℤ)
+#   rden     children: (rat e,)        `of_nat (den e)` — `x.denominator` (ℤ)
 #   cmp      value: op, children: (l, r)   comparison; sort BOOL (body) or PROP (contract)
 #   ite      children: (cond, then, else)
 #   result                      `pa.var.result` — the function's return value
@@ -555,8 +580,10 @@ def dead_expr(ty: Ty) -> Expr:
         return Expr.none(ty)
     if ty.kind == "tuple":
         return Expr.tuple(tuple(dead_expr(a) for a in ty.args), ty=ty)
-    if ty.kind == "list":
+    if ty.kind == "list" or ty.kind in ("str", "bytes"):
         return Expr.list((), ty=ty)
+    if ty.kind == "rat":
+        return Expr("ofint", Sort.RAT, children=(Expr.const(0),), ty=Ty.RAT)
     if ty.kind == "record":
         return Expr.record(ty, tuple(dead_expr(a) for a in ty.args))
     raise PyanttError(f"cannot make a dead value of type kind {ty.kind!r}")

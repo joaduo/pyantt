@@ -343,12 +343,12 @@ def f(x: int) -> int:
 
 
 def test_unsupported_type_annotation(tmp_path):
-    with pytest.raises(PyanttError, match="unsupported type `str`"):
+    with pytest.raises(PyanttError, match="unsupported type `dict`"):
         parse_file(write(tmp_path, """
 import pyantt as pa
 
 @pa.contract(ensures=True)
-def f(x: str) -> int:
+def f(x: dict) -> int:
     return 0
 """))
 
@@ -2464,7 +2464,7 @@ def f(xs: list[int]) -> list[int]:
 
 
 def test_list_body_subscript_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="indexing a list is a proposition"):
+    with pytest.raises(PyanttError, match="indexing a list/str/bytes value is a proposition"):
         parse_file(write(tmp_path, """
 import pyantt as pa
 
@@ -3811,8 +3811,8 @@ def test_builtin_rejections(tmp_path):
         ("return abs()", "exactly one argument"),
         ("return abs(x, 1)", "exactly one argument"),
         ("return min(x)", "at least two"),
-        ("return min(x, True)", "requires int or float"),
-        ("return abs(x > 0)", "requires an int or float"),
+        ("return min(x, True)", "requires int, float or Fraction"),
+        ("return abs(x > 0)", "requires an int, float or Fraction"),
     ):
         with pytest.raises(PyanttError, match=msg):
             parse_file(write(tmp_path, f"""
@@ -5530,3 +5530,544 @@ def top(x: int) -> int:
     fns = parse_file(tmp_path / "top.py")
     names = {(f.module, f.name) for f in fns}
     assert names == {("top", "top"), ("mid", "mid"), ("core", "twice")}
+
+
+# -- E12: fractions.Fraction / str / bytes ------------------------------------
+
+
+def test_fraction_annotation(tmp_path):
+    """`from fractions import Fraction` + `x: Fraction` -> `Ty.RAT` (`ℚ`)."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    return x
+"""))
+    fn = fns[0]
+    assert fn.params[0].ty is Ty.RAT
+    assert fn.params[0].ty.value == "Fraction"
+    assert fn.return_ty is Ty.RAT
+    assert fn.body.sort is Sort.RAT
+
+
+def test_fraction_attr_annotation(tmp_path):
+    """`import fractions` + `x: fractions.Fraction` resolves the same."""
+    fns = parse_file(write(tmp_path, """
+import fractions
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: fractions.Fraction) -> fractions.Fraction:
+    return x
+"""))
+    assert fns[0].params[0].ty is Ty.RAT
+
+
+def test_fraction_unimported_rejected(tmp_path):
+    """Bare `Fraction` without the import is not a known annotation."""
+    with pytest.raises(PyanttError):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    return x
+"""))
+
+
+def test_fraction_binops(tmp_path):
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction, y: Fraction) -> Fraction:
+    a = x + y
+    b = a - y
+    c = b * x
+    return c / y
+"""))
+    body = fns[0].body
+    assert body.kind == "binop" and body.value == "/" and body.sort is Sort.RAT
+
+
+def test_fraction_int_operand_promotes(tmp_path):
+    """`x * 2` where x is Fraction: the int promotes via `of_int` (exact)."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    return x * 2
+"""))
+    lit = fns[0].body.children[1]
+    assert lit.kind == "ofint" and lit.sort is Sort.RAT
+
+
+def test_fraction_literal(tmp_path):
+    """`Fraction(2, 3)` -> a `frac` node (literal numerator, ℕ denominator)."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f() -> Fraction:
+    return Fraction(2, 3)
+"""))
+    body = fns[0].body
+    assert body.kind == "frac" and body.value == 3
+    assert body.children[0].kind == "const" and body.children[0].value == 2
+
+
+def test_fraction_literal_sign_on_numerator(tmp_path):
+    """`Fraction(1, -2)` -> `frac` with a negated numerator."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f() -> Fraction:
+    return Fraction(1, -2)
+"""))
+    body = fns[0].body
+    assert body.kind == "frac" and body.value == 2
+    assert body.children[0].kind == "const" and body.children[0].value == -1
+
+
+def test_fraction_zero_denominator_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="ZeroDivisionError|denominator 0"):
+        parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f() -> Fraction:
+    return Fraction(1, 0)
+"""))
+
+
+def test_fraction_computed_denominator_is_total(tmp_path):
+    """`Fraction(n, d)` with non-literal args -> `of_int n / of_int d`."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int, d: int) -> Fraction:
+    return Fraction(n, d)
+"""))
+    body = fns[0].body
+    assert body.kind == "binop" and body.value == "/"
+    assert body.children[0].kind == "ofint" and body.children[1].kind == "ofint"
+
+
+def test_fraction_single_arg_forms(tmp_path):
+    """`Fraction()` = 0, `Fraction(n)` promotes an int, `Fraction(q)` passes."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int, q: Fraction) -> Fraction:
+    a = Fraction()
+    b = Fraction(n)
+    return Fraction(q)
+"""))
+    body = fns[0].body
+    assert body.kind == "var"  # Fraction(q) is the identity on q
+
+
+def test_fraction_str_arg_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="int"):
+        parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f() -> Fraction:
+    return Fraction("ab")
+"""))
+
+
+def test_fraction_floordiv_mod_rejected(tmp_path):
+    for op in ("//", "%"):
+        with pytest.raises(PyanttError, match="not supported on Fraction"):
+            parse_file(write(tmp_path, f"""
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    return x {op} Fraction(1)
+"""))
+
+
+def test_fraction_float_mix_rejected(tmp_path):
+    """`x + 1.5` — no faithful `Float → ℚ` promotion."""
+    with pytest.raises(PyanttError, match="float and Fraction"):
+        parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    return x + 1.5
+"""))
+    with pytest.raises(PyanttError, match="rat with float|same type"):
+        parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.x == 0.5)
+def f(x: Fraction) -> Fraction:
+    return x
+"""))
+
+
+def test_fraction_pow_literal(tmp_path):
+    """`x ** 2` -> `rpow`; `x ** -1` -> `of_int 1 / x ** 1` (total)."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def sq(x: Fraction) -> Fraction:
+    return x ** 2
+"""))
+    body = fns[0].body
+    assert body.kind == "binop" and body.value == "**"
+    assert body.children[1].kind == "nconst" and body.children[1].value == 2
+
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def inv(x: Fraction) -> Fraction:
+    return x ** -1
+"""))
+    body = fns[0].body
+    assert body.kind == "binop" and body.value == "/"
+    assert body.children[0].kind == "ofint"  # numerator `1`
+
+
+def test_fraction_pow_nonliteral_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="int literal"):
+        parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction, n: int) -> Fraction:
+    return x ** n
+"""))
+
+
+def test_fraction_unary_minus(tmp_path):
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    return -x
+"""))
+    assert fns[0].body.kind == "neg" and fns[0].body.sort is Sort.RAT
+
+
+def test_fraction_numerator_denominator(tmp_path):
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(q: Fraction) -> int:
+    return q.numerator + q.denominator
+"""))
+    body = fns[0].body
+    kinds = {body.children[0].kind, body.children[1].kind}
+    assert kinds == {"rnum", "rden"}
+    assert body.sort is Sort.INT
+
+
+def test_fraction_other_attr_rejected(tmp_path):
+    with pytest.raises(PyanttError):
+        parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(q: Fraction) -> int:
+    return q.imag
+"""))
+
+
+def test_fraction_contract_compare(tmp_path):
+    """`pa.var.x <= pa.var.y` -> a PROP `cmp` over RAT operands."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.x <= pa.var.y)
+def f(x: Fraction, y: Fraction) -> Fraction:
+    return x
+"""))
+    e = fns[0].ensures[0]
+    assert e.kind == "cmp" and e.sort is Sort.PROP and e.value == "<="
+    assert e.children[0].sort is Sort.RAT
+
+
+def test_fraction_contract_int_literal_promotes(tmp_path):
+    """`v.x == 0` promotes the int literal: `x ≡ of_int 0`."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.x == 0)
+def f(x: Fraction) -> Fraction:
+    return x
+"""))
+    e = fns[0].ensures[0]
+    assert e.children[1].kind == "ofint"
+
+
+def test_fraction_condition(tmp_path):
+    """`if x:` on a Fraction -> `x != of_int 0`."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction) -> Fraction:
+    if x:
+        return x
+    return Fraction(1)
+"""))
+    test = fns[0].body.children[0]
+    assert test.kind == "cmp" and test.value == "!=" and test.sort is Sort.BOOL
+    assert test.children[1].kind == "ofint"
+
+
+def test_fraction_abs_min(tmp_path):
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction, y: Fraction) -> Fraction:
+    return min(x, y) + abs(x)
+"""))
+    body = fns[0].body
+    assert all(
+        c.kind == "ite" and c.children[0].kind == "cmp"
+        for c in body.children
+    )
+
+
+def test_fraction_nests(tmp_path):
+    """`Fraction` inside tuple/Optional/list annotations."""
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: Fraction | None, xs: list[Fraction], p: tuple[Fraction, int]) -> int:
+    return 0
+"""))
+    fn = fns[0]
+    assert fn.params[0].ty.value == "Optional[Fraction]"
+    assert fn.params[1].ty.value == "list[Fraction]"
+    assert fn.params[2].ty.value == "tuple[Fraction, int]"
+
+
+def test_fraction_render_smoke(tmp_path):
+    fns = parse_file(write(tmp_path, """
+from fractions import Fraction
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x * Fraction(2, 3))
+def two_thirds(x: Fraction) -> Fraction:
+    return x * Fraction(2, 3)
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "two_thirds : ℚ → ℚ" in antt
+    assert "rmul (x) (fraction (of_nat 2) 3)" in antt
+    assert "from native.Rat use" in antt
+
+
+def test_str_annotation_and_literal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str) -> str:
+    return "aé"
+"""))
+    fn = fns[0]
+    assert fn.params[0].ty is Ty.STR
+    assert fn.params[0].ty.value == "str"
+    assert fn.params[0].ty.sort is Sort.LIST
+    body = fn.body
+    assert body.kind == "list" and body.ty is Ty.STR
+    assert [c.value for c in body.children] == [97, 233]
+
+
+def test_bytes_literal(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f() -> bytes:
+    return b"\\x00\\xff"
+"""))
+    body = fns[0].body
+    assert body.kind == "list" and body.ty is Ty.BYTES
+    assert [c.value for c in body.children] == [0, 255]
+
+
+def test_str_concat(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str, t: str) -> str:
+    return s + t
+"""))
+    body = fns[0].body
+    assert body.kind == "append" and body.ty is Ty.STR
+
+
+def test_str_contract_concat(tmp_path):
+    """`v.result == v.s + v.s` in contracts lowers to the same append node."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.s + pa.var.s)
+def f(s: str) -> str:
+    return s + s
+"""))
+    e = fns[0].ensures[0]
+    assert e.children[1].kind == "append"
+
+
+def test_str_list_mixed_concat_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="same type|same element"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str, xs: list[int]) -> str:
+    return s + xs
+"""))
+
+
+def test_str_body_subscript_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="indexing"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str) -> int:
+    return s[0]
+"""))
+
+
+def test_str_contract_subscript_is_option(tmp_path):
+    """`v.s[i]` is `get_elem?` — an `Option` of the code point `int`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.s[0])
+def f(s: str) -> int | None:
+    return 0
+"""))
+    e = fns[0].ensures[0]
+    assert e.children[1].kind == "getelem"
+    assert e.children[1].sort is Sort.OPTION
+    assert e.children[1].ty.args[0] is Ty.INT
+
+
+def test_str_body_equality_rejected(tmp_path):
+    """`s == t` in a body is the same rejection as `list` equality."""
+    with pytest.raises(PyanttError, match="on lists is not supported"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str, t: str) -> bool:
+    return s == t
+"""))
+
+
+def test_str_method_rejected(tmp_path):
+    with pytest.raises(PyanttError):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str) -> str:
+    return s.upper()
+"""))
+
+
+def test_str_len(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.len(pa.var.s))
+def f(s: str) -> int:
+    return len(s)
+"""))
+    assert fns[0].body.kind == "len"
+    assert fns[0].ensures[0].children[1].kind == "len"
+
+
+def test_for_over_str(tmp_path):
+    """`for c in s` iterates code points — `c` is an `int`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str) -> int:
+    t = 0
+    for c in s:
+        t += c
+    return t
+"""))
+    assert len(fns[0].loops) == 1
+    helper = fns[0].loops[0]
+    assert helper.elem_ty is Ty.INT
+
+
+def test_bytes_forall_requires(tmp_path):
+    """Byte bounds via `all(0 <= b and b <= 255 for b in v.data)`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.all(0 <= b and b <= 255 for b in pa.var.data),
+    ensures=True,
+)
+def f(data: bytes) -> int:
+    return 0
+"""))
+    e = fns[0].requires[0]
+    assert e.kind == "forall"
+
+
+def test_str_render_smoke(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == "hi")
+def f() -> str:
+    return "hi"
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "f : List ℤ" in antt
+    assert "[ (of_nat 104), (of_nat 105) ]" in antt

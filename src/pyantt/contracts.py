@@ -43,9 +43,32 @@ FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
 CONTRACT_CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
 
 _ANNOTATION_WHAT = (
-    "`int`, `float`, `bool`, `tuple[T, …]`, `list[T]`, "
-    "`Optional[T]`/`T | None`, a `NamedTuple` or a frozen dataclass"
+    "`int`, `float`, `bool`, `str`, `bytes`, `fractions.Fraction`, "
+    "`tuple[T, …]`, `list[T]`, `Optional[T]`/`T | None`, a `NamedTuple` "
+    "or a frozen dataclass"
 )
+
+
+def _fraction_name(binding: Import | None) -> bool:
+    """Whether a `from fractions import Fraction` binding names the
+    constructor (attr `Fraction` of the outside module `fractions`)."""
+    return (
+        binding is not None
+        and binding.kind == "outside"
+        and binding.module == "fractions"
+        and binding.attr == "Fraction"
+    )
+
+
+def _fraction_attr(func: ast.Attribute, imports: "dict[str, Import]") -> bool:
+    """Whether `func` is `fractions.Fraction` (the module itself imported
+    as a name — `import fractions`, `import fractions as fr`)."""
+    if func.attr != "Fraction" or not isinstance(func.value, ast.Name):
+        return False
+    b = imports.get(func.value.id)
+    return (
+        b is not None and b.kind == "outside" and b.module == "fractions"
+    )
 
 
 def annotation_ty(
@@ -76,7 +99,10 @@ def annotation_ty(
     if imports is None:
         imports = {}
     if isinstance(node, ast.Name):
-        ty = {"int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT}.get(node.id)
+        ty = {
+            "int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT,
+            "str": Ty.STR, "bytes": Ty.BYTES,
+        }.get(node.id)
         if ty is not None:
             return ty
         rec = records.get(node.id)
@@ -96,20 +122,33 @@ def annotation_ty(
             f"unsupported type `{node.id}` for {what}: only {_ANNOTATION_WHAT} are supported",
             loc,
         )
-    if isinstance(node, ast.Attribute) and pkg is not None:
-        qualified = pkg.index.module_expr(node, imports)
-        if qualified is not None:
+    if isinstance(node, ast.Attribute):
+        fb = imports.get(node.value.id) if isinstance(node.value, ast.Name) else None
+        if fb is not None and fb.kind == "outside" and fb.module == "fractions":
+            if node.attr == "Fraction":
+                return Ty.RAT
             raise PyanttError(
-                f"module `{qualified}` is not a type — annotate "
-                f"{what} with a class, not a module",
+                f"`fractions.{node.attr}` is not a type for {what}: "
+                f"only {_ANNOTATION_WHAT} are supported",
                 loc,
             )
-        mod = pkg.index.module_expr(node.value, imports)
-        if mod is not None:
-            return _module_ty(mod, node.attr, what, loc, pkg)
+        if pkg is not None:
+            qualified = pkg.index.module_expr(node, imports)
+            if qualified is not None:
+                raise PyanttError(
+                    f"module `{qualified}` is not a type — annotate "
+                    f"{what} with a class, not a module",
+                    loc,
+                )
+            mod = pkg.index.module_expr(node.value, imports)
+            if mod is not None:
+                return _module_ty(mod, node.attr, what, loc, pkg)
     if isinstance(node, ast.Constant):
         if isinstance(node.value, str):
-            ty = {"int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT}.get(node.value)
+            ty = {
+                "int": Ty.INT, "bool": Ty.BOOL, "float": Ty.FLOAT,
+                "str": Ty.STR, "bytes": Ty.BYTES,
+            }.get(node.value)
             if ty is not None:
                 return ty
             rec = records.get(node.value)
@@ -176,6 +215,8 @@ def annotation_ty(
 
 def _imported_ty(binding: Import, name: str, what: str, loc: Loc, pkg) -> Ty:
     """A record type named through a `from m import X` binding."""
+    if _fraction_name(binding):
+        return Ty.RAT
     if binding.kind == "outside":
         raise PyanttError(
             f"`{name}` is imported from `{binding.module}` — that module is "
@@ -231,6 +272,16 @@ def field_access(inner: Expr, attr: str, loc: Loc) -> Expr:
         if ty.kind == "record":
             return Expr.attr(inner, attr, loc=loc)
         return Expr.proj(inner, i, loc=loc)
+    if ty is not None and ty.kind == "rat":
+        if attr == "numerator":
+            return Expr("rnum", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+        if attr == "denominator":
+            return Expr("rden", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+        raise PyanttError(
+            f"`Fraction` attribute `.{attr}` is not supported "
+            "(only `.numerator` and `.denominator`)",
+            loc,
+        )
     raise PyanttError(
         f"attribute access `.{attr}` is only supported on `NamedTuple` "
         "and frozen `@dataclass` fields",
@@ -436,8 +487,20 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
             return Expr.const(node.value, loc=loc)
         if isinstance(node.value, (int, float)):
             return Expr.const(node.value, loc=loc)
+        if isinstance(node.value, str):
+            # a `str` literal is a `List ℤ` of code points
+            return Expr.list(
+                tuple(Expr.const(ord(c), loc=loc) for c in node.value),
+                ty=Ty.STR, loc=loc,
+            )
+        if isinstance(node.value, bytes):
+            return Expr.list(
+                tuple(Expr.const(b, loc=loc) for b in node.value),
+                ty=Ty.BYTES, loc=loc,
+            )
         raise PyanttError(
-            f"unsupported constant {node.value!r} in contract (only int, float, bool and None)", loc
+            f"unsupported constant {node.value!r} in contract "
+            "(only int, float, bool, str, bytes and None)", loc
         )
 
     if isinstance(node, ast.Tuple):
@@ -446,7 +509,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         children = []
         for elt in node.elts:
             child = _translate(elt, ctx)
-            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST, Sort.RECORD):
+            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST, Sort.RECORD, Sort.RAT):
                 raise PyanttError(
                     "tuple elements must be values, not propositions",
                     Loc.from_node(elt),
@@ -458,7 +521,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         children = []
         for elt in node.elts:
             child = _translate(elt, ctx)
-            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST, Sort.RECORD):
+            if child.sort not in (Sort.INT, Sort.BOOL, Sort.FLOAT, Sort.TUPLE, Sort.OPTION, Sort.LIST, Sort.RECORD, Sort.RAT):
                 raise PyanttError(
                     "list elements must be values, not propositions",
                     Loc.from_node(elt),
@@ -472,7 +535,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
 
     if isinstance(node, ast.Subscript):
         inner = _translate(node.value, ctx)
-        if inner.ty is not None and inner.ty.kind == "list":
+        if inner.ty is not None and inner.ty.listish:
             if isinstance(node.slice, ast.Slice):
                 raise PyanttError("list slicing is not supported", loc)
             idx = _translate(node.slice, ctx)
@@ -510,7 +573,8 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         if inner.ty is None or inner.ty.kind != "tuple":
             raise PyanttError(
                 "subscripts in contracts are only supported on tuple-typed and "
-                "list-typed values (e.g. `pa.var.result[0]`, `pa.var.xs[i]`)",
+                "list/str/bytes-typed values (e.g. `pa.var.result[0]`, "
+                "`pa.var.xs[i]`)",
                 Loc.from_node(node.value),
             )
         return Expr.proj(inner, tuple_index(node.slice, inner.ty, loc), loc=loc)
@@ -593,8 +657,10 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                 if operand.kind == "const":
                     return Expr.const(-float(operand.value), loc=loc)
                 return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc, ty=Ty.FLOAT)
+            if operand.sort is Sort.RAT:
+                return Expr("neg", Sort.RAT, children=(operand,), loc=loc, ty=Ty.RAT)
             if operand.sort is not Sort.INT:
-                raise PyanttError("unary minus requires an int or float operand", loc)
+                raise PyanttError("unary minus requires an int, float or Fraction operand", loc)
             if operand.kind == "const":
                 return Expr.const(-int(operand.value), loc=loc)
             return Expr("neg", Sort.INT, children=(operand,), loc=loc, ty=Ty.INT)
@@ -605,6 +671,50 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
     if isinstance(node, ast.BinOp):
         left = _translate(node.left, ctx)
         right = _translate(node.right, ctx)
+        if left.sort is Sort.LIST or right.sort is Sort.LIST:
+            if not isinstance(node.op, ast.Add):
+                raise PyanttError(
+                    f"`{type(node.op).__name__}` is not supported on "
+                    "lists/str/bytes in contracts (only `+` concatenation)",
+                    loc,
+                )
+            if (
+                left.sort is not Sort.LIST
+                or right.sort is not Sort.LIST
+                or not tys_compatible(left.ty, right.ty)
+            ):
+                raise PyanttError(
+                    "`+` in contracts needs two list/str/bytes values of "
+                    "the same element type",
+                    loc,
+                )
+            ty = left.ty if left.ty is not None and left.ty.args else right.ty
+            return Expr(
+                "append", Sort.LIST, children=(left, right), loc=loc, ty=ty
+            )
+        if left.sort is Sort.RAT or right.sort is Sort.RAT:
+            if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
+                raise PyanttError(
+                    "cannot mix float and Fraction — Python's float result "
+                    "has no faithful model here (both are exact rationals; "
+                    "convert explicitly)",
+                    loc,
+                )
+            if isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+                raise PyanttError(
+                    f"`{type(node.op).__name__}` is not supported on Fraction",
+                    loc,
+                )
+            if isinstance(node.op, ast.Pow):
+                return rat_power_expr(left, right, loc)
+            op = FLOAT_ARITH_OPS.get(type(node.op))
+            if op is None:
+                raise PyanttError(
+                    f"unsupported operator on Fraction in contract: "
+                    f"{type(node.op).__name__} (only + - * / and **)",
+                    loc,
+                )
+            return rat_arith(op, left, right, loc)
         if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
             if isinstance(node.op, ast.Pow):
                 raise PyanttError(
@@ -704,6 +814,144 @@ def float_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
     return Expr("binop", Sort.FLOAT, value=op, children=(left, right), loc=loc, ty=Ty.FLOAT)
 
 
+def rat_of(e: Expr, loc: Loc | None = None) -> Expr:
+    """ℤ → ℚ promotion (`of_int`) — an *exact* embedding, so any int
+    expression promotes (unlike int→float, where `of_int` would round)."""
+    assert e.sort is Sort.INT
+    return Expr("ofint", Sort.RAT, children=(e,), loc=loc or e.loc, ty=Ty.RAT)
+
+
+def rat_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
+    """Fraction `+ - * /` -> IR `binop` of sort RAT (backend: `radd`/`rsub`/
+    `rmul`/`rdiv` on `native.Rat.ℚ`).
+
+    Int operands promote via `of_int`; `/` is `x * inv y` — total at
+    `y = 0` (`x / 0 ≡ 0`, the junk-value convention where Python raises
+    `ZeroDivisionError`).
+    """
+    if left.sort is Sort.INT:
+        left = rat_of(left)
+    if right.sort is Sort.INT:
+        right = rat_of(right)
+    if left.sort is not Sort.RAT or right.sort is not Sort.RAT:
+        raise PyanttError(
+            f"operator `{op}` requires Fraction operands "
+            f"(got {left.ty.value if left.ty else left.sort.value} and "
+            f"{right.ty.value if right.ty else right.sort.value})",
+            loc,
+        )
+    return Expr("binop", Sort.RAT, value=op, children=(left, right), loc=loc, ty=Ty.RAT)
+
+
+def rat_power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
+    """Fraction `**` -> `rpow` (`◌^◌ : ℚ → ℕ → ℚ`); a negative int-literal
+    exponent is `1 / x^|k|` (the total `/` — Python computes `x**-k` the
+    same way for `x ≠ 0`)."""
+    if left.sort is not Sort.RAT:
+        raise PyanttError(
+            "the base of `**` on a Fraction must be a Fraction "
+            "(an int base with a Fraction exponent yields a float)",
+            loc,
+        )
+    if not (
+        right.kind == "const"
+        and right.sort is Sort.INT
+        and isinstance(right.value, int)
+        and not isinstance(right.value, bool)
+    ):
+        raise PyanttError(
+            "the exponent of `**` on a Fraction must be an int literal "
+            "(AnTT's `◌^◌ : ℚ → ℕ → ℚ` takes a natural number)",
+            right.loc or loc,
+        )
+    k = int(right.value)
+    nat = Expr("nconst", Sort.INT, value=abs(k), loc=right.loc)
+    pow_ = Expr("binop", Sort.RAT, value="**", children=(left, nat), loc=loc, ty=Ty.RAT)
+    if k >= 0:
+        return pow_
+    return Expr(
+        "binop", Sort.RAT, value="/",
+        children=(rat_of(Expr.const(1, loc=loc)), pow_), loc=loc, ty=Ty.RAT,
+    )
+
+
+def _int_literal(node: ast.expr) -> int | None:
+    """An AST int literal `k` or `-k` (not a bool), else None."""
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    ):
+        return int(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        return -int(node.operand.value)
+    return None
+
+
+def fraction_literal(
+    display: str,
+    node: ast.Call,
+    translate: "Callable[[ast.expr], Expr]",
+    loc: Loc,
+) -> Expr:
+    """A `Fraction(...)` constructor call -> a RAT-sorted term.
+
+    `Fraction()` is 0; `Fraction(x)` promotes an int (`of_int`) or passes
+    a Fraction through; `Fraction(n, d)` emits `fraction n d` for a
+    literal denominator (sign-normalized to the numerator, matching
+    Python) or `of_int n / of_int d` for a computed one — the latter is
+    total at `d = 0` (junk `0`, where Python raises). String/float
+    arguments are rejected (`Fraction("1/2")`, `Fraction(1.5)`).
+    """
+    if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
+        raise PyanttError(f"`{display}` takes positional arguments only", loc)
+    if not node.args:
+        return rat_of(Expr.const(0, loc=loc))
+    if len(node.args) > 2:
+        raise PyanttError(
+            f"`{display}` takes 0–2 arguments, got {len(node.args)}", loc
+        )
+    args = [translate(a) for a in node.args]
+    for e, a in zip(args, node.args):
+        if e.sort is not Sort.INT:
+            if len(args) == 1 and e.sort is Sort.RAT:
+                return e  # `Fraction(f)` on a Fraction is `f`
+            raise PyanttError(
+                f"`{display}` needs int arguments (got "
+                f"{e.ty.value if e.ty else e.sort.value})",
+                Loc.from_node(a),
+            )
+    if len(args) == 1:
+        return rat_of(args[0])
+    n, d = args
+    d_lit = _int_literal(node.args[1])
+    if d_lit is None:
+        return Expr(
+            "binop", Sort.RAT, value="/", children=(rat_of(n), rat_of(d)),
+            loc=loc, ty=Ty.RAT,
+        )
+    if d_lit == 0:
+        raise PyanttError(
+            f"`{display}` with denominator 0 raises `ZeroDivisionError` "
+            "in Python — this literal is statically rejected",
+            Loc.from_node(node.args[1]),
+        )
+    if d_lit < 0:
+        d_lit = -d_lit
+        n = (
+            Expr.const(-int(n.value), loc=loc)
+            if n.kind == "const"
+            else Expr("neg", Sort.INT, children=(n,), loc=loc, ty=Ty.INT)
+        )
+    return Expr("frac", Sort.RAT, value=d_lit, children=(n,), loc=loc, ty=Ty.RAT)
+
+
 def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
     """`abs`/`min`/`max` (bare in bodies, `pa.` in contracts) -> `cond`.
 
@@ -719,15 +967,19 @@ def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
         if len(args) != 1:
             raise PyanttError(f"`{name}` takes exactly one argument", loc)
         e = args[0]
-        if e.sort not in (Sort.INT, Sort.FLOAT):
+        if e.sort not in (Sort.INT, Sort.FLOAT, Sort.RAT):
             raise PyanttError(
-                f"`{name}` requires an int or float operand "
+                f"`{name}` requires an int, float or Fraction operand "
                 f"(got {e.ty.value if e.ty else e.sort.value})",
                 loc,
             )
         if e.kind == "const":
             return Expr.const(abs(e.value), loc=loc)
-        zero = Expr.const(0.0 if e.sort is Sort.FLOAT else 0, loc=e.loc)
+        zero = (
+            rat_of(Expr.const(0, loc=e.loc))
+            if e.sort is Sort.RAT
+            else Expr.const(0.0 if e.sort is Sort.FLOAT else 0, loc=e.loc)
+        )
         test = Expr("cmp", Sort.BOOL, value="<=", children=(zero, e), loc=loc, ty=Ty.BOOL)
         neg = Expr("neg", e.sort, children=(e,), loc=loc, ty=e.ty)
         return Expr("ite", e.sort, children=(test, e, neg), loc=loc, ty=e.ty)
@@ -736,9 +988,9 @@ def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
     acc = args[0]
     for arg in args[1:]:
         left, right = promote_pair(acc, arg, loc)
-        if left.sort is not right.sort or left.sort not in (Sort.INT, Sort.FLOAT):
+        if left.sort is not right.sort or left.sort not in (Sort.INT, Sort.FLOAT, Sort.RAT):
             raise PyanttError(
-                f"`{name}` requires int or float operands "
+                f"`{name}` requires int, float or Fraction operands "
                 f"(got {left.ty.value if left.ty else left.sort.value}"
                 f"{' vs ' + (right.ty.value if right.ty else right.sort.value) if left.sort is not right.sort else ''})",
                 loc,
@@ -760,7 +1012,14 @@ def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
 
 
 def promote_pair(left: Expr, right: Expr, loc: Loc) -> tuple[Expr, Expr]:
-    """Promote an int literal when the other comparison side is FLOAT."""
+    """Promote an int literal when the other comparison side is FLOAT;
+    promote any int operand when the other side is RAT (`of_int` is
+    exact). A FLOAT/RAT mix is rejected — `float` and `Fraction` have no
+    common faithful sort."""
+    if left.sort is Sort.RAT and right.sort is Sort.INT:
+        right = rat_of(right)
+    elif right.sort is Sort.RAT and left.sort is Sort.INT:
+        left = rat_of(left)
     if left.sort is Sort.FLOAT and right.sort is Sort.INT:
         promoted = promote_int_literal(right)
         if promoted is None:
@@ -1007,6 +1266,10 @@ def _bound_spec_call(
     name: str, binding: Import, node: ast.Call, ctx: ContractContext, loc: Loc
 ) -> Expr:
     """`name(...)` in a contract, where `name` is bound by an import."""
+    if _fraction_name(binding):
+        return fraction_literal(
+            name, node, lambda a: _translate(a, ctx), loc
+        )
     if binding.kind == "outside":
         raise PyanttError(
             f"`{name}` comes from `import {binding.module}` — "
@@ -1118,6 +1381,10 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
                 else None
             )
             if b is not None and b.kind == "outside":
+                if _fraction_attr(func, ctx.imports):
+                    return fraction_literal(
+                        ast.unparse(func), node, lambda a: _translate(a, ctx), loc
+                    )
                 raise PyanttError(
                     f"`{func.value.id}` comes from `import {b.module}` — "
                     f"`{b.module}` is outside the checked root, so "
@@ -1284,10 +1551,11 @@ def _translate_forall(gen: ast.GeneratorExp, ctx: ContractContext) -> Expr:
         bound: Expr = Expr.var(name, Ty.INT, loc=Loc.from_node(target))
     else:
         src = _translate(it, ctx)
-        if src.ty is None or src.ty.kind != "list" or not src.ty.args:
+        if src.ty is None or not src.ty.listish or not src.ty.args:
             raise PyanttError(
-                "the iterated domain must be `pa.range(...)` or a `list[T]` "
-                f"value (got {src.ty.value if src.ty is not None else src.sort.value})",
+                "the iterated domain must be `pa.range(...)` or a "
+                "`list[T]`/`str`/`bytes` value "
+                f"(got {src.ty.value if src.ty is not None else src.sort.value})",
                 Loc.from_node(it),
             )
         elem_ty = src.ty.args[0]
@@ -1379,8 +1647,10 @@ def _translate_compare(node: ast.Compare, ctx: ContractContext) -> Expr:
             )
             continue
         if op in ("<", "<=", ">", ">="):
-            if sort is not Sort.INT:
-                raise PyanttError(f"operator {op} requires integer operands", loc)
+            if sort not in (Sort.INT, Sort.RAT):
+                raise PyanttError(
+                    f"operator {op} requires int or Fraction operands", loc
+                )
             cmps.append(Expr("cmp", Sort.PROP, value=op, children=(left, right), loc=loc))
         else:  # == / !=
             cmps.append(Expr("cmp", Sort.PROP, value=op, children=(left, right), loc=loc))

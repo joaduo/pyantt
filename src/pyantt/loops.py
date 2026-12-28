@@ -775,7 +775,9 @@ def _apply_append(
             "must be initialized before `for`",
             loc,
         )
-    if target.sort is not Sort.LIST:
+    if target.sort is not Sort.LIST or (
+        target.ty is not None and target.ty.kind in ("str", "bytes")
+    ):
         raise PyanttError(
             f"`{name}.append(…)` needs a list target — `{name}` is "
             f"{target.ty.value if target.ty else target.sort.value}",
@@ -866,11 +868,11 @@ def analyze_list_for(
     (`E_j (take (length xs - 1) xs)` — i.e. summed over `init xs`).
     """
     loc = Loc.from_node(stmt)
-    if source.ty is None or source.ty.kind != "list" or not source.ty.args:
+    if source.ty is None or not source.ty.listish or not source.ty.args:
         raise PyanttError(
             "cannot determine the element type of the iterated list — "
-            "annotate the source (`for x in (xs : list[int])` needs a "
-            "fully-known `list[T]`)",
+            "annotate the source (`for x in (xs : list[T])` needs a "
+            "fully-known `list[T]`/`str`/`bytes`)",
             Loc.from_node(stmt.iter),
         )
     elem_ty = source.ty.args[0]
@@ -991,9 +993,10 @@ def analyze_list_for(
         if r.kind == "var" and r.value == LOOP_ACC + name:
             continue  # effectively unchanged (e.g. `x = x`)
         acc_ty = env[name].ty
-        if acc_ty is None or acc_ty.kind not in ("int", "list"):
+        if acc_ty is None or (acc_ty.kind != "int" and not acc_ty.listish):
             raise PyanttError(
-                f"loop variable `{name}` must be int or list — {acc_ty.value if acc_ty else '?'} "
+                f"loop variable `{name}` must be int, list, str or bytes — "
+                f"{acc_ty.value if acc_ty else '?'} "
                 "accumulators are not supported in `for x in xs`",
                 loc,
             )
@@ -1016,14 +1019,14 @@ def analyze_list_for(
                 f"nonlinear accumulator `{name}` (e.g. `{name} *= k`) — {_STAGE1}",
                 loc,
             )
-        if acc_ty.kind == "list" and hits[0] != 0:
+        if acc_ty.listish and hits[0] != 0:
             raise PyanttError(
                 f"`{name}` accumulates by prepending — only `+=`/`= {name} + …` "
                 "(append) is supported for lists",
                 loc,
             )
         delta_terms = [(s, t) for i, (s, t) in enumerate(terms) if i != hits[0]]
-        if acc_ty.kind == "list" and any(s != 1 for s, _ in delta_terms):
+        if acc_ty.listish and any(s != 1 for s, _ in delta_terms):
             raise PyanttError(f"nonlinear accumulator `{name}` — {_STAGE1}", loc)
         d_names: set[str] = set()
         for _, t in delta_terms:
@@ -1036,9 +1039,9 @@ def analyze_list_for(
                 loc,
             )
         delta = _fold_terms(delta_terms, acc_ty.sort, loc)
-        if acc_ty.kind == "list":
+        if acc_ty.listish:
             op = "++"
-            if not acc_ty.args:
+            if acc_ty.kind == "list" and not acc_ty.args:
                 # `out = []` left the element type unknown — take it
                 # from the appended delta.
                 if delta.ty is not None and delta.ty.kind == "list" and delta.ty.args:

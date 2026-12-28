@@ -17,6 +17,9 @@ lowers contract-annotated functions to a small verification IR, renders
 | `int` (unbounded) | `ℤ`, the integers as a quotient of `ℕ × ℕ` pairs |
 | `bool` | `Bool` (a datatype, *not* a proposition) |
 | `float` | `RattleIeee.Float` (exact IEEE-754 binary64) |
+| `fractions.Fraction` | `native.Rat`'s `ℚ` (exact rationals) |
+| `str` | `List ℤ` of code points |
+| `bytes` | `List ℤ` (element bounds via `requires`, §3.3) |
 | `tuple[T, U, …]` (≥2 elements) | flat product `T × U × …` |
 | `Optional[T]` / `T \| None` | `std.Option`'s `Option T` |
 
@@ -25,9 +28,12 @@ lowers contract-annotated functions to a small verification IR, renders
 - Module-level `def` (not `async def`, not nested) decorated with
   `@pa.contract(...)` — the decorator call is mandatory.
 - Type annotations `-> int` / `-> float` / `-> bool` /
-  `-> tuple[int, bool, …]` / `-> Optional[int]` / `-> int | None` on
-  parameters and return; every parameter must be annotated. Nesting
-  works (`tuple[tuple[int, int], bool]`, `Optional[tuple[int, int]]`).
+  `-> tuple[int, bool, …]` / `-> Optional[int]` / `-> int | None` /
+  `-> Fraction` (`from fractions import Fraction`, or the
+  `fractions.Fraction` attribute form after `import fractions`) /
+  `-> str` / `-> bytes` on parameters and return; every parameter must
+  be annotated. Nesting works (`tuple[tuple[int, int], bool]`,
+  `Optional[tuple[int, int]]`, `list[Fraction]`, `Fraction | None`).
 - Assignments to plain names: `x = e`, `x: int = e`, `x += e` (and `-=`,
   `*=`, `//=`, `%=`, `**=`).
 - `return <expr>` on every path; bare `return` is rejected.
@@ -123,6 +129,36 @@ lowers contract-annotated functions to a small verification IR, renders
     literal `frozen=True`; every other keyword is rejected.
     `isinstance`, `dataclasses.replace`/`fields`/…, methods,
     `match`/`enum` sum types stay out of scope.
+- **`fractions.Fraction`**: `+ - * /`, unary `-`, comparisons
+  (`== != < <= > >=`), `abs`/`min`/`max`, and `**` with an **int
+  literal** exponent (`x ** 2` → `rpow x 2`; `x ** -1` → `1 / x`,
+  total — see §3.3). `int` operands promote exactly via `of_int`
+  (`x * 2`, `x + 1`). `Fraction(n, d)` literals emit `fraction n d`
+  with the sign on the numerator, `Fraction(x)` on an int promotes,
+  on a `Fraction` is the identity, and `Fraction()` is `0`.
+  `q.numerator`/`q.denominator`
+  read `num`/`of_nat (den …)` as `int`s (lowest-terms — §3.3). `//`,
+  `%`, mixing with `float` (in either direction, either sort of
+  expression), and non-literal `**` exponents are rejected. In
+  contracts the same ops lower to `radd`/`rsub`/`rmul`/`rdiv`,
+  `≡`/`rlt`/`rle` props and `reqb`/`rltb`/`rleb` Bool tests. Note the
+  `first_of` cascade can't read `rle`/`rlt` props (they aren't `ℤ`
+  `≤`) — `ensures` mentioning Fraction order needs `tactics=` naming
+  the `r`-prefixed `native.Rat` lemmas (`rle_refl`, `rle_trans`,
+  `radd_comm`, `radd_mono`, `rmul_nonneg`, `rlt_add_one`, …; e.g.
+  `tactics=pa.tactics("search rle_trans")` for a chain, or
+  `"grind (linear, rle_refl)"` for reflexivity).
+- **`str` and `bytes`**: literals lower to code-point lists
+  (`"ab"` → `[97, 98]` — `List ℤ`, `'a'` is `97`); `+` concatenates
+  (`s + t` → `s ++ t`), `pa.len(v.s)` / `len(s)` is the code-point
+  count, `v.s[i]` in contracts is `get_elem?` (an `Option` of the
+  code point), `for c in s` iterates code points (`c` is an `int`),
+  and `all(0 <= b and b <= 255 for b in v.data)` states byte bounds.
+  `s == t`/`s != t` in *contracts* is `≡`; in bodies it's rejected
+  like all list equality (no `Bool` decider). Everything else is out
+  of scope for v1: `str`/`bytes` methods (`upper`, `split`, …),
+  indexing in bodies, slices, `chr`/`ord`, f-strings, `in` tests, and
+  `str`/`bytes` concat with `list[int]`.
 
 ### Floats: semantic deltas
 
@@ -547,10 +583,14 @@ loop body, module-level `assert` (only statement-level
 `assert` inside contract bodies is meaningful), set/dict
 comprehensions and comprehensions over `range(…)` or with multiple
 `for` clauses (single-`for` list comprehensions work — §1), method
-calls other than `xs.append(e)`,
+calls other than `xs.append(e)` (so `str.upper`/`split`/…,
+`bytes.decode`/… are all out),
 `*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
-ints, shifts, float `**`/`//`/`%`, `math.*`, bare `x = None` (no
+ints, shifts, float `**`/`//`/`%`, `Fraction` `//`/`%` (rational
+floor/mod have no surface), `Fraction`/`float` mixing, non-literal
+`**` exponents on `Fraction`, `chr`/`ord`/`str(...)`/`bytes(...)`,
+slices, `math.*`, bare `x = None` (no
 inferable `Option` type), and body-level `==`/`!=` between two
 list values — no Bool decider exists for lists (element-wise
 equality is a proposition), so value equality on lists stays a
@@ -572,7 +612,7 @@ native code. The contrast is instructive.
 | | PyAnTT | Rattle |
 |---|---|---|
 | Surface language | Python subset | Rust-like: structs, enums, generics, traits, closures, iterators |
-| First-class types | `int` (`ℤ`), `bool`, `float`, `tuple[…]` (`×`), `Optional` (`Option`), `list[T]` (`List`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
+| First-class types | `int` (`ℤ`), `bool`, `float`, `Fraction` (`ℚ`), `str`/`bytes` (`List ℤ`), `tuple[…]` (`×`), `Optional` (`Option`), `list[T]` (`List`) | `u8`–`u64`, `usize`, `i32`, `f64`, `bool`, `String`, slices, `Vec`, `Option`, `Result`, user types |
 | State | None — pure functions, immutable params | Mutable heap and references; specs see `x.now`, `x.old`, `x.new` |
 | Control flow | `if`/`elif`/`else` + `for i in range(…)` + `for x in xs` (list spine) + `while` (user invariant + measure) + calls between contracted functions + self-/mutual recursion via `decreases=` | `for`, `while`, `loop`, `match`, recursion |
 | Termination | `for` fuel is `up (b - a)`; `while`/recursion fuel is `up <measure>` + decrease obligations (`f_size` per call site, `<f>_<label>_dec` per `while`) | Loop invariants + `loop-i-measure`; recursive `f-size` metrics |
@@ -722,6 +762,38 @@ Concrete failures this produces:
   `xs[0]` via `up` (literal negatives are rejected at parse). Python's
   `xs[-1]` = last element does **not** translate — there is no
   negative-indexing surface.
+- `Fraction`'s `/` is `native.Rat`'s **total** division: `x / 0`
+  computes a junk `𝟘` (`inv-zero : inv 𝟘 ≡ 𝟘`) where Python raises
+  `ZeroDivisionError` — put `pa.var.d != 0` in `requires` when it
+  matters. The same convention covers `x ** -k` (`1 / x**k`) and a
+  computed `Fraction(n, d)` (lowers to `of_int n / of_int d`; a
+  *literal* `d = 0` is rejected at parse).
+- `Fraction` values **auto-reduce**: `native.Rat` stores lowest
+  terms, so `Fraction(2, 4).denominator` reads `2` (not `4`) and
+  `≡` is value equality — `Fraction(1,2) == Fraction(2,4)` verifies.
+  That is exactly Python's semantics (`Fraction.__eq__` compares
+  values, `.numerator`/`.denominator` return reduced parts), but note
+  *why*: the model is the quotient `Frac/Same`, not a pair of ints.
+- `Fraction` never mixes with `float` — `x + 1.5`, `x == 0.5` are
+  rejected. Python would coerce to a `float` approximation; there is
+  no faithful `Float → ℚ` promotion and an approximate result is
+  worse than a rejected program.
+- `x ** 2 ≡ x * x`-style Fraction goals are **beyond the cascade**:
+  `rpow`'s clauses sit behind `native.Rat`'s `computes` unfolding,
+  which neither `omega`/`grind` entries nor `tactics=` can reach.
+  The op itself emits fine (`x ** 2` in a body verifies any spec the
+  goal doesn't re-derive); equalities about it go to `?` holes /
+  `pa.antt`. Likewise closed-literal equalities like
+  `Fraction(1,2) + Fraction(1,3) == Fraction(5,6)` — `≡` on ℚ compares
+  `den-pos` proof fields, so even `refl` fails; `sound`-based proofs
+  live in the manual channel.
+- `str` and `bytes` are `List ℤ` with **no element bounds modeled**:
+  a `bytes` parameter's elements are arbitrary ints unless the
+  contract `requires` them `0 ≤ b ≤ 255` (via `all(0 <= b and b <= 255
+  for b in v.data)` or the `pa.range` index form); `str` elements are
+  arbitrary ints likewise (Python's code-point range isn't enforced).
+  `"é"` lowers to `[233]` — multi-byte encodings, normalization and
+  locale concerns are all out of scope.
 
 ### 3.4 The escape hatch: manual proofs
 

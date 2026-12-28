@@ -132,7 +132,10 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   current surface — see `docs/subset.md` §1 before touching
   `contracts.py`/`frontend.py`.
 - `int` → AnTT `ℤ` (unbounded), `bool` → `Bool`, `float` →
-  `RattleIeee.Float`, `tuple[…]` → flat `×`, `Optional`/`T | None` →
+  `RattleIeee.Float`, `fractions.Fraction` → `native.Rat`'s `ℚ`,
+  `str`/`bytes` → `List ℤ` (code points — `Ty.STR`/`Ty.BYTES` are
+  `list`-sorted `Ty`s carrying an element `Ty.INT`; `ty.listish`
+  covers all three), `tuple[…]` → flat `×`, `Optional`/`T | None` →
   `Option`, `list[T]` → `List T`. Semantic deltas (`//`/`%` Euclidean vs Python floor,
   `x//0 == 0`, `**` literal-ℕ exponent, implicit `some` wrap in
   `-> T | None`) are documented in `docs/subset.md` §3.3 — keep them
