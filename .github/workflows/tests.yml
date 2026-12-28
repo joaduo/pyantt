@@ -1,0 +1,107 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast loop: AST/IR unit tests need no antt.
+  frontend:
+    name: frontend py${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv python install ${{ matrix.python }}
+      - run: uv sync --locked --python ${{ matrix.python }}
+      - run: uv run pytest tests/test_frontend.py -q
+
+  # Full suite incl. test_e2e.py, which shells out to a real `antt`.
+  # Two legs per Python: `pinned` builds antt at a fixed rattle commit,
+  # `latest` floats with upstream main — a red latest leg next to a green
+  # pinned one means upstream broke, not pyantt.
+  e2e:
+    name: e2e antt-${{ matrix.antt.name }} py${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13']
+        antt:
+          # Pinned rattle commit (main @ 2026-12-28) — bump deliberately.
+          - { name: pinned, ref: '3237c1496bb7566637d2bacf51c67d8c984d4e56' }
+          - { name: latest, ref: 'main' }
+    steps:
+      - uses: actions/checkout@v7
+
+      # Sparse checkout: only what `cargo build -p antt` and the runtime
+      # libs (std/native/solver + RattleIeee via rattle/logic/semantics)
+      # need — the monorepo is ~150 MB, this is ~90 MB.
+      - name: Checkout rattle
+        uses: actions/checkout@v7
+        with:
+          repository: anthropics/rattle
+          ref: ${{ matrix.antt.ref }}
+          path: rattle
+          fetch-depth: 1
+          sparse-checkout: |
+            /antt/Cargo.toml
+            /antt/Cargo.lock
+            /antt/rust-toolchain.toml
+            /antt/crates
+            /antt/kernels
+            /antt/tools/agda2antt
+            /antt/lib
+            /rattle/logic/semantics
+            /rattle/antt
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve antt revision
+        id: antt-sha
+        run: echo "sha=$(git -C rattle rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Cache only the ~48 MB binary, keyed by the resolved rattle SHA —
+      # never a partial restore-key hit, a wrong antt would silently
+      # change verdicts.
+      - name: Restore antt binary
+        id: antt-cache
+        uses: actions/cache@v6
+        with:
+          path: .cache/antt
+          key: antt-bin-v1-${{ runner.os }}-rattle-${{ steps.antt-sha.outputs.sha }}
+
+      - name: Build and stage antt
+        run: |
+          if [ "${{ steps.antt-cache.outputs.cache-hit }}" != "true" ]; then
+            # rust-toolchain.toml in rattle/antt pins nightly-2026-08-15;
+            # rustup auto-installs it on first cargo invocation.
+            (cd rattle/antt && cargo build --release --locked -p antt)
+            mkdir -p .cache/antt
+            cp rattle/antt/target/release/antt .cache/antt/antt
+          fi
+          chmod +x .cache/antt/antt
+          test -x .cache/antt/antt
+
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv python install ${{ matrix.python }}
+      - run: uv sync --locked --python ${{ matrix.python }}
+
+      - name: pytest
+        env:
+          ANTT_HOME: ${{ github.workspace }}/rattle/antt
+          ANTT_BIN: ${{ github.workspace }}/.cache/antt/antt
+        run: uv run pytest tests/ -q
