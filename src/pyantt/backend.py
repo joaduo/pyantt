@@ -879,7 +879,10 @@ class _Renderer:
         return "\n".join(lines)
 
     def _ty(self, ty: Ty) -> str:
-        if ty.kind == "int":
+        if ty.kind == "int" or ty.kind == "bint":
+            # `bint` (`class U8(int)`) is nominal in the source model but
+            # plain `ℤ` on the AnTT side — its bound lives in the
+            # generated contract clauses, never in the sort
             self.ctx.use("ℤ")  # type: ignore[union-attr]
             return "ℤ"
         if ty.kind == "float":

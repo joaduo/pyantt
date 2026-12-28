@@ -44,6 +44,7 @@ from .contracts import (
     FLOAT_ARITH_OPS,
     ContractContext,
     annotation_ty,
+    bounded_literal,
     field_access,
     float_arith,
     fraction_literal,
@@ -773,8 +774,12 @@ class BodyCompiler:
         of unknown element type is re-typed; a non-Optional term in an
         `Optional[T]` position is wrapped in `some` (the subset's implicit
         wrap — `return 5` in a `-> int | None` function means `Some 5`).
-        Everything else is a type error (or a sort check when `ty` is
-        untracked).
+        A `bint` (`class U8(int)`) expected type takes any `ℤ` term —
+        int↔bint interconvert freely since the bound certificate is
+        re-verified at the boundary — with int *literals* range-checked
+        eagerly (matching `tys_compatible`, the same applies
+        elementwise to tuple/option/list positions). Everything else is
+        a type error (or a sort check when `ty` is untracked).
         """
         if expected is None or term.ty == expected:
             return term
@@ -783,28 +788,69 @@ class BodyCompiler:
             if ty is not None and ty.kind == "option":
                 if not ty.args:
                     return Expr.none(expected, loc=term.loc)
-                if not expected.args or ty.args[0] == expected.args[0]:
-                    return term
+                if not expected.args or tys_compatible(ty.args[0], expected.args[0]):
+                    return dataclasses.replace(term, ty=expected)
             else:
                 inner = expected.args[0] if expected.args else None
-                if inner is None or ty is None or ty == inner:
+                if inner is None or ty is None:
                     if inner is not None and term.sort is not inner.sort:
                         raise PyanttError(
                             f"{desc}{expected.value}, got {term.sort.value}", loc
                         )
                     return Expr.some(term, ty=expected, loc=term.loc)
+                # `return e` in `-> Optional[T]` — wrap after `e` is
+                # applied to the payload's expected type (this is how
+                # `return 5` in `-> U8 | None` range-checks the literal)
+                return Expr.some(
+                    self._expect(term, inner, loc, desc), ty=expected,
+                    loc=term.loc,
+                )
             raise PyanttError(
                 f"{desc}{expected.value}, got {ty.value if ty else term.sort.value}",
                 loc,
             )
+        if expected.kind == "bint":
+            if term.sort is Sort.INT:
+                lo, hi = expected.bounds
+                if (
+                    term.kind == "const"
+                    and isinstance(term.value, int)
+                    and not lo <= term.value < hi
+                ):
+                    raise PyanttError(
+                        f"{desc}`{expected.value}` — the literal "
+                        f"{term.value} is outside its range {lo}..<{hi}",
+                        loc,
+                    )
+                return dataclasses.replace(term, ty=expected)
+            raise PyanttError(
+                f"{desc}{expected.value}, got "
+                f"{ty.value if ty else term.sort.value}",
+                loc,
+            )
         if expected.kind == "list" and ty is not None and ty.kind == "list":
-            if not ty.args or not expected.args or ty.args[0] == expected.args[0]:
+            if (
+                not ty.args
+                or not expected.args
+                or tys_compatible(ty.args[0], expected.args[0])
+            ):
                 if not ty.args and term.kind == "list":
                     # bare `[]` takes its element type from the context
                     return Expr.list(term.children, ty=expected, loc=term.loc)
-                return term
+                return dataclasses.replace(term, ty=expected)
             raise PyanttError(f"{desc}{expected.value}, got {ty.value}", loc)
+        if (
+            expected.kind == "tuple"
+            and ty is not None
+            and ty.kind == "tuple"
+            and tys_compatible(ty, expected)
+        ):
+            return dataclasses.replace(term, ty=expected)
         if ty is not None:
+            if tys_compatible(ty, expected):
+                # compatible-but-unequal types — `bint` widening to `int`
+                # and friends — carry the expected type forward
+                return dataclasses.replace(term, ty=expected)
             raise PyanttError(f"{desc}{expected.value}, got {ty.value}", loc)
         if term.sort is not expected.sort:
             raise PyanttError(
@@ -1199,6 +1245,16 @@ class BodyCompiler:
         if rec is not None:
             if isinstance(rec, str):
                 raise PyanttError(rec, loc)
+            if rec.kind == "bint":
+                # `U8(e)` — the bounded-int constructor narrows an int
+                # term; a literal must already be in range.
+                return bounded_literal(
+                    name, rec, node.args, node.keywords,
+                    lambda a, fty: self._value_in(
+                        a, env, fty, desc=f"`{name}` expects "
+                    ),
+                    loc,
+                )
             return record_literal(
                 name, rec, node.args, node.keywords,
                 lambda a, fty: self._value_in(
@@ -1300,6 +1356,14 @@ class BodyCompiler:
             ref, sig = payload
             return self._contract_call(ref, sig, display, node, env, loc)
         if kind == "record":
+            if payload.kind == "bint":
+                return bounded_literal(
+                    display, payload, node.args, node.keywords,
+                    lambda a, fty: self._value_in(
+                        a, env, fty, desc=f"`{display}` expects "
+                    ),
+                    loc,
+                )
             return record_literal(
                 display, payload, node.args, node.keywords,
                 lambda a, fty: self._value_in(

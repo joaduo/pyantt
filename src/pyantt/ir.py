@@ -55,13 +55,20 @@ class Ty:
     a ``@dataclass(frozen=True)`` is a ``"record"`` ``Ty`` whose identity
     is the class name (two records with the same fields are *not* equal —
     ``Point`` never satisfies an ``Account`` parameter).
+
+    A ``class U8(int)`` with ``__pa_bounds__ = (lo, hi)`` is a
+    ``"bint"`` ``Ty``: a bounded-int newtype, nominal like a record.
+    Its values are still ``ℤ`` — the bounds surface only as generated
+    ``lo ≤ x``/``x < hi`` contract clauses at function boundaries, never
+    in the sort or the rendering.
     """
 
-    kind: str  # "int"|"bool"|"float"|"tuple"|"option"|"list"|"record"|"rat"|"str"|"bytes"
+    kind: str  # "int"|"bool"|"float"|"tuple"|"option"|"list"|"record"|"rat"|"str"|"bytes"|"bint"
     args: tuple["Ty", ...] = ()
-    name: str = ""  # record/namedtuple class name ("" for plain types)
+    name: str = ""  # record/namedtuple/bint class name ("" for plain types)
     fields: tuple[str, ...] = ()  # field names in declaration order
-    module: str = ""  # defining module for record/namedtuple types
+    module: str = ""  # defining module for record/namedtuple/bint types
+    bounds: tuple[int, int] = ()  # (lo, hi) half-open range for "bint"
 
     INT: ClassVar["Ty"]
     BOOL: ClassVar["Ty"]
@@ -73,18 +80,20 @@ class Ty:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Ty):
             return NotImplemented
-        if self.kind == "record" or other.kind == "record":
+        if self.kind in ("record", "bint") or other.kind in ("record", "bint"):
+            # nominal types: identity is the defining class, not the shape
             return (
                 self.kind == other.kind
                 and self.name == other.name
                 and self.module == other.module
                 and self.args == other.args
+                and self.bounds == other.bounds
             )
         return self.kind == other.kind and self.args == other.args
 
     def __hash__(self) -> int:
-        if self.kind == "record":
-            return hash((self.kind, self.name, self.module, self.args))
+        if self.kind in ("record", "bint"):
+            return hash((self.kind, self.name, self.module, self.args, self.bounds))
         return hash((self.kind, self.args))
 
     @property
@@ -100,6 +109,7 @@ class Ty:
             "rat": Sort.RAT,
             "str": Sort.LIST,
             "bytes": Sort.LIST,
+            "bint": Sort.INT,
         }[self.kind]
 
     @property
@@ -144,6 +154,12 @@ class Ty:
         return Ty("record", tuple(args), name=name, fields=tuple(fields), module=module)
 
     @staticmethod
+    def bounded(name: str, lo: int, hi: int, module: str = "") -> "Ty":
+        """A ``class X(int)`` with ``__pa_bounds__ = (lo, hi)`` — a
+        bounded-int newtype: nominal, ``ℤ``-sorted, range ``[lo, hi)``."""
+        return Ty("bint", (), name=name, module=module, bounds=(lo, hi))
+
+    @staticmethod
     def option(inner: "Ty | None" = None) -> "Ty":
         return Ty("option", () if inner is None else (inner,))
 
@@ -183,11 +199,20 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
     """
     if l is None or r is None or l == r:
         return True
-    return (
-        l.kind == r.kind
-        and l.kind in ("option", "list")
-        and (not l.args or not r.args)
-    )
+    if l.kind in ("int", "bint") and r.kind in ("int", "bint"):
+        # bounded ints and plain ints are all ℤ — a `bint`'s bound is a
+        # contract-level certificate re-verified wherever a boundary
+        # demands it, so the types interconvert freely
+        return True
+    if l.kind != r.kind:
+        return False
+    if l.kind == "tuple":
+        return len(l.args) == len(r.args) and all(
+            tys_compatible(a, b) for a, b in zip(l.args, r.args)
+        )
+    if l.kind in ("option", "list"):
+        return not l.args or not r.args or tys_compatible(l.args[0], r.args[0])
+    return False
 
 
 # IR node kinds (Expr.kind):
@@ -572,6 +597,8 @@ def dead_expr(ty: Ty) -> Expr:
     `get_or xs (length xs - 1)` in list-loop last-element reads."""
     if ty.kind == "int":
         return Expr.const(0)
+    if ty.kind == "bint":
+        return Expr.const(ty.bounds[0])  # `lo` — an in-range inhabitant
     if ty.kind == "bool":
         return Expr.const(False)
     if ty.kind == "float":

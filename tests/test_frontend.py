@@ -7,7 +7,14 @@ import pytest
 from pyantt import backend
 from pyantt.errors import PyanttError
 from pyantt.frontend import parse_file
-from pyantt.ir import CalleeRef, ListLoopHelper, Sort, Ty, WhileLoopHelper
+from pyantt.ir import (
+    CalleeRef,
+    ListLoopHelper,
+    Sort,
+    Ty,
+    WhileLoopHelper,
+    tys_compatible,
+)
 
 
 def write(tmp_path, source: str, name: str = "example.py"):
@@ -6071,3 +6078,318 @@ def f() -> str:
     antt = files["src/example.antt"]
     assert "f : List ℤ" in antt
     assert "[ (of_nat 104), (of_nat 105) ]" in antt
+
+
+# ---------------------------------------------------------------------------
+# Stage E13: bounded-int wrappers — `class X(int)` with `__pa_bounds__`
+# ---------------------------------------------------------------------------
+
+_BINT_SRC = """
+import pyantt as pa
+v = pa.var
+
+class U8(int):
+    __pa_bounds__ = (0, 256)
+
+class I8(int):
+    __pa_bounds__ = (-128, 128)
+"""
+
+
+def _bound_cmp(e, value, lo_or_hi, var_name):
+    """Shape-check one generated `lo ≤ x`/`x < hi` clause."""
+    assert e.kind == "cmp" and e.value == value
+    const, term = e.children if value == "<=" else (e.children[1], e.children[0])
+    assert const.kind == "const" and const.value == lo_or_hi
+    return term
+
+
+def test_bint_param_is_bint_ty(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract(ensures=True)
+def f(x: U8) -> int:
+    return x
+"""))
+    ty = fns[0].params[0].ty
+    assert ty.kind == "bint" and ty.name == "U8"
+    assert ty.bounds == (0, 256) and ty.sort is Sort.INT
+    # nominal — a `bint` is not `int`, and two same-bounds classes differ
+    assert ty != Ty.INT
+    assert ty == Ty.bounded("U8", 0, 256, module="example")
+    assert ty != Ty.bounded("U8", 0, 256, module="other")
+    assert ty != Ty.bounded("U16", 0, 256, module="example")
+    # but `int` and bounded ints interconvert at boundaries
+    assert tys_compatible(ty, Ty.INT) and tys_compatible(Ty.INT, ty)
+
+
+def test_bint_bound_requires_and_ensures(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract(requires=v.a < v.b, ensures=True)
+def f(a: U8, b: U8, p: I8) -> int:
+    return a
+"""))
+    req = fns[0].requires
+    # generated bound clauses precede the user-written requires
+    assert len(req) == 7
+    assert _bound_cmp(req[0], "<=", 0, "a").value == "a"
+    assert _bound_cmp(req[1], "<", 256, "a").value == "a"
+    assert _bound_cmp(req[2], "<=", 0, "b").value == "b"
+    assert _bound_cmp(req[3], "<", 256, "b").value == "b"
+    assert _bound_cmp(req[4], "<=", -128, "p").value == "p"
+    assert _bound_cmp(req[5], "<", 128, "p").value == "p"
+    assert req[6].value == "<"  # the user clause `a < b`
+
+
+def test_bint_return_ensures(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: U8) -> U8:
+    return x
+"""))
+    ens = fns[0].ensures
+    assert len(ens) == 2
+    assert _bound_cmp(ens[0], "<=", 0, "result").kind == "result"
+    assert _bound_cmp(ens[1], "<", 256, "result").kind == "result"
+
+
+def test_bint_ctor_narrows(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: int) -> U8:
+    y = U8(x)
+    return y
+"""))
+    body = fns[0].body
+    assert body.kind == "var" and body.ty.kind == "bint" and body.ty.name == "U8"
+
+
+def test_bint_ctor_literal_range(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f() -> U8:
+    return U8(255)
+"""))
+    assert fns[0].body.ty.name == "U8"
+    with pytest.raises(PyanttError, match="outside the type's range"):
+        parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f() -> U8:
+    return U8(300)
+""", "b2.py"))
+    with pytest.raises(PyanttError, match="outside the type's range"):
+        parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f() -> U8:
+    return U8(-1)
+""", "b3.py"))
+    # negative literals are in range for a signed wrapper
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f() -> I8:
+    return I8(-5)
+""", "ok.py"))
+    assert fns[0].body.ty.name == "I8"
+
+
+def test_bint_ctor_arity_and_sort(tmp_path):
+    with pytest.raises(PyanttError, match="exactly one argument"):
+        parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f() -> U8:
+    return U8(3, 4)
+"""))
+    with pytest.raises(PyanttError, match="expects int, got bool"):
+        parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f() -> U8:
+    return U8(True)
+""", "b2.py"))
+
+
+def test_bint_annassign_literal(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: int) -> U8:
+    y: U8 = 7
+    return y
+"""))
+    assert fns[0].body.ty.name == "U8"
+    with pytest.raises(PyanttError, match="annotated `U8` — the literal 300 is outside"):
+        parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: int) -> int:
+    y: U8 = 300
+    return y
+""", "b2.py"))
+
+
+def test_bint_bool_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="annotated U8, got bool"):
+        parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: int) -> int:
+    y: U8 = True
+    return y
+"""))
+
+
+def test_bint_widens_to_int(tmp_path):
+    """A `bint` value serves an `int` position — `-> int` returning a U8
+    term and `int = U8` assignments both pass."""
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: U8) -> int:
+    y: int = x
+    return y + 5
+"""))
+    assert fns[0].return_ty is Ty.INT
+
+
+def test_bint_missing_bounds_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="bounded-int wrappers declare"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+class NoBounds(int):
+    pass
+
+@pa.contract()
+def f(x: NoBounds) -> int:
+    return x
+"""))
+
+
+def test_bint_bad_bounds_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="needs `lo < hi`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+class BadBounds(int):
+    __pa_bounds__ = (256, 0)
+
+@pa.contract()
+def f(x: BadBounds) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="must be int literals"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+class NonLit(int):
+    __pa_bounds__ = (0, 2 ** 8)
+
+@pa.contract()
+def f(x: NonLit) -> int:
+    return x
+""", "b2.py"))
+
+
+def test_bint_tuple_component_bounds(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(p: tuple[U8, int]) -> int:
+    return p[1]
+"""))
+    req = fns[0].requires
+    assert len(req) == 2
+    for e, value, k in ((req[0], "<=", 0), (req[1], "<", 256)):
+        term = _bound_cmp(e, value, k, "p")
+        assert term.kind == "proj" and term.value == 0
+        assert term.ty.kind == "bint"
+
+
+def test_bint_option_bounds(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: U8 | None) -> int:
+    return 0
+"""))
+    req = fns[0].requires
+    assert len(req) == 2 and all(e.kind == "por" for e in req)
+    # each clause is `(x ≡ none) ⊎ bound(get_or x dead)`
+    assert req[0].children[0].value == "=="
+    bound = req[0].children[1]
+    assert bound.value == "<=" and bound.children[1].kind == "oget"
+    assert bound.children[1].ty.name == "U8"
+
+
+def test_bint_list_element_bounds(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(xs: list[U8]) -> int:
+    return 0
+"""))
+    req = fns[0].requires
+    assert len(req) == 2 and all(e.kind == "forall" for e in req)
+    bound = req[0].children[2]
+    assert bound.value == "<=" and bound.children[1].kind == "getor"
+    assert bound.children[1].ty.name == "U8"
+
+
+def test_bint_in_namedtuple_field(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+from typing import NamedTuple
+
+class P(NamedTuple):
+    v: U8
+    n: int
+
+@pa.contract()
+def f(p: P) -> int:
+    return p.n
+"""))
+    req = fns[0].requires
+    assert len(req) == 2
+    term = _bound_cmp(req[0], "<=", 0, "p")
+    assert term.kind == "proj" and term.value == 0
+
+
+def test_bint_in_contract_exprs(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract(requires=v.x < 256, ensures=U8(v.result) >= 0)
+def f(x: int) -> U8:
+    return U8(x)
+"""))
+    # `U8(…)` in a contract narrows the term to the wrapper type
+    assert fns[0].ensures[0].children[0].ty.name == "U8"
+
+
+def test_bint_recursion_auto_measure(tmp_path):
+    """A `ℤ`-sorted `bint` param is the default `decreases` measure."""
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def countdown(n: U8) -> U8:
+    if n == 0:
+        return 0
+    return countdown(U8(n - 1))
+"""))
+    d = fns[0].decreases
+    assert d is not None and d.kind == "var" and d.value == "n"
+
+
+def test_bint_render_smoke(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract(requires=v.a + v.b < 256)
+def add(a: U8, b: U8) -> U8:
+    return a + b
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "pub add : ℤ → ℤ → ℤ" in antt
+    # bound clauses render as `≤` telescopes, params then result
+    assert "((𝟘 ≤ a)) → ((a < of_nat 256))" in antt
+    assert "((𝟘 ≤ add a b)) × ((add a b < of_nat 256))" in antt
+    # no record decl is emitted for the wrapper
+    assert "pub record" not in antt
+
+
+def test_bint_render_option_and_list(tmp_path):
+    fns = parse_file(write(tmp_path, _BINT_SRC + """
+@pa.contract()
+def f(x: U8 | None) -> U8 | None:
+    return x
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "Option ℤ → Option ℤ" in antt
+    assert "(x ≡ none) ⊎ (𝟘 ≤ get_or (x) (𝟘))" in antt

@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Iterable
 
 from .body import BodyCompiler
-from .contracts import ContractContext, annotation_ty, translate_contract, _translate
+from .contracts import (
+    ContractContext,
+    _int_literal,
+    _translate,
+    annotation_ty,
+    bound_clauses,
+    translate_contract,
+)
 from .errors import Loc, PyanttError
 from .imports import Import, ModuleIndex, scan_imports
 from .ir import (
@@ -42,7 +49,7 @@ class _Unit:
     name: str  # dotted module name relative to the root
     path: Path
     bindings: dict[str, Import]  # top-level import bindings
-    records: dict[str, "Ty | str"]  # record classes -> Ty or rejection
+    records: dict[str, "Ty | str"]  # type classes (records/bints) -> Ty or rejection
     sigs: dict[str, Signature]  # @pyantt.contract functions by python name
     spec_sigs: dict[str, tuple[Param, ...]]  # @pa.spec/@pa.lemma by emitted name
     defs: set[str]  # all top-level def/class/assigned names (diagnostics)
@@ -440,7 +447,9 @@ def _link_groups(functions: list[Function]) -> list[Function]:
                     )
         decreases = fn.decreases
         if decreases is None:
-            first_int = next((p for p in fn.params if p.ty is Ty.INT), None)
+            first_int = next(
+                (p for p in fn.params if p.ty.sort is Sort.INT), None
+            )
             if first_int is None:
                 raise PyanttError(
                     f"`{fn.name}` is mutually recursive ({names}) — "
@@ -448,7 +457,7 @@ def _link_groups(functions: list[Function]) -> list[Function]:
                     "default the measure to)",
                     fn.loc,
                 )
-            decreases = Expr.var(first_int.name, Ty.INT, loc=first_int.loc)
+            decreases = Expr.var(first_int.name, first_int.ty, loc=first_int.loc)
         out.append(dataclasses.replace(fn, group=group, decreases=decreases))
     return out
 
@@ -643,10 +652,12 @@ def _record_types(
     bindings: dict[str, Import],
     pkg: _Package,
 ) -> "dict[str, Ty | str]":
-    """Module-level record classes -> their `Ty`s (or rejection messages).
+    """Module-level type classes -> their `Ty`s (or rejection messages).
 
     `class X(NamedTuple)` maps onto the tuple sort (`×`); a
-    `@dataclass(frozen=True)` class maps onto an AnTT `record`. Classes
+    `@dataclass(frozen=True)` class maps onto an AnTT `record`; a
+    `class X(int)` carrying `__pa_bounds__` is a bounded-int wrapper
+    (`bint` — nominal `ℤ` values plus generated range clauses). Classes
     decorated `@dataclass` without a literal `frozen=True` (and records
     with field defaults/`InitVar`s) are kept as rejection entries so
     naming them in an annotation reports a clear error; unrelated class
@@ -662,6 +673,16 @@ def _record_types(
         )
         dc = _dataclass_decorator(node, dc_names, dc_aliases)
         if not is_nt and dc is None:
+            # `class X(int)` carrying `__pa_bounds__` — a bounded-int
+            # wrapper (newtype): the class registers a `bint` `Ty` (or
+            # the rejection raised when it is named).
+            if (
+                len(node.bases) == 1
+                and isinstance(node.bases[0], ast.Name)
+                and node.bases[0].id == "int"
+                and not node.keywords
+            ):
+                out[node.name] = _bounded_int_class(node, module_name)
             continue
         if is_nt:
             if len(node.bases) != 1 or node.keywords:
@@ -715,6 +736,54 @@ def _record_types(
                 node, "dataclass", out, bindings, pkg, module_name
             )
     return out
+
+
+def _pa_bounds(node: ast.expr) -> "tuple[int, int] | str":
+    """`(lo, hi)` from a `__pa_bounds__` literal — the half-open range a
+    bounded-int wrapper inhabits — or the rejection message."""
+    if (
+        not isinstance(node, (ast.Tuple, ast.List))
+        or len(node.elts) != 2
+    ):
+        return (
+            "`__pa_bounds__` must be a `(<lo>, <hi>)` pair of int "
+            "literals — the half-open range `lo ≤ x < hi`"
+        )
+    lo = _int_literal(node.elts[0])
+    hi = _int_literal(node.elts[1])
+    if lo is None or hi is None:
+        return "`__pa_bounds__` bounds must be int literals"
+    if not lo < hi:
+        return "`__pa_bounds__` needs `lo < hi`"
+    return (lo, hi)
+
+
+def _bounded_int_class(node: ast.ClassDef, module_name: str) -> "Ty | str":
+    """`class X(int)` with `__pa_bounds__ = (lo, hi)` -> a bounded-int
+    `Ty` (`bint`), or the rejection raised when the class is named.
+    Other class members are ignored — an `int` subclass's attributes
+    can't be referenced through the verification model anyway.
+    """
+    bounds: tuple[int, int] | None = None
+    for st in node.body:
+        if isinstance(st, (ast.Assign, ast.AnnAssign)):
+            target = st.targets[0] if isinstance(st, ast.Assign) else st.target
+            value = st.value
+            if (
+                isinstance(target, ast.Name)
+                and target.id == "__pa_bounds__"
+                and value is not None
+            ):
+                res = _pa_bounds(value)
+                if isinstance(res, str):
+                    return res
+                bounds = res
+    if bounds is None:
+        return (
+            f"`int` subclass `{node.name}` can't be a type — bounded-int "
+            "wrappers declare `__pa_bounds__ = (<lo>, <hi>)`"
+        )
+    return Ty.bounded(node.name, bounds[0], bounds[1], module=module_name)
 
 
 def _spec_decorator(
@@ -1086,9 +1155,10 @@ def _extract_function(
         )
 
     # Self-recursion is allowed when a measure is available: explicit
-    # `decreases=`, or the auto-default first `int` parameter.
+    # `decreases=`, or the auto-default first `ℤ`-sorted parameter
+    # (`int` and bounded-int wrappers both count).
     allow_recursion = decreases_ir is not None or any(
-        p.ty is Ty.INT for p in param_list
+        p.ty.sort is Sort.INT for p in param_list
     )
     body_compiler = BodyCompiler(
         params, return_ty, symbols=unit.sigs, self_name=node.name,
@@ -1125,6 +1195,25 @@ def _extract_function(
         unit, pkg, in_requires=False,
     )
 
+    # A `class X(int)` with `__pa_bounds__` contributes its range as
+    # generated boundary clauses: parameters gain `lo ≤ x`/`x < hi`
+    # requires, the return `lo ≤ f(…)`/`f(…) < hi` ensures — and every
+    # caller must discharge them at the call site. Nested positions
+    # (tuple components, record fields, Optional payloads, list
+    # elements) contribute the corresponding accessor-level clauses.
+    requires_ir = (
+        *(
+            c
+            for p in param_list
+            for c in bound_clauses(p.ty, Expr.var(p.name, p.ty, loc=p.loc))
+        ),
+        *requires_ir,
+    )
+    ensures_ir = (
+        *ensures_ir,
+        *bound_clauses(return_ty, Expr.result(return_ty, loc=loc)),
+    )
+
     self_ref = CalleeRef(unit.name, node.name)
     calls: set[CalleeRef] = set()
     _call_names(body, calls)
@@ -1144,9 +1233,9 @@ def _extract_function(
                 )
             calls |= delta_calls
     if self_ref in calls and decreases_ir is None:
-        # auto-default: the first `int` parameter is the measure
-        first_int = next(p for p in param_list if p.ty is Ty.INT)
-        decreases_ir = Expr.var(first_int.name, Ty.INT, loc=first_int.loc)
+        # auto-default: the first `ℤ`-sorted parameter is the measure
+        first_int = next(p for p in param_list if p.ty.sort is Sort.INT)
+        decreases_ir = Expr.var(first_int.name, first_int.ty, loc=first_int.loc)
     if tactics is not None and self_ref in calls:
         raise PyanttError(
             "`tactics=` is not supported on recursive functions — the "

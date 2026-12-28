@@ -993,7 +993,7 @@ def analyze_list_for(
         if r.kind == "var" and r.value == LOOP_ACC + name:
             continue  # effectively unchanged (e.g. `x = x`)
         acc_ty = env[name].ty
-        if acc_ty is None or (acc_ty.kind != "int" and not acc_ty.listish):
+        if acc_ty is None or (acc_ty.kind not in ("int", "bint") and not acc_ty.listish):
             raise PyanttError(
                 f"loop variable `{name}` must be int, list, str or bytes — "
                 f"{acc_ty.value if acc_ty else '?'} "

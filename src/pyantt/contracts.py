@@ -23,6 +23,8 @@ Where a proposition is expected, a ``bool`` coerces via ``b ≡ true``; an
 from __future__ import annotations
 
 import ast
+import dataclasses
+import itertools
 from pathlib import Path
 
 from .errors import Loc, PyanttError
@@ -44,8 +46,8 @@ CONTRACT_CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.
 
 _ANNOTATION_WHAT = (
     "`int`, `float`, `bool`, `str`, `bytes`, `fractions.Fraction`, "
-    "`tuple[T, …]`, `list[T]`, `Optional[T]`/`T | None`, a `NamedTuple` "
-    "or a frozen dataclass"
+    "`tuple[T, …]`, `list[T]`, `Optional[T]`/`T | None`, a `NamedTuple`, "
+    "a frozen dataclass or an `int` subclass with `__pa_bounds__`"
 )
 
 
@@ -249,7 +251,7 @@ def _module_ty(mod: str, attr: str, what: str, loc: Loc, pkg) -> Ty:
     if kind == "unknown":
         raise PyanttError(f"module `{mod}` has no `{attr}`", loc)
     raise PyanttError(
-        f"`{mod}.{attr}` is not a record type — it can't annotate {what}",
+        f"`{mod}.{attr}` is not a supported type — it can't annotate {what}",
         loc,
     )
 
@@ -357,6 +359,116 @@ def record_literal(
 def is_none_literal(node: ast.expr) -> bool:
     """Whether an AST node is the literal `None`."""
     return isinstance(node, ast.Constant) and node.value is None
+
+
+def _has_bint(ty: Ty) -> bool:
+    """Whether `ty` contains a bounded-int position anywhere."""
+    return ty.kind == "bint" or any(_has_bint(a) for a in ty.args)
+
+
+def bound_clauses(ty: Ty, e: Expr) -> list[Expr]:
+    """Generated `lo ≤ ·`/`· < hi` PROP clauses for the bounded-int
+    (`class X(int)` with `__pa_bounds__`) positions inside `ty`, applied
+    to the term `e` (a `var` for a parameter's requires, a `result` for
+    the ensures).
+
+    Direct annotations contribute `(lo ≤ e)` and `(e < hi)`; tuple and
+    record components recurse through `.j`/`attr` projections;
+    `Optional[U8]` wraps each inner clause as `(e ≡ none) ⊎ <clause>`
+    over the `get_or` payload; `list[U8]` elements quantify as
+    `(i : ℤ) → 0 ≤ i → i < len e → <clause>` over the `get_or` payload —
+    the same encoding `all(... for x in v.xs)` desugars to.
+    """
+    counter = itertools.count()
+
+    def walk(t: Ty, term: Expr) -> list[Expr]:
+        if t.kind == "bint":
+            lo, hi = t.bounds
+            return [
+                Expr("cmp", Sort.PROP, value="<=",
+                     children=(Expr.const(lo), term), loc=term.loc),
+                Expr("cmp", Sort.PROP, value="<",
+                     children=(term, Expr.const(hi)), loc=term.loc),
+            ]
+        if t.kind == "tuple" and t.args:
+            return [
+                c for i, a in enumerate(t.args)
+                for c in walk(a, Expr.proj(term, i))
+            ]
+        if t.kind == "record" and t.args:
+            return [
+                c for f, a in zip(t.fields, t.args)
+                for c in walk(a, Expr.attr(term, f))
+            ]
+        if t.kind == "option" and t.args and _has_bint(t.args[0]):
+            inner = t.args[0]
+            payload = Expr(
+                "oget", inner.sort,
+                children=(term, dead_expr(inner)), loc=term.loc, ty=inner,
+            )
+            not_none = Expr(
+                "cmp", Sort.PROP, value="==",
+                children=(term, Expr.none(term.ty)), loc=term.loc,
+            )
+            return [
+                Expr("por", Sort.PROP, children=(not_none, c), loc=term.loc)
+                for c in walk(inner, payload)
+            ]
+        if t.listish and t.args and _has_bint(t.args[0]):
+            inner = t.args[0]
+            b = f"__b{next(counter)}"
+            elem = Expr(
+                "getor", inner.sort,
+                children=(term, Expr.var(b, Ty.INT), dead_expr(inner)),
+                loc=term.loc, ty=inner,
+            )
+            hi = Expr("len", Sort.INT, children=(term,), loc=term.loc, ty=Ty.INT)
+            return [
+                Expr.forall(b, Expr.const(0), hi, c, loc=term.loc)
+                for c in walk(inner, elem)
+            ]
+        return []
+
+    return walk(ty, e)
+
+
+def bounded_literal(
+    name: str,
+    ty: Ty,
+    args: list[ast.expr],
+    keywords: list[ast.keyword],
+    translate: "Callable[[ast.expr, Ty], Expr]",
+    loc: Loc,
+) -> Expr:
+    """`U8(e)` — the bounded-int constructor: narrows an int term to the
+    wrapper type `ty` (a ``"bint"``). One positional argument; an int
+    literal must already be in range (a symbolic out-of-range value is
+    rejected by the generated boundary clauses instead — the constructor
+    itself carries no runtime check, matching `int(e)`).
+    """
+    if keywords or any(isinstance(a, ast.Starred) for a in args):
+        raise PyanttError(f"`{name}` takes positional arguments only", loc)
+    if len(args) != 1:
+        raise PyanttError(
+            f"`{name}` takes exactly one argument, got {len(args)}", loc
+        )
+    term = translate(args[0], Ty.INT)
+    if term.sort is not Sort.INT:
+        raise PyanttError(
+            f"`{name}` takes an int argument (got "
+            f"{term.ty.value if term.ty else term.sort.value})",
+            Loc.from_node(args[0]),
+        )
+    lo, hi = ty.bounds
+    if term.kind == "const" and not lo <= int(term.value) < hi:
+        raise PyanttError(
+            f"`{name}({term.value})` is outside the type's range "
+            f"{lo}..<{hi}",
+            Loc.from_node(args[0]),
+        )
+    if term.ty != ty:
+        term = dataclasses.replace(term, ty=ty)
+    return term
 
 
 def _union_parts(node: ast.expr) -> list[ast.expr]:
@@ -1235,6 +1347,11 @@ def _symbol_spec_call(
             children=_spec_args(display, params, node, ctx, loc), loc=loc,
         )
     if kind == "record":
+        if payload.kind == "bint":
+            return bounded_literal(
+                display, payload, node.args, node.keywords,
+                lambda a, _fty: _translate(a, ctx), loc,
+            )
         return record_literal(
             display, payload, node.args, node.keywords,
             lambda a, _fty: _translate(a, ctx), loc,
@@ -1333,6 +1450,12 @@ def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
     if rec is not None:
         if isinstance(rec, str):
             raise PyanttError(rec, loc)
+        if rec.kind == "bint":
+            # `U8(e)` — the bounded-int constructor narrows an int term.
+            return bounded_literal(
+                name, rec, node.args, node.keywords,
+                lambda a, _fty: _translate(a, ctx), loc,
+            )
         # `Point(a, b)` / `Account(f=…, …)` — a record literal (a `×`
         # literal for a NamedTuple) inside a contract.
         return record_literal(
