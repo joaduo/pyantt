@@ -357,9 +357,10 @@ v1 restrictions — rejected at compile time with a source location:
 `break`/`continue`/`return`/`else` inside or on the `while`, a nested
 `while`/`for`, `assert` or calls to contract functions inside, and a
 body assigning no pre-bound variable. Names bound only inside the loop
-are unbound after it (zero-iteration semantics). Invariants beyond the
-`omega`/`grind` cascade — nonlinear shapes like `2s ≡ i(i−1)` — fail
-at `<f>_<label>_pres` with a counterexample; the manual channel
+are unbound after it (zero-iteration semantics). Nonlinear invariant
+steps — `2s ≡ i(i+1)`-style — route through the solver channel
+(§3.2): `<f>_<label>_pres`/`_dec` get `nlinarith` with the invariant
+and loop condition as facts. Beyond both solvers, the manual channel
 (`--holes` + hand-filled `?`, `@pa.lemma` facts) is the fallback.
 
 ### Calls: semantics worth knowing
@@ -515,11 +516,25 @@ The contract language only sees parameters, `result`, `old`, `all`,
 
 ### 3.2 Automation gaps — the property is statable but the tactic fails
 
-Every spec is discharged by
+Most spec proofs are discharged by
 `first_of (omega (linear[, division]…), grind (linear[, division]…))`
 — plus any `@pa.lemma` proofs of the module as always-on entries, or
 a verbatim override via `tactics=` (§1). Understanding exactly what
 those tactics read explains most failures.
+
+**Nonlinear goals go to the bundled solver library.** A `×`-conjunct
+of a spec (or an `assert`/`measure`/while-invariant goal) whose int
+terms multiply or power two non-constant subterms is not given to the
+cascade at all: it becomes a solver-lib call — `ring (reify atoms) tt`
+for a bare `≡`, else `nlinarith (over ℤ_linear & <facts>) (reify
+atoms) found tt`, where `<facts>` are the readable requires/path
+binders (`×` binders appear as projections `h.0`, `h.1`, …).
+`reify` abstracts everything else — calls, `cond`, collection reads —
+as opaque atoms, so `mono x y ≥ 0` under `x,y ≥ 0` proves, and a
+conjunct that still needs case splits stays on the cascade (extended
+with `search positive`). Specs proved as a `let`-script (contract or
+loop calls in the body) always keep the cascade: `let`-bound `en`
+facts are out of `reify`'s reach.
 
 **`omega` reads linear arithmetic.** With the `linear` ruleset it sees
 through the `ℤ` encoding (`up`, `down`, `of_nat`, `𝟘`, `𝟙`) and proves
@@ -536,9 +551,12 @@ imported rulesets. Its budget is finite (a step limit per call).
 
 Concrete failures this produces:
 
-- **Nonlinear arithmetic.** `ensures=pa.result >= pa.x * pa.x` for
-  `x ** 2` needs `x^2 = x·x` — a ring identity `omega` cannot use and
-  `grind` will not multiply out. True, statable, rejected.
+- **Nonlinear arithmetic past `nlinarith`.** The solver channel
+  covers polynomial identities and sign reasoning over products, but
+  not facts that need a chosen product hint — `x² − 2xy + y² ≥ 0`
+  needs `square (x−y)` — or any real reasoning about `/`, `//`, `%`
+  (reify makes them atoms), `getelem`, or callee/`loopcall` results.
+  The manual channel remains the fallback.
 - **Disjunctions from order.** `x ≤ y → (x < y) ⊎ (x ≡ y)` (trichotomy
   for `ℤ`) was *rejected* in testing: it is true, but closing it needs a
   case split on the underlying `ℕ` comparison that the `linear` ruleset

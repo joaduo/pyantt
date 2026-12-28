@@ -5,9 +5,11 @@
 registers the proof as a tactic entry in every generated spec of the
 module — the solver can then instantiate it wherever needed.
 
-`fourth` is the payoff: `0 <= x*x*x*x` is a nonlinear-product goal the
-default `omega`/`grind` cascade cannot close alone; the `sq_nonneg`
-lemma gives `grind` the rule it instantiates at `x*x`.
+Since Stage E6 the nonlinear channel proves `fourth` directly
+(`nlinarith` closes `0 <= x*x*x*x`); the `sq_nonneg` lemma remains as
+an always-on cascade entry — the payoff mechanism for goals outside
+every solver's reach — and `fourth_custom` shows `tactics=` picking
+the cascade by hand.
 """
 
 import pyantt as pa
@@ -32,7 +34,7 @@ def bump(x: int) -> int:
 
 @pa.contract(ensures=nonneg(pa.var.result))
 def fourth(x: int) -> int:
-    """Needs the lemma: grind instantiates `sq_nonneg` at `x*x`."""
+    """`nlinarith` closes `0 <= x*x*x*x` via the solver channel."""
     return x * x * x * x
 
 

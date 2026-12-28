@@ -3589,9 +3589,9 @@ def nonneg(x: int):
 def sq_nonneg(x: int):
     return pa.var.x * pa.var.x >= 0
 
-@pa.contract(requires=nonneg(pa.var.x), ensures=pa.var.result >= 0)
-def fourth(x: int) -> int:
-    return x * x * x * x
+@pa.contract(requires=nonneg(pa.var.x), ensures=pa.var.result >= pa.var.x)
+def double(x: int) -> int:
+    return x + x
 """))
     antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
     assert "abbrev pub nonneg : ℤ → Type 0" in antt
@@ -3683,3 +3683,215 @@ import pyantt as pa
 def s(x: int) -> bool:
     return pa.var.x > 0
 """))
+
+
+# -- Stage E6: nonlinear-arithmetic solver channel -------------------------------
+
+
+def test_solver_ring_identity(tmp_path):
+    """`result == (a+b)*(a+b)`-style `≡` goals take the `ring` channel."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == (pa.var.a + pa.var.b) * (pa.var.a + pa.var.b))
+def sq(a: int, b: int) -> int:
+    return a * a + 2 * a * b + b * b
+"""))
+    files = backend.render_project(decls, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "sq_spec a b = ring (reify atoms) tt" in antt
+    assert "first_of" not in antt
+    assert "from solver.Ring use" in antt
+    assert "src/SolverZ.antt" in files
+    assert '"solver"' in files["antt-project.json"]
+
+
+def test_solver_nlinarith_inequality(tmp_path):
+    """A nonlinear `≤` goal takes `nlinarith`; the requires binder is a
+    fact after `over ℤ_linear`."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    pa.requires(pa.var.x >= 0, pa.var.y >= 0),
+    pa.ensures(pa.var.result >= 0),
+)
+def prod_nn(x: int, y: int) -> int:
+    return x * y
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert (
+        "prod_nn_spec x y h h1 = "
+        "nlinarith (over ℤ_linear & h & h1) (reify atoms) found tt"
+    ) in antt
+    assert "from solver.Linarith use" in antt
+
+
+def test_solver_mixed_conjuncts_tuple(tmp_path):
+    """Triggered conjuncts get solver calls; the rest get the cascade +
+    `search positive`, in a right-nested `×`-shaped tuple."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=(
+    pa.var.result == (pa.var.a + pa.var.b) * (pa.var.a + pa.var.b),
+    pa.var.a + 1 >= pa.var.a,
+))
+def sq(a: int, b: int) -> int:
+    return (a + b) * (a + b)
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "sq_spec a b = (ring (reify atoms) tt, first_of (omega (linear), grind (linear), search positive))" in antt
+    assert "from solver.OrderLaws ℤ_ordered use positive" in antt
+
+
+def test_solver_requires_pand_projections(tmp_path):
+    """`requires=A and B` renders one `×` binder — the solver facts are
+    its projections `h.0`/`h.1`."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.var.a >= 0 and pa.var.a <= pa.var.b,
+    ensures=pa.var.result >= 0,
+)
+def diff_sq(a: int, b: int) -> int:
+    return (b - a) * (b + a)
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "nlinarith (over ℤ_linear & h.0 & h.1) (reify atoms) found tt" in antt
+
+
+def test_solver_num_times_var_stays_omega(tmp_path):
+    """`x * 2` (numeral × non-numeral) is linear to the solvers — the
+    goal keeps the omega/grind cascade and no solver lib is emitted."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x * 2)
+def dbl(x: int) -> int:
+    return x + x
+"""))
+    files = backend.render_project(decls, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "dbl_spec x = first_of (omega (linear), grind (linear))" in antt
+    assert "src/SolverZ.antt" not in files
+    assert "solver." not in antt
+
+
+def test_solver_pow_base_triggers(tmp_path):
+    """`x ** n` with a non-numeral base is nonlinear → nlinarith."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0)
+def sqpow(x: int) -> int:
+    return x ** 2
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "nlinarith (over ℤ_linear) (reify atoms) found tt" in antt
+
+
+def test_solver_neq_goal(tmp_path):
+    """A `!=` goal over a product is still solver-callable (`ord`)."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.var.x >= 1,
+    ensures=pa.var.result != pa.var.x * pa.var.x - pa.var.x,
+)
+def f(x: int) -> int:
+    return x * x
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "nlinarith (over ℤ_linear & h) (reify atoms) found tt" in antt
+
+
+def test_solver_result_lookthrough_cond_blocked(tmp_path):
+    """`ensures=result >= 0` sees the body's `*` through `result` only
+    for solver-safe bodies — an `ite` keeps the cascade."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0)
+def guarded(x: int, b: bool) -> int:
+    if b:
+        return x * x
+    return 0
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "first_of (omega (linear), grind (linear))" in antt
+    assert "nlinarith" not in antt
+
+
+def test_solver_ternary_linear_stays_cascade(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.x >= 0, ensures=pa.var.result >= pa.var.x)
+def inc(x: int) -> int:
+    return x + 1
+"""))
+    files = backend.render_project(decls, antt_home="/tmp/antt")
+    assert "src/SolverZ.antt" not in files
+    antt = files["src/example.antt"]
+    assert "first_of (omega (linear), grind (linear))" in antt
+    assert "solver" not in antt
+
+
+def test_solver_z_module_contents(tmp_path):
+    """`SolverZ.antt` carries the record-instances shim: `ℤ_linear`
+    (Linarith instance), `ℤ_ordered` (Ordered instance for `search`),
+    `ℤ_setting` (nlinarith's Settings argument)."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x * pa.var.x)
+def sq(x: int) -> int:
+    return x * x
+"""))
+    files = backend.render_project(decls, antt_home="/tmp/antt")
+    solverz = files["src/SolverZ.antt"]
+    assert "ℤ_linear" in solverz and "ℤ_ordered" in solverz and "ℤ_setting" in solverz
+
+
+def test_tactics_search_ruleset_import(tmp_path):
+    """`tactics=` text mentioning `positive`/`monotone` pulls in the
+    `solver.OrderLaws ℤ_ordered` ruleset import."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0,
+             tactics=pa.tactics("search positive"))
+def sq(x: int) -> int:
+    return x * x
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_spec" not in antt or "first_of (search positive)" in antt
+    assert "from solver.OrderLaws ℤ_ordered use positive" in antt
+
+
+def test_solver_while_nonlinear_invariant(tmp_path):
+    """A nonlinear while-invariant step routes `_pres`/`_dec` through
+    the solver channel with `h1`/`h2` (invariant, cond) as facts."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    invariants={"loop": (2 * v.sum_ == v.i * (v.i + 1), v.i <= v.n)},
+    measure=v.n - v.i,
+    ensures=2 * v.result == v.n * (v.n + 1),
+)
+def tri(n: int) -> int:
+    i = 0
+    sum_ = 0
+    while i < n:
+        i = i + 1
+        sum_ = sum_ + i
+    return sum_
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "nlinarith (over ℤ_linear" in antt

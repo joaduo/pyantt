@@ -160,6 +160,28 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   replaces a spec proof's `first_of` argument list verbatim (not
   supported on recursive functions). See `docs/subset.md` §1 and
   `examples/spec_library.py`.
+- Since Stage E6 a nonlinear channel sits next to the cascade: a
+  `×`-conjunct whose int terms multiply or power two non-constant
+  subterms (`_has_nonlinear_int` — `x*2` stays linear, descent stops
+  at `reify`-opaque nodes like `ite`/`oget`/`len`) is proved by the
+  bundled `solver` lib instead: `ring (reify atoms) tt` for a bare
+  `≡`, else `nlinarith (over ℤ_linear & <facts>) (reify atoms) found
+  tt` where `<facts>` are the readable requires/path binders
+  (`_solver_facts`, `×` binders projected `h.0`/`h.1`). A `result`
+  leaf also triggers through the body when the body is solver-safe
+  (no `ite`/`call`/`loopcall`/`shadowcall`). Mixed goals become a
+  per-conjunct `×`-shaped proof tuple (`first_of` can't contain solver
+  calls, so no cascade-of-calls); untouched conjuncts get the cascade
+  extended with `search positive` (`solver.OrderLaws ℤ_ordered`).
+  Specs proved as let-scripts (`call`/`loopcall` sites) and
+  `tactics=` proofs keep the cascade — `reify` can't read `let`-bound
+  `en` facts. Emission mounts `lib/solver` and writes `SolverZ.antt`
+  (record-instances shim: `ℤ_linear`/`ℤ_ordered`/`ℤ_setting`) only
+  when a solver name is actually used, plus in `--holes` mode when
+  the lib exists. Same channel serves `@pa.lemma` proofs, `assert`
+  decls, `f_size` decrease decls, and `while` `_pres`/`_dec` (facts =
+  invariant + cond binders); `tactics=` text scanning registers
+  `positive`/`monotone` ruleset imports.
 - Bodies may call other same-module `@contract` functions (`call` IR
   node, `value` = callee python name): `parse_file` does a signature
   pass first (forward refs OK), `BodyCompiler` gets `symbols`/`self_name`
@@ -231,8 +253,9 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   conditional), `rqm` (`up m₀ ≤ₙ up m₀`), and `en` (`_spec` applied)
   lets. Restricted: no `break`/`continue`/`else`/`return`, nesting,
   `assert`, or contract calls inside; ≥1 pre-bound var must be
-  assigned. Invariants beyond `omega`/`grind` (nonlinear) fail at
-  `_pres` — the manual channel is the fallback.
+  assigned. Nonlinear invariant steps route `_pres`/`_dec` through the
+  solver channel (`nlinarith` over the `I`/`C` binders); past that the
+  manual channel is the fallback.
 - List contracts: `pa.len(xs)` → `len` node (`of_nat ∘ length`),
   `xs[i]` → `getelem` (`get_elem?`, OPTION-sorted; literal negative
   indices rejected, non-literal negatives clamp via `up`), and

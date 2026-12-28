@@ -157,7 +157,8 @@ is "what the `for` has left"; loops over `a..b` get `now.i`/`now.i-end`;
   `I × ¬C` as facts. This is Rattle's `loop-*`/`loop-i-measure` shape,
   written in the Python file rather than a proofs module. v1 cuts: no
   `break`/`continue`/`else`/`return`, no nesting, no calls/asserts
-  inside; nonlinear invariants exceed `omega`/`grind` → manual channel.
+  inside; nonlinear invariants go through `nlinarith` at `_pres`/`_dec`
+  (Stage E6), past which the manual channel remains.
 
 Honest assessment: bounded `for` landed much as sketched; `while`
 arrived in the same fuel encoding but with the invariant in the surface

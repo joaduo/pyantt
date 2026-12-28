@@ -1501,8 +1501,9 @@ def fourth(x: int) -> int:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_fourth_power_fails_without_lemma(tmp_path):
-    """Same goal, no lemma — the bare cascade is refused."""
+def test_fourth_power_verifies_without_lemma(tmp_path):
+    """Same goal, no lemma — since Stage E6 the nonlinear channel
+    (`nlinarith`) closes it directly."""
     src = _src(tmp_path, """
 import pyantt as pa
 
@@ -1511,7 +1512,7 @@ def fourth(x: int) -> int:
     return x * x * x * x
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
-    assert result.returncode == 1
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_tactics_override_verifies(tmp_path):
@@ -1540,3 +1541,143 @@ def fourth(x: int) -> int:
 """)
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
+
+
+# -- Stage E6: nonlinear arithmetic via the bundled solver lib -----------------
+
+
+def test_square_expand_ring_verifies(tmp_path):
+    """`(a+b)²` expansion — a pure `≡` identity proved by `ring`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.a * pa.var.a + 2 * pa.var.a * pa.var.b + pa.var.b * pa.var.b)
+def sq(a: int, b: int) -> int:
+    return (a + b) * (a + b)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_nonneg_product_nlinarith_verifies(tmp_path):
+    """`x ≥ 0 ∧ y ≥ 0 ⊢ x·y ≥ 0` — nlinarith pairs the requires facts."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    pa.requires(pa.var.x >= 0, pa.var.y >= 0),
+    pa.ensures(pa.var.result >= 0),
+)
+def prod_nn(x: int, y: int) -> int:
+    return x * y
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_diff_of_squares_nlinarith_verifies(tmp_path):
+    """`0 ≤ a ≤ b ⊢ (b-a)(b+a) ≥ 0` — nlinarith over projected `×` facts."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    requires=pa.var.a >= 0 and pa.var.a <= pa.var.b,
+    ensures=pa.var.result >= 0,
+)
+def diff_sq(a: int, b: int) -> int:
+    return (b - a) * (b + a)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_mixed_solver_and_cascade_conjuncts_verify(tmp_path):
+    """A `×` goal mixing a ring identity with a linear conjunct: the
+    tuple is `(ring …, first_of (omega, grind, search positive))`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=(
+    pa.var.result == pa.var.a * pa.var.a + 2 * pa.var.a * pa.var.b + pa.var.b * pa.var.b,
+    pa.var.a + 1 >= pa.var.a,
+))
+def sq(a: int, b: int) -> int:
+    return (a + b) * (a + b)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_false_nonlinear_goal_rejected(tmp_path):
+    """A false `≡` goal under a product is refused by `ring`/`nlinarith`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x * pa.var.x)
+def off_by_one(x: int) -> int:
+    return x * x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_lemma_nonlinear_proof_verifies(tmp_path):
+    """`@pa.lemma` statements that are nonlinear route through the same
+    solver channel: `x*x ≥ 0` proves via nlinarith."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.lemma
+def sq_nonneg(x: int):
+    return pa.var.x * pa.var.x >= 0
+
+@pa.contract(requires=sq_nonneg(pa.var.x), ensures=pa.var.result >= pa.var.x)
+def ident(x: int) -> int:
+    return x
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_while_nonlinear_invariant_verifies(tmp_path):
+    """Triangular sum: `2·s ≡ i·(i+1)` invariant step discharges via
+    nlinarith at `_pres`; the outer spec keeps the let-script cascade."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    requires=v.n >= 0,
+    invariants={"loop": (2 * v.sum_ == v.i * (v.i + 1), v.i <= v.n)},
+    measure=v.n - v.i,
+    ensures=2 * v.result == v.n * (v.n + 1),
+)
+def tri(n: int) -> int:
+    i = 0
+    sum_ = 0
+    while i < n:
+        i = i + 1
+        sum_ = sum_ + i
+    return sum_
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_mul_monotonicity_verifies(tmp_path):
+    """`a ≤ b ∧ c ≥ 0 ⊢ a·c ≤ b·c` — nlinarith pairs the two facts."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    pa.requires(v.a <= v.b, v.c >= 0),
+    pa.ensures(v.a * v.c <= v.b * v.c),
+)
+def mul_mono(a: int, b: int, c: int) -> int:
+    return a * c
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
