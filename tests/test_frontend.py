@@ -2501,6 +2501,131 @@ def f(xs: list[int]) -> int:
     assert "some" in antt
 
 
+def test_list_shadow_scaffolding_int(tmp_path):
+    """E9: an element-dependent int delta emits the shadow's induction
+    scaffolding — a proved `E_fold` (foldr characterization) and a proved
+    conditional `E_nonneg` property decl."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x * x
+    return s
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_loop_1_e1 : List ℤ → ℤ" in antt
+    assert (
+        "f_loop_1_e1_fold : (xs : List ℤ) → "
+        "(f_loop_1_e1 xs ≡ foldr (λ x a. (x * x) + a) 𝟘 xs)"
+    ) in antt
+    assert "f_loop_1_e1_fold []  = refl" in antt
+    assert (
+        "f_loop_1_e1_fold (x ∷ rest)  = omega (linear, f_loop_1_e1_fold rest)"
+        in antt
+    )
+    assert (
+        "f_loop_1_e1_nonneg : (xs : List ℤ) → "
+        "(h : ((x : ℤ) → 𝟘 ≤ (x * x))) → (𝟘 ≤ f_loop_1_e1 xs)"
+    ) in antt
+    assert (
+        "f_loop_1_e1_nonneg (x ∷ rest)  h = "
+        "omega (linear, h x, f_loop_1_e1_nonneg rest  h)"
+    ) in antt
+    assert "?f_loop_1_e1_nonneg" not in antt
+
+
+def test_list_shadow_scaffolding_list_acc(tmp_path):
+    """E9: a `++` shadow gets `E_fold` plus the conditional `E_length`
+    singleton-delta lemma."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x * x]
+    return out
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_loop_1_e1_fold" in antt
+    assert "grind (append_assoc, f_loop_1_e1_fold rest)" in antt
+    assert "f_loop_1_e1_length" in antt
+    assert "(of_nat (length (f_loop_1_e1 xs)) ≡ of_nat (length (xs)))" in antt
+
+
+def test_list_shadow_scaffolding_holes(tmp_path):
+    """`--holes` emit leaves the scaffolding's clause proofs as `?`s for
+    the manual channel."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x * x
+    return s
+"""))
+    antt = backend.render_project(
+        fns, antt_home="/tmp/antt", holes=True
+    )["src/example.antt"]
+    assert "?f_loop_1_e1_fold_base" in antt
+    assert "?f_loop_1_e1_nonneg_base" in antt
+    assert "?f_loop_1_e1_nonneg_step" in antt
+
+
+def test_list_lemma_clause_proof(tmp_path):
+    """E9: a @pa.lemma over a list param gets a spine-induction proof —
+    `[]`/`∷` clauses with the IH in the step's tactic entries."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.lemma
+def len_nonneg(xs: list[int], k: int):
+    return pa.len(v.xs) >= 0
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "pub len_nonneg_proof : (xs : List ℤ) → (k : ℤ) → len_nonneg xs k" in antt
+    assert "len_nonneg_proof [] k = first_of" in antt
+    assert (
+        "len_nonneg_proof (x ∷ rest) k = first_of ("
+        "omega (linear, lengths, len_nonneg_proof rest k), "
+        "grind (linear, lengths, len_nonneg_proof rest k))"
+    ) in antt
+
+
+def test_list_lemma_forall_body_no_ih(tmp_path):
+    """A `forall`-bodied list lemma still gets the clause skeleton but no
+    IH entry — grind would instantiate the ∀-typed IH unboundedly."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.lemma
+def sq_nonneg(xs: list[int]):
+    return all(v.xs[i] * v.xs[i] >= 0 for i in pa.range(pa.len(v.xs)))
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "sq_nonneg_proof [] = first_of" in antt
+    assert "sq_nonneg_proof (x ∷ rest) = first_of" in antt
+    assert "sq_nonneg_proof rest" not in antt
+
+
 # -- bounded quantification: all(... for i in pa.range(...)) ------------------
 
 

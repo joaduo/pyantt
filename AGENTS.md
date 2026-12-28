@@ -285,6 +285,22 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   (imports deferred until a tactic list is actually emitted — trivial
   `tt` goals stay import-free). Recomputed vars use
   `cond (len xs ≡ 0) v_pre e[elem ↦ get_or …, acc ↦ penult]`.
+  Since Stage E9 each shadow also gets induction scaffolding
+  (`shadow_aux_names`): a proved `E_j_fold` foldr characterization and
+  a proved conditional `E_j_nonneg` (`(∀x. 𝟘 ≤ d) → 𝟘 ≤ E ys c…`,
+  int accs) / `E_j_length` (`(∀x. len d ≡ 𝟙) → len (E ys c…) ≡ len
+  ys`, list accs) — clause-style `?`s under `--holes`. The function
+  spec must still *apply* them (`tactics=` entries like
+  `omega (linear, <L>_e1_nonneg xs <premise>)` — typically a
+  `@pa.lemma` proof — or `ap length en1, <L>_e1_length xs (λ x.
+  refl)` for `len result ≡ len xs`); the cascade never references the
+  shadow aux decls on its own.
+- `@pa.lemma` with a `list` param (E9) emits `name_proof` clause-style
+  on the first list param (`[]`/`(x ∷ rest)` — the IH `name_proof
+  rest …` joins the step's tactic entries); `forall`-bodied lemmas get
+  the clauses but no IH entry (grind instantiates the ∀-typed IH
+  unboundedly). `pa.antt` remains the channel for inductions the
+  clause skeleton doesn't cover.
 - `while cond:` lowers to `WhileLoopHelper`s (also on `Function.loops`)
   — the invariant/measure are **user-written**: `invariants={label:
   prop}` (dict matched to `while` statements in source order; a tuple

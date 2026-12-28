@@ -1264,6 +1264,178 @@ def nonneg(xs: list[int]) -> list[int]:
     assert result.returncode == 1
 
 
+# -- E9: shadow induction scaffolding — E_fold / E_nonneg / E_length ---------
+
+
+_SUMSQ = """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0)
+def sumsq(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x * x
+    return s
+"""
+
+
+def test_list_shadow_scaffold_emitted_and_proved(tmp_path):
+    """The shadow `E` gets a proved `E_fold` + conditional `E_nonneg`;
+    only the function spec stays unprovable — the boundary moved from
+    "opaque E" to "apply the generated lemma"."""
+    from pyantt.verify import collect_functions, emit_project, verify_project
+
+    src = _src(tmp_path, _SUMSQ)
+    out = tmp_path / "out"
+    emit_project(collect_functions([src]), out, resolve_antt_home())
+    text = (out / "src" / "prog.antt").read_text()
+    assert "sumsq_loop_1_e1_fold" in text
+    assert "sumsq_loop_1_e1_nonneg" in text
+    r = verify_project(out, antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    # scaffolding admitted; only `sumsq_spec` rejected
+    assert "6 declaration(s) admitted, 1 rejected" in r.stdout + r.stderr
+    assert r.returncode == 1
+
+
+def test_list_shadow_nonneg_manual_fill(tmp_path):
+    """Manual channel: fill the generated `?`-holes in --holes mode and
+    the property lemma discharges the spec under strict `check`."""
+    from pyantt.verify import collect_functions, emit_project, verify_project
+
+    src = _src(tmp_path, _SUMSQ)
+    out = tmp_path / "out"
+    emit_project(collect_functions([src]), out, resolve_antt_home(), holes=True)
+    antt_file = out / "src" / "prog.antt"
+    text = antt_file.read_text()
+    assert "?sumsq_loop_1_e1_nonneg_base" in text
+    text = text.replace(
+        "?sumsq_loop_1_e1_nonneg_base", "omega (linear)"
+    ).replace(
+        "?sumsq_loop_1_e1_nonneg_step",
+        "omega (linear, h x, sumsq_loop_1_e1_nonneg rest  h)",
+    ).replace(
+        "?sumsq_loop_1_e1_fold_base", "refl"
+    ).replace(
+        "?sumsq_loop_1_e1_fold_step",
+        "omega (linear, sumsq_loop_1_e1_fold rest)",
+    ).replace(
+        "?sumsq_loop_1_spec_base", "omega (linear)"
+    ).replace(
+        "?sumsq_loop_1_spec_step",
+        "omega (linear, sumsq_loop_1_spec rest (s + (x * x)))",
+    ).replace(
+        "?sumsq_spec",
+        "let en1 : ((sumsq_loop_1 xs 𝟘 ≡ (𝟘 + sumsq_loop_1_e1 xs))) = "
+        "sumsq_loop_1_spec xs 𝟘 in "
+        "omega (linear, sumsq_loop_1_e1_nonneg xs sq_pos)",
+    )
+    antt_file.write_text(text.replace(
+        "pub sumsq : List ℤ → ℤ",
+        """sq_pos : (x : ℤ) → 𝟘 ≤ (x * x)
+sq_pos x = grind (linear)
+
+pub sumsq : List ℤ → ℤ""",
+    ))
+    r = verify_project(out, antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_list_shadow_nonneg_lemma_tactics(tmp_path):
+    """B lands: a `@pa.lemma` premise + the generated `E_nonneg` +
+    `tactics=` discharges `E xs ≥ 0` with no manual .antt edits."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.lemma
+def sq_nonneg(x: int):
+    return v.x * v.x >= 0
+
+@pa.contract(
+    ensures=pa.var.result >= 0,
+    tactics=pa.tactics(
+        "omega (linear, sumsq_loop_1_e1_nonneg xs sq_nonneg_proof)"
+    ),
+)
+def sumsq(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x * x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_shadow_length_lemma_tactics(tmp_path):
+    """`E_length` discharges the canonical `len result ≡ len xs` for a
+    `++`-accumulator — the ap-congruence through `en1` connects the
+    loopcall's list-`≡` to the `length` goal."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=pa.len(pa.var.result) == pa.len(pa.var.xs),
+    tactics=pa.tactics(
+        "omega (linear, lengths, ap length en1, "
+        "map_sq_loop_1_e1_length xs (λ x. refl)), "
+        "grind (linear, elements, lengths, "
+        "map_sq_loop_1_e1_length xs (λ x. refl))"
+    ),
+)
+def map_sq(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out += [x * x]
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_lemma_spine_induction_verifies(tmp_path):
+    """A @pa.lemma over a list param proves by spine induction: the `∷`
+    clause's cascade gets the IH entry."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.lemma
+def len_nonneg(xs: list[int]):
+    return pa.len(v.xs) >= 0
+
+@pa.contract(ensures=pa.var.result >= 0)
+def f(xs: list[int]) -> int:
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_lemma_forall_verifies(tmp_path):
+    """The canonical B example — `∀ x ∈ xs` element props prove
+    pointwise (no IH needed; clause skeleton still emitted)."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.lemma
+def all_sq_nonneg(xs: list[int]):
+    return all(v.xs[i] * v.xs[i] >= 0 for i in pa.range(pa.len(v.xs)))
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 # -- pa.antt: external .antt declaration references ---------------------------
 
 

@@ -207,8 +207,9 @@ v = pa.var  # optional alias, module level, before the def
   reduces the helper (`v.result[i] == v.xs[i]` on `out += [x]`
   clones); element-dependent builders (`out += [x * x]` — the shadow
   `E` functions) stay beyond the cascade and go to the manual channel
-  (`?` holes, `tactics=`, `@pa.lemma`, `pa.antt`). See
-  `examples/bounded_forall.py`.
+  (`?` holes, `tactics=`, `@pa.lemma`, `pa.antt` — the generated
+  `E_nonneg`/`E_length` decls of §2 carry the induction; the spec only
+  has to apply them). See `examples/bounded_forall.py`.
 - **`pa.abs` / `pa.min` / `pa.max` in contracts**: same lowering as the
   bare builtins in bodies — `ite` chains on `ℤ` or `RattleIeee.Float`
   (n-ary `pa.min`/`pa.max` fold left-to-right). Note `pa.abs(v.x)` on a
@@ -255,7 +256,12 @@ v = pa.var  # optional alias, module level, before the def
   `x*x`. `proof="file.antt#decl"` registers an *existing* external
   declaration instead of generating a proof (the file is mounted like a
   `pa.antt` reference). A lemma sees only earlier-registered lemmas in
-  its own proof.
+  its own proof. **List-typed params** get spine-induction scaffolding:
+  `name_proof` splits its first `list` param into `[]`/`(x ∷ rest)`
+  clauses and the step's cascade lists the recursive call
+  `name_proof rest …` as an entry — for `all(...)`/`forall`-bodied
+  lemmas the IH is omitted (grind would instantiate the ∀-prop
+  unboundedly; pointwise element props close per clause anyway).
 - **Tactic override — `tactics=`**: `@pa.contract(tactics=pa.tactics(
   "omega (linear)", "grind (linear, my_lemma_proof)"))` (or a plain
   string) replaces the `first_of` argument list of that function's spec
@@ -323,6 +329,19 @@ statement shapes are recognized:
   (resp. `a₀ ++ E xs` for lists). The special case `a += [x]` (a delta
   literally equal to the element singleton) needs no shadow: the
   invariant is `a_final ≡ a₀ ++ xs` directly.
+- **Shadow induction scaffolding (E9)** — every shadow `E` is emitted
+  with two extra decls, both proved by the same spine recursion as the
+  loop spec (and `?`-holed under `emit --holes` for the manual
+  channel): `E_fold`, the `foldr` characterization
+  `E ys c… ≡ foldr (λ x a. d ⊕ a) e₀ ys`, and a conditional property
+  lemma — `E_nonneg` for `int` accs
+  (`(∀x. 𝟘 ≤ d(x)) → 𝟘 ≤ E ys c…`) resp. `E_length` for list accs
+  (`(∀x. len d(x) ≡ 𝟙) → len (E ys c…) ≡ len ys`). Facts the cascade
+  cannot reach — `𝟘 ≤ E xs`, `len (E xs) ≡ len xs`, `∀i<len(E xs). …`
+  — are thereby a `tactics=` application away: name the premise
+  (typically a `@pa.lemma`) and list `E_nonneg xs <premise>` /
+  `ap length en1, E_length xs (λ x. refl)` in the spec's tactic list.
+  See `examples/list_element_facts.py`.
 - **Recomputed variables** — `x = E` where `E` mentions only caps and
   accumulators, resolved like the `range` case: the value after the
   last iteration, guarded so an empty list keeps the pre-loop value.
@@ -545,13 +564,15 @@ The contract language only sees parameters, `result`, `old`, `all`,
   body). The exception is `@pa.spec`/`@pa.lemma` propositions, which are
   transparent abbreviations — `requires=my_spec(pa.var.x)` works (§1).
 - Quantified per-element facts of a loop's shadow `E` stay unprovable
-  automatically: `all(v.result[i] >= 0 ...)` can now be *said*, and it
-  verifies when the loop's `en` fact rewrites the helper away (the
-  `out += [x]` clone), but `E`-summarized builders (`out += [x * x]`)
-  need real list inductions the generated specs do not emit (the
-  element-delta spec stops at `a_final ≡ a₀ + E xs`, with `E` opaque to
-  the caller) — the manual channel covers them. Records and enums do
-  not exist either — nothing user-defined.
+  *by the default cascade*: `all(v.result[i] >= 0 ...)` can now be
+  *said*, and it verifies when the loop's `en` fact rewrites the helper
+  away (the `out += [x]` clone), but `E`-summarized builders
+  (`out += [x * x]`) need the induction over `E`'s clauses — which the
+  generated `E_nonneg`/`E_length`/`E_fold` decls already carry (§2,
+  "Shadow induction scaffolding"): the spec still has to *apply* them,
+  via `tactics=`, a `@pa.lemma` premise plus a `?`-hole fill, or
+  `pa.antt`. Records and enums do not exist either — nothing
+  user-defined.
 - No state: nothing like Rattle's `now`/`old`/`new`, so frame and
   mutation properties do not exist here.
 - `pa.old` is a no-op (parameters are immutable), so it cannot express

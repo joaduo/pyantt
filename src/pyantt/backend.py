@@ -75,12 +75,13 @@ _MODULE_OF = {
     "Option": "std.Option", "Option-elim": "std.Option",
     "some": "std.Option", "none": "std.Option", "get_or": "std.Option",
     "List": "std.List", "[]": "std.List", "◌∷◌": "std.List",
-    "◌++◌": "std.List",
+    "◌++◌": "std.List", "foldr": "std.List",
     "append-nil": "std.List", "append_assoc": "std.List",
     "length": "native.List", "get_elem?": "native.List",
     "take": "native.List", "drop": "native.List", "set": "native.List",
     "lengths": "native.List", "elements": "native.List",
-    "◌≡◌": "std.Path", "sym": "std.Path",
+    "◌≡◌": "std.Path", "sym": "std.Path", "refl": "std.Path",
+    "ap": "std.Path",
     "◌⊎◌": "std.Logic", "◌↔◌": "std.Logic",
     # RattleIeee (vendored IEEE-754 binary64 model)
     "Float": "RattleIeee.Float", "binary64": "RattleIeee.Float",
@@ -223,6 +224,9 @@ class _RenderCtx:
     loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
     shadow_names: dict[tuple[str, int], str] = field(default_factory=dict)  # (helper id, acc j) -> E name
+    # (helper id, acc j) -> (fold-char decl name, property decl name) —
+    # the E9 induction scaffolding emitted with each shadow `E_j`
+    shadow_aux_names: dict[tuple[str, int], tuple[str, str]] = field(default_factory=dict)
     # helper id -> (preservation name, decrease name) for `while` helpers
     while_aux_names: dict[str, tuple[str, str]] = field(default_factory=dict)
     antt_ref_mods: dict[str, str] = field(default_factory=dict)  # resolved path -> qualified module
@@ -555,6 +559,8 @@ class _Renderer:
         ):
             taken.update(m.values())
         taken.update(ctx.shadow_names.values())
+        for pair in ctx.shadow_aux_names.values():
+            taken.update(pair)
         taken.update(ctx.quals)
         taken.update((ctx.fn_name, ctx.worker_name))
         taken.discard("")
@@ -723,19 +729,69 @@ class _Renderer:
             app = f"{abbrev_name} {binders}".rstrip()
             lines.append(f"pub {proof_name} : {' → '.join(telescope)} → {app}" if telescope
                          else f"pub {proof_name} : {app}")
-            if self.ctx.holes:
-                lines.append(f"{proof_name} {binders} = ?{proof_name}".rstrip())
+            # E9: a list-typed param gives the proof spine-induction
+            # scaffolding — `[]`/`∷` clauses with the IH available to the
+            # step's cascade (except for `forall` bodies, whose IH makes
+            # grind instantiate the same ∀-prop unboundedly — pointwise
+            # props don't need it anyway).
+            list_idx = next(
+                (i for i, p in enumerate(decl.params) if p.ty.kind == "list"),
+                None,
+            )
+            if list_idx is None:
+                if self.ctx.holes:
+                    lines.append(f"{proof_name} {binders} = ?{proof_name}".rstrip())
+                else:
+                    trees = [decl.body]
+
+                    def _lemma_cascade() -> str:
+                        lst = f"({', '.join(self._arith_args(trees, []))})"
+                        return f"first_of (omega {lst}, grind {lst})"
+
+                    proof = self._solver_spec_proof(
+                        [decl.body], [], _lemma_cascade
+                    )
+                    lines.append(f"{proof_name} {binders} = {proof}".rstrip())
             else:
-                trees = [decl.body]
+                self.ctx.use("[]")
+                self.ctx.use("◌∷◌")
+                binder_names = [param_names[p.name] for p in decl.params]
+                taken = self._binder_taken() | {proof_name}
+                xb = sanitize("x", taken)
+                rb = sanitize("rest", taken)
+                pre = " ".join(binder_names[:list_idx])
+                post = " ".join(binder_names[list_idx + 1:])
+                base_lhs = " ".join(s for s in (pre, "[]", post) if s)
+                step_lhs = " ".join(s for s in (pre, f"({xb} ∷ {rb})", post) if s)
+                if self.ctx.holes:
+                    lines.append(f"{proof_name} {base_lhs} = ?{proof_name}_base")
+                    lines.append(f"{proof_name} {step_lhs} = ?{proof_name}_step")
+                else:
+                    trees = [decl.body]
+                    ih = " ".join(
+                        [proof_name, *binder_names[:list_idx], rb,
+                         *binder_names[list_idx + 1:]]
+                    )
+                    ih_ok = not _expr_has_kind(decl.body, "forall") and not any(
+                        _expr_has_kind(t, "forall") for t in self._spec_bodies(trees)
+                    )
 
-                def _lemma_cascade() -> str:
-                    lst = f"({', '.join(self._arith_args(trees, []))})"
-                    return f"first_of (omega {lst}, grind {lst})"
+                    def _lemma_cascade(extra: str = "") -> str:
+                        args = self._arith_args(trees, [])
+                        if extra:
+                            args = [*args, extra]
+                        lst = f"({', '.join(args)})"
+                        return f"first_of (omega {lst}, grind {lst})"
 
-                proof = self._solver_spec_proof(
-                    [decl.body], [], _lemma_cascade
-                )
-                lines.append(f"{proof_name} {binders} = {proof}".rstrip())
+                    base = self._solver_spec_proof(
+                        [decl.body], [], lambda: _lemma_cascade()
+                    )
+                    step = self._solver_spec_proof(
+                        [decl.body], [],
+                        lambda: _lemma_cascade(ih if ih_ok else ""),
+                    )
+                    lines.append(f"{proof_name} {base_lhs} = {base}")
+                    lines.append(f"{proof_name} {step_lhs} = {step}")
             lines.append("")
         return "\n".join(lines)
 
@@ -973,6 +1029,7 @@ class _Renderer:
         antt_name: str,
         spec_name: str,
         shadow_names: dict[int, str],
+        shadow_aux: dict[int, tuple[str, str]],
         param_names: dict[str, str],
     ) -> str:
         """Render a spine-recursive `for x in xs` helper, its shadow
@@ -987,6 +1044,21 @@ class _Renderer:
         E_j [] c… = 𝟘 | []
         E_j (x ∷ rest) c… = d_j + E_j rest c…  |  d_j ++ E_j rest c…
 
+        -- E9 induction scaffolding per shadow — both clause-proved
+        -- (`?`s under `--holes`):
+        E_j_fold : (ys : List T) → (c…) → E_j ys c… ≡ foldr (λ x a. d_j ⊕ a) e₀ ys
+        E_j_fold [] c… = refl
+        E_j_fold (x ∷ rest) c… = omega (linear, IH) | grind (append_assoc, IH)
+
+        E_j_nonneg : (ys : List T) → (c…) → (h : (x : T) → 𝟘 ≤ d_j) → 𝟘 ≤ E_j ys c…   [int acc]
+        E_j_nonneg [] c… h = omega (linear)
+        E_j_nonneg (x ∷ rest) c… h = omega (linear, h x, IH)
+
+        E_j_length : (ys : List T) → (c…) → (h : (x : T) → len d_j ≡ 𝟙)
+                     → len (E_j ys c…) ≡ len ys                                       [list acc]
+        E_j_length [] c… h = omega (linear)
+        E_j_length (x ∷ rest) c… h = omega (linear, elements, lengths, h x, IH)
+
         L_spec : (xs : List T) → (c : T)… → (a : T)… → (L xs c a).j ≡ ψ_j [×…]
         unfolding L E_j…
         L_spec [] c… a… = omega (linear) | sym (append-nil a) [per-acc tuple]
@@ -995,7 +1067,9 @@ class _Renderer:
 
         `param_names` maps binder keys (`elem`, `rest`, `src`, `cap:<n>`,
         `acc:<n>`) to antt names; `shadow_names` maps acc index -> E name
-        for the accs whose deltas depend on the element.
+        for the accs whose deltas depend on the element; `shadow_aux`
+        maps acc index -> (fold decl name, property decl name) for the
+        same accs.
         """
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
@@ -1051,11 +1125,22 @@ class _Renderer:
         )
         lines.append("")
 
-        # shadow spec-functions `E_j` — one per element-dependent delta
+        # shadow spec-functions `E_j` — one per element-dependent delta —
+        # each followed by its E9 induction scaffolding: `E_fold` (foldr
+        # characterization) and a named `E_nonneg`/`E_length` conditional
+        # property decl — both proved by the same spine recursion as
+        # `L_spec` (`?`s under `--holes`, where they are the manual
+        # channel's fill targets).
         rest_var = Expr("var", Sort.LIST, value=LOOP_REST, ty=Ty.list(h.elem_ty))
+        src_var = Expr("var", Sort.LIST, value=LOOP_SRC, ty=Ty.list(h.elem_ty))
         cap_vars = [
             Expr("var", t.sort, value=LOOP_CAP + c, ty=t) for c, t in h.caps
         ]
+        entries = self._lemma_entries()
+        lin = "linear" + (", " + ", ".join(entries) if entries else "")
+        cap_tele = "".join(
+            f"({n} : {self._ty(t)}) → " for (c, t), n in zip(h.caps, cap_binders)
+        )
         for j, e_name in shadow_names.items():
             sh = h.shadows[j]
             assert sh is not None
@@ -1075,6 +1160,91 @@ class _Renderer:
             lines.append(
                 f"{e_name} ({x} ∷ {rest}) {' '.join(cap_binders)} = {self.render(e_step)}".rstrip()
             )
+            lines.append("")
+
+            # ---- E9 scaffolding ------------------------------------------------
+            fold_name, prop_name = shadow_aux[j]
+            e_app = Expr(
+                "shadowcall", ty.sort, value=(h.id, j),
+                children=(src_var, *cap_vars), ty=ty,
+            )
+            e_app_s = self.render(e_app)
+            sh_s = self.render(sh)
+            aux_taken = self._binder_taken() | {fold_name, prop_name}
+            a_name = sanitize("a", aux_taken)
+            h_name = sanitize("h", aux_taken)
+            is_list = ty.kind == "list"
+
+            # `E ys c… ≡ foldr (λ x a. d ⊕ a) e₀ ys` — proved by the same
+            # spine clauses as `L_spec` (`?`s under `--holes` — `refl`
+            # imported anyway so the hand fill can use it).
+            self.ctx.use("foldr")
+            self.ctx.use("refl")
+            self.ctx.use("◌≡◌")
+            step_fn = f"(λ {x} {a_name}. {sh_s} {'++' if is_list else '+'} {a_name})"
+            lines.append(
+                f"{fold_name} : ({src} : {list_ty}) → {cap_tele}"
+                f"({e_app_s} ≡ foldr {step_fn} {self.render(zero)} {src})"
+            )
+            lines.append(f"unfolding {e_name}")
+            fold_ih = f"{fold_name} {rest} {' '.join(cap_binders)}".rstrip()
+            if self.ctx.holes:
+                lines.append(f"{fold_name} [] {' '.join(cap_binders)} = ?{fold_name}_base".rstrip())
+                lines.append(
+                    f"{fold_name} ({x} ∷ {rest}) {' '.join(cap_binders)} = ?{fold_name}_step".rstrip()
+                )
+            else:
+                if is_list:
+                    fold_step = f"grind (append_assoc{', ' + ', '.join(entries) if entries else ''}, {fold_ih})"
+                else:
+                    fold_step = f"omega ({lin}, {fold_ih})"
+                lines.append(f"{fold_name} [] {' '.join(cap_binders)} = refl".rstrip())
+                lines.append(
+                    f"{fold_name} ({x} ∷ {rest}) {' '.join(cap_binders)} = {fold_step}".rstrip()
+                )
+            lines.append("")
+
+            # named property decl — the conditional, always-true
+            # statement (`∀x. 𝟘 ≤ d → 𝟘 ≤ E ys` / `∀x. len d ≡ 𝟙 →
+            # len (E ys) ≡ len ys`), proved by spine induction; under
+            # `--holes` its clauses are the manual channel's `?`s.
+            self.ctx.use("◌≡◌")
+            prop_ih = f"{prop_name} {rest} {' '.join(cap_binders)} {h_name}".rstrip()
+            if is_list:
+                self.ctx.use("𝟙")
+                self.ctx.use("elements")
+                self.ctx.use("lengths")
+                premise = f"({x} : {self._ty(h.elem_ty)}) → {self.render(Expr('len', Sort.INT, children=(sh,), ty=Ty.INT))} ≡ 𝟙"
+                concl = (
+                    f"{self.render(Expr('len', Sort.INT, children=(e_app,), ty=Ty.INT))} ≡ "
+                    f"{self.render(Expr('len', Sort.INT, children=(src_var,), ty=Ty.INT))}"
+                )
+                prop_step = f"omega ({lin}, elements, lengths, {h_name} {x}, {prop_ih})"
+            else:
+                self.ctx.use("𝟘")
+                self.ctx.use("◌≤◌")
+                premise = f"({x} : {self._ty(h.elem_ty)}) → 𝟘 ≤ {sh_s}"
+                concl = f"𝟘 ≤ {e_app_s}"
+                prop_step = f"omega ({lin}, {h_name} {x}, {prop_ih})"
+            lines.append(
+                f"{prop_name} : ({src} : {list_ty}) → {cap_tele}"
+                f"({h_name} : ({premise})) → ({concl})"
+            )
+            lines.append(f"unfolding {e_name}")
+            if self.ctx.holes:
+                lines.append(
+                    f"{prop_name} [] {' '.join(cap_binders)} {h_name} = ?{prop_name}_base".rstrip()
+                )
+                lines.append(
+                    f"{prop_name} ({x} ∷ {rest}) {' '.join(cap_binders)} {h_name} = ?{prop_name}_step".rstrip()
+                )
+            else:
+                lines.append(
+                    f"{prop_name} [] {' '.join(cap_binders)} {h_name} = omega ({lin})".rstrip()
+                )
+                lines.append(
+                    f"{prop_name} ({x} ∷ {rest}) {' '.join(cap_binders)} {h_name} = {prop_step}".rstrip()
+                )
             lines.append("")
 
         # spec: clause-style recursive proof of `L xs c a ≡ a ⊕ Ψ_j` per acc
@@ -1117,10 +1287,6 @@ class _Renderer:
             )
         else:
             ih = f"{spec_name} {rest} {' '.join([*cap_binders, step_args])}".rstrip()
-            lin = "linear"
-            entries = self._lemma_entries()
-            if entries:
-                lin += ", " + ", ".join(entries)
             base_ps, step_ps = [], []
             for j in range(len(h.accs)):
                 if h.acc_tys[j].kind == "list":
@@ -2888,6 +3054,8 @@ def render_project(
         loop_names: dict[str, str] = {}
         loop_spec_names: dict[str, str] = {}
         shadow_names: dict[tuple[str, int], str] = {}
+        # E9 scaffolding decls per shadow: (fold-char name, property name)
+        shadow_aux_names: dict[tuple[str, int], tuple[str, str]] = {}
         # recursion encoding: worker `f_rec`, its spec, and one `f_size_i`
         # decl per self-call site
         rec_names: dict[str, tuple[str, str, list[str]]] = {}
@@ -2920,8 +3088,14 @@ def render_project(
                 if isinstance(h, ListLoopHelper):
                     for j in range(len(h.accs)):
                         if h.shadows[j] is not None:
-                            shadow_names[(h.id, j)] = sanitize(
+                            e_name = sanitize(
                                 f"{loop_names[h.id]}_e{j + 1}", used_names
+                            )
+                            shadow_names[(h.id, j)] = e_name
+                            prop = "_length" if h.acc_tys[j].kind == "list" else "_nonneg"
+                            shadow_aux_names[(h.id, j)] = (
+                                sanitize(f"{e_name}_fold", used_names),
+                                sanitize(f"{e_name}{prop}", used_names),
                             )
                 if isinstance(h, WhileLoopHelper):
                     while_aux_names[h.id] = (
@@ -2969,6 +3143,7 @@ def render_project(
             "loop_spec_names": loop_spec_names,
             "loop_helpers": loop_helpers,
             "shadow_names": shadow_names,
+            "shadow_aux_names": shadow_aux_names,
             "while_aux_names": while_aux_names,
             "rec_names": rec_names,
             "assert_names": assert_names,
@@ -2992,6 +3167,7 @@ def render_project(
         loop_spec_names = t["loop_spec_names"]  # type: ignore[assignment]
         loop_helpers = t["loop_helpers"]  # type: ignore[assignment]
         shadow_names = t["shadow_names"]  # type: ignore[assignment]
+        shadow_aux_names = t["shadow_aux_names"]  # type: ignore[assignment]
         while_aux_names = t["while_aux_names"]  # type: ignore[assignment]
         rec_names = t["rec_names"]  # type: ignore[assignment]
         assert_names = t["assert_names"]  # type: ignore[assignment]
@@ -3013,6 +3189,7 @@ def render_project(
             loop_names=loop_names,
             loop_spec_names=loop_spec_names,
             shadow_names=shadow_names,
+            shadow_aux_names=shadow_aux_names,
             while_aux_names=while_aux_names,
             antt_ref_mods=ref_mods,
             record_names=g_record_names,
@@ -3084,7 +3261,12 @@ def render_project(
                         for j in range(len(h.accs))
                         if h.shadows[j] is not None
                     }
+                    h_shadow_aux = {
+                        j: shadow_aux_names[(h.id, j)] for j in h_shadows
+                    }
                     h_used |= set(h_shadows.values())
+                    for pair in h_shadow_aux.values():
+                        h_used |= set(pair)
                     elem_base = h.x_name if h.x_name.isidentifier() else "x"
                     h_params = {
                         LOOP_ELEM: sanitize(elem_base, h_used),
@@ -3098,7 +3280,7 @@ def render_project(
                     chunks.append(
                         renderer.render_list_loop_helper(
                             h, loop_names[h.id], loop_spec_names[h.id],
-                            h_shadows, h_params,
+                            h_shadows, h_shadow_aux, h_params,
                         )
                     )
                     continue
