@@ -130,6 +130,25 @@ v = pa.var  # optional alias, module level, before the def
   `some`-wrapped, matching `pa.some(5)`. List literals in contracts
   (`v.result == [1, 2]`) work element-type-checked. Ordering ops on
   lists stay rejected; there is no quantification over elements (§3.1).
+- **External `.antt` declarations**: `pa.antt(path, decl)(args…)` is the
+  escape hatch for hand-written AnTT — it emits `decl args…` verbatim as
+  a proposition in requires/ensures position
+  (`pa.antt("specs/src/root.antt", "root_spec")(v.x, v.result)`). `path`
+  and `decl` must be string literals; `path` is relative to the checked
+  file and must sit under the `"src"` dir of an AnTT library (the
+  nearest ancestor `antt-project.json` governs it — an error if none
+  exists). The library is mounted into the generated project under its
+  declared `"name"`; the file maps to the module `<name>.<dirs>.<stem>`
+  (`src/root.antt` → `<name>.root`) and the backend emits the matching
+  `from <module> use <decl>` import. Requirements on the referenced
+  file: its library needs a `Lib.antt` `pub mod` chain reaching the
+  module, its own `mounts` for anything it imports (mounts are *not*
+  inherited from the consumer), and referenced decls must be
+  `unfoldable pub` — the generated spec names them on its `unfolding`
+  line so the tactics can open them. A decl the file doesn't export is
+  only caught by `antt check` (the generated `use` import fails to
+  resolve). See `examples/external_antt.py` + `examples/specs/` for a
+  working library skeleton.
 
 ### `for i in range(…)` loops
 

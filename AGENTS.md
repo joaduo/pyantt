@@ -199,6 +199,24 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
   is rejected (a proposition, not a value read — use `for x in xs`);
   `==`/`!=` on lists joins tuples/Options in the no-Bool-decider
   rejection.
+- `pa.antt(path, decl)(args…)` in requires/ensures is the escape hatch
+  for hand-written AnTT: `contracts.py` validates the call shape (both
+  args literal strings, path relative to the checked file, `.antt`
+  suffix) into a PROP-sorted `anttref` IR node (`AnttRef`), rendered
+  verbatim as `decl args…`. `render_project` resolves each referenced
+  file to its governing library — nearest ancestor `antt-project.json`,
+  file must sit under its `"src"` dir → module `<name>.<dirs>.<stem>`
+  (`src/root.antt` → `<name>.root`) — mounts the lib root under its
+  declared `"name"` (rejecting name clashes with std/native/RattleIeee
+  and duplicate names at different roots), and emits
+  `from <module> use <decl>`. Every referenced decl goes on the spec's
+  `unfolding` line (`_spec_unfolds`) — including decls inside callee
+  contracts, which instantiate into the caller's `let` script — so
+  referenced decls must be `unfoldable pub`. Mounted libraries declare
+  their own mounts (antt has no mount inheritance from the consumer).
+  `examples/specs/` mounts the bundled lib through the gitignored
+  `examples/specs/lib` symlink (`ln -s ~/.local/share/pyantt/lib
+  examples/specs/lib`) — recreate it after a fresh checkout.
 - Tests: prefer a failing unit test in `test_frontend.py` for frontend/IR
   changes; add an e2e case in `test_e2e.py` only when the property needs a
   real `antt` verdict.
