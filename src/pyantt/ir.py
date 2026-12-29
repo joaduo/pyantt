@@ -232,6 +232,9 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #            for `while` loops: (tonat m₀, *cap args, *acc args)
 #   shadowcall value: (ListLoopHelper id, acc index) — a generated shadow
 #            function application; children: (source, *cap args)
+#   foldcall value: (ListLoopHelper id, acc index) — a generated fold
+#            function `F_j` application; children: (source, *cap args,
+#            acc arg)
 #   proj     value: int index, children: (tuple-sorted e,) — `.j`
 #            projection (tuple subscripts, unpacking, multi-acc loopcalls)
 #   attr     value: str field name, children: (record-sorted e,) — `.f`
@@ -245,6 +248,8 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   len      children: (e,) — `of_nat (length e)` (list length as ℤ)
 #   getelem  children: (list e, int i) — `get_elem? e (up i)`; sort
 #            OPTION(elem) — indexing is a proposition in PyAnTT
+#   drop     children: (list e, int k) — `drop (up k) e` — the tail of a
+#            `match` cons pattern (`[x, …, *rest]` binds rest ↦ `drop k`)
 #   some     children: (e,) — `Option.some`; ty OPTION(inner)
 #   none     bare `None` — `Option.none`; ty OPTION(inner) or OPTION()
 #            when the element type is unknown
@@ -575,8 +580,20 @@ class ListLoopHelper:
     list acc it means the delta was the singleton `[x]` and the spec is
     `a_j ++ xs` directly.
 
+    A ``"fold"`` accumulator is the general-fold escape hatch: when the
+    update's residual `σ` reads the accumulator itself but fails the
+    affine spine classification (`a = step(a, x)`, `a = min(a, x)`, …),
+    the helper's ∷ clause steps `a ↦ σ` anyway and a generated fold
+    function `F_j` (`F_j [] c… a = a`, `F_j (x ∷ rest) c… a = F_j rest
+    c… σ`) names the folded result — the spec is `L xs c… a…`.j ≡
+    `F_j xs c… a_j`, always provable since `L` is `F` for that
+    component. `deltas[j]` then holds σ itself (over `elem`, `cap:` and
+    the *own* `acc:` binder — reads of other accumulators stay
+    rejected), `shadows[j]` is ``None``.
+
     `deltas[j]`/`shadows[j]` are Exprs over `var` nodes keyed `elem`
-    (the element) and `cap:<name>` (captured pre-loop vars).
+    (the element) and `cap:<name>` (captured pre-loop vars) — fold
+    deltas additionally use their own `acc:<name>` binder.
     """
 
     id: str  # unique per package: "<module>.<owner>#loop<index>"
@@ -587,9 +604,10 @@ class ListLoopHelper:
     elem_ty: Ty  # element type
     caps: tuple[tuple[str, Ty], ...]  # (name, ty) captured pre-loop vars
     accs: tuple[str, ...]
-    acc_tys: tuple[Ty, ...]  # per-acc type (int | list[U])
-    acc_ops: tuple[str, ...]  # "+" | "-" | "++" per acc
-    deltas: tuple[Expr, ...]  # step residual per acc (elem/cap binders)
+    acc_tys: tuple[Ty, ...]  # per-acc type (int | list[U] | any for folds)
+    acc_ops: tuple[str, ...]  # "+" | "-" | "++" | "fold" per acc
+    deltas: tuple[Expr, ...]  # step residual per acc — `a ⊕ d`, or the
+    # full step σ for "fold" accs (elem/cap/own-acc binders)
     shadows: tuple[Expr | None, ...]  # signed delta per acc; None = const
     loc: Loc | None = None
 

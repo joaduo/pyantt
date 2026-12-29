@@ -42,6 +42,7 @@ from .ir import (
     Ty,
     dead_expr,
     ty_of_sort,
+    tys_compatible,
 )
 
 _FOR_DOCS = "see docs/subset.md for the accepted `for` shapes"
@@ -704,6 +705,13 @@ def _binder_names(e: Expr, out: set[str]) -> None:
         _binder_names(c, out)
 
 
+def _has_acc_binder(e: Expr) -> bool:
+    """Whether a residual mentions any loop-carried `acc:` binder."""
+    if e.kind == "var":
+        return str(e.value).startswith(LOOP_ACC)
+    return any(_has_acc_binder(c) for c in e.children)
+
+
 def _spine_terms(e: Expr, acc_sort: Sort) -> list[tuple[int, Expr]]:
     """Flatten `t₁ ⊕ t₂ ⊕ …` into `(sign, term)` pairs — `+`/`-` for ints
     (sign ±1), `++` for lists (append is non-commutative: sign is +1 and
@@ -993,65 +1001,73 @@ def analyze_list_for(
         if r.kind == "var" and r.value == LOOP_ACC + name:
             continue  # effectively unchanged (e.g. `x = x`)
         acc_ty = env[name].ty
-        if acc_ty is None or (acc_ty.kind not in ("int", "bint") and not acc_ty.listish):
-            raise PyanttError(
-                f"loop variable `{name}` must be int, list, str or bytes — "
-                f"{acc_ty.value if acc_ty else '?'} "
-                "accumulators are not supported in `for x in xs`",
-                loc,
-            )
-        terms = _spine_terms(r, acc_ty.sort)
         acc_key = LOOP_ACC + name
-        hits = [i for i, (s, t) in enumerate(terms) if t.kind == "var" and t.value == acc_key]
-        if not hits:
-            names: set[str] = set()
-            _binder_names(r, names)
-            if acc_key in names:
-                raise PyanttError(
-                    f"loop accumulator `{name}`'s update is not affine — "
-                    f"it must have the shape `{name} = {name} ± <delta>` — {_FOR_DOCS}",
-                    loc,
-                )
+        r_names: set[str] = set()
+        _binder_names(r, r_names)
+        if acc_key not in r_names:
             recomputed.append(name)
             continue
-        if len(hits) > 1 or terms[hits[0]][0] != 1:
-            raise PyanttError(
-                f"nonlinear accumulator `{name}` (e.g. `{name} *= k`) — {_FOR_DOCS}",
-                loc,
-            )
-        if acc_ty.listish and hits[0] != 0:
-            raise PyanttError(
-                f"`{name}` accumulates by prepending — only `+=`/`= {name} + …` "
-                "(append) is supported for lists",
-                loc,
-            )
-        delta_terms = [(s, t) for i, (s, t) in enumerate(terms) if i != hits[0]]
-        if acc_ty.listish and any(s != 1 for s, _ in delta_terms):
-            raise PyanttError(f"nonlinear accumulator `{name}` — {_FOR_DOCS}", loc)
-        d_names: set[str] = set()
-        for _, t in delta_terms:
-            _binder_names(t, d_names)
-        others = [n for n in d_names if n.startswith(LOOP_ACC)]
+        others = [n for n in r_names if n.startswith(LOOP_ACC) and n != acc_key]
         if others:
             raise PyanttError(
                 f"accumulator `{name}` reads another loop-carried variable "
                 f"(coupled updates are not supported) — {_FOR_DOCS}",
                 loc,
             )
+        # `r` reads its own accumulator — either the affine spine `a ⊕ d`
+        # (d free of loop-carried vars) or a general fold step σ.
+        if acc_ty is None or r.sort is not acc_ty.sort or (
+            r.ty is not None and not tys_compatible(r.ty, acc_ty)
+        ):
+            raise PyanttError(
+                f"loop accumulator `{name}`'s update must keep its type "
+                f"({acc_ty.value if acc_ty else '?'} — got "
+                f"{r.ty.value if r.ty else r.sort.value})",
+                loc,
+            )
+        if acc_ty.listish and acc_ty.kind == "list" and not acc_ty.args:
+            # `out = []` left the element type unknown — take it from
+            # the step's type when the step carries one.
+            if r.ty is not None and r.ty.kind == "list" and r.ty.args:
+                acc_ty = r.ty
+            else:
+                raise PyanttError(
+                    f"cannot infer the element type of list accumulator "
+                    f"`{name}` — annotate it (`{name}: list[T] = []`)",
+                    loc,
+                )
+        affine_ok = acc_ty.kind in ("int", "bint") or acc_ty.listish
+        delta_terms: list[tuple[int, Expr]] = []
+        if affine_ok:
+            terms = _spine_terms(r, acc_ty.sort)
+            hits = [
+                i for i, (s, t) in enumerate(terms)
+                if t.kind == "var" and t.value == acc_key
+            ]
+            if len(hits) == 1:
+                delta_terms = [
+                    (s, t) for i, (s, t) in enumerate(terms) if i != hits[0]
+                ]
+                affine_ok = (
+                    terms[hits[0]][0] == 1
+                    and not any(_has_acc_binder(t) for _, t in delta_terms)
+                    and not (acc_ty.listish and hits[0] != 0)
+                    and not (
+                        acc_ty.listish
+                        and any(s != 1 for s, _ in delta_terms)
+                    )
+                )
+            else:
+                affine_ok = False
+        if not affine_ok:
+            # fold step σ = r — the helper's ∷ clause steps `a ↦ σ` and a
+            # generated `F_j` names the fold; any σ over the element,
+            # captures and the accumulator itself is sound.
+            acc_rows.append((name, "fold", r, acc_ty))
+            continue
         delta = _fold_terms(delta_terms, acc_ty.sort, loc)
         if acc_ty.listish:
             op = "++"
-            if acc_ty.kind == "list" and not acc_ty.args:
-                # `out = []` left the element type unknown — take it
-                # from the appended delta.
-                if delta.ty is not None and delta.ty.kind == "list" and delta.ty.args:
-                    acc_ty = delta.ty
-                else:
-                    raise PyanttError(
-                        f"cannot infer the element type of list accumulator "
-                        f"`{name}` — annotate it (`{name}: list[T] = []`)",
-                        loc,
-                    )
         elif any(sg < 0 for sg, _ in delta_terms) and not any(
             sg > 0 for sg, _ in delta_terms
         ):
@@ -1085,7 +1101,9 @@ def analyze_list_for(
         for n, op, d, _ in acc_rows:
             d_names: set[str] = set()
             _binder_names(d, d_names)
-            if op == "++" and _is_elem_singleton(d):
+            if op == "fold":
+                shadows.append(None)  # the `F_j` fold names the invariant
+            elif op == "++" and _is_elem_singleton(d):
                 shadows.append(None)  # spec uses the source itself (`a ++ xs`)
             elif op == "++" or LOOP_ELEM in d_names:
                 shadows.append(d)
@@ -1135,7 +1153,19 @@ def analyze_list_for(
         if acc_rows and helper is not None:
             for j, (name, op, d, _) in enumerate(acc_rows):
                 base = env[name]
-                if helper.shadows[j] is not None:
+                if op == "fold":
+                    # penultimate fold value: `F_j (init xs) c… a`
+                    penult[name] = Expr(
+                        "foldcall", helper.acc_tys[j].sort,
+                        value=(helper.id, j),
+                        children=(
+                            penult_src,
+                            *(env[c] for c, _ in caps),
+                            base,
+                        ),
+                        loc=loc, ty=helper.acc_tys[j],
+                    )
+                elif helper.shadows[j] is not None:
                     e_app = Expr(
                         "shadowcall", helper.acc_tys[j].sort,
                         value=(helper.id, j),

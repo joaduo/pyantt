@@ -76,7 +76,7 @@ _MODULE_OF = {
     "Option": "std.Option", "Option-elim": "std.Option",
     "some": "std.Option", "none": "std.Option", "get_or": "std.Option",
     "List": "std.List", "[]": "std.List", "◌∷◌": "std.List",
-    "◌++◌": "std.List", "foldr": "std.List",
+    "◌++◌": "std.List", "foldr": "std.List", "foldl": "std.List",
     "append-nil": "std.List", "append_assoc": "std.List",
     "length": "native.List", "get_elem?": "native.List",
     "take": "native.List", "drop": "native.List", "set": "native.List",
@@ -273,6 +273,10 @@ class _RenderCtx:
     # elems name) — the induction scaffolding emitted with each shadow
     # `E`; `""` means the decl is not emitted for that acc.
     shadow_aux_names: dict[tuple[str, int], tuple[str, str, str, str]] = field(default_factory=dict)
+    # (helper id, acc j) -> fold function name `F_j` — for `"fold"` accs
+    fold_names: dict[tuple[str, int], str] = field(default_factory=dict)
+    # (helper id, acc j) -> `F_j_fold` name — the `≡ foldl` characterization
+    fold_char_names: dict[tuple[str, int], str] = field(default_factory=dict)
     # complementary filter-shadow families: member helper id -> family
     # (for spec `en`-let injection), emit-site helper id -> families
     # whose `<fn>_lensum` decl that helper's block closes with
@@ -411,6 +415,11 @@ class _Renderer:
             if not e.children:
                 return name
             return f"{name} {self._app_args(e.children)}"
+        if kind == "foldcall":
+            # a generated fold function `F_j` — value is (helper id, j);
+            # children: (source, *cap args, acc arg)
+            name = self.ctx.fold_names[(str(e.value[0]), e.value[1])]
+            return f"{name} {self._app_args(e.children)}"
         if kind == "proj":
             return f"({self.render(e.children[0])}).{e.value}"
         if kind == "attr":
@@ -548,6 +557,14 @@ class _Renderer:
                 f"take (up ({self.render(e.children[1])})) "
                 f"({self.render(e.children[0])})"
             )
+        if kind == "drop":
+            # `match` cons-tail `drop (up k) xs` (native.List takes ℕ first)
+            self.ctx.use("drop")
+            self.ctx.use("up")
+            return (
+                f"drop (up ({self.render(e.children[1])})) "
+                f"({self.render(e.children[0])})"
+            )
         if kind == "oget":
             # `get_or o d` — Option payload extraction for the body-level
             # `==` decider; `d` is a dead value read only under `some`.
@@ -637,6 +654,8 @@ class _Renderer:
         taken.update(ctx.shadow_names.values())
         for pair in ctx.shadow_aux_names.values():
             taken.update(n for n in pair if n)
+        taken.update(ctx.fold_names.values())
+        taken.update(ctx.fold_char_names.values())
         for fam in ctx.lensum_members.values():
             taken.add(fam.name)
         taken.update(ctx.quals)
@@ -966,9 +985,7 @@ class _Renderer:
         goal = self._ensures_goal(fn)
         spec_sig = " → ".join([*telescope, goal])
         lines.append(f"pub {spec_name} : {spec_sig}")
-        unfold_names = [antt_name]
-        for h in fn.loops:
-            unfold_names.append(self.ctx.loop_names[h.id])
+        unfold_names = [antt_name, *self._loop_unfolds(fn)]
         # `Option-elim` is unfoldable: spec goals reduce through a body's
         # `x is None` test only when it's named on the unfolding line.
         if any(
@@ -1124,6 +1141,22 @@ class _Renderer:
         lines.append("")
         return "\n".join(lines)
 
+    def _loop_unfolds(self, fn: "Function") -> list[str]:
+        """`unfolding` names for a function's spec: each loop helper plus
+        the `F_j` fold functions its `"fold"` accumulators reduce
+        through (a fold's invariant `ψ_j` is `F_j`-applied, so spec
+        proofs must open it)."""
+        names: list[str] = []
+        for h in fn.loops:
+            names.append(self.ctx.loop_names[h.id])
+            if isinstance(h, ListLoopHelper):
+                names.extend(
+                    self.ctx.fold_names[(h.id, j)]
+                    for j in range(len(h.accs))
+                    if h.acc_ops[j] == "fold"
+                )
+        return names
+
     def render_list_loop_helper(
         self,
         h: ListLoopHelper,
@@ -1131,6 +1164,8 @@ class _Renderer:
         spec_name: str,
         shadow_names: dict[int, str],
         shadow_aux: dict[int, tuple[str, str, str, str]],
+        fold_names: dict[int, str],
+        fold_char_names: dict[int, str],
         param_names: dict[str, str],
         lensum_families: "tuple[_LensumFamily, ...] | list[_LensumFamily]" = (),
     ) -> str:
@@ -1145,6 +1180,15 @@ class _Renderer:
         E_j : List T → capTys… → accTy_j               -- shadowed accs only
         E_j [] c… = 𝟘 | []
         E_j (x ∷ rest) c… = d_j + E_j rest c…  |  d_j ++ E_j rest c…
+
+        F_j : List T → capTys… → accTy_j → accTy_j     -- "fold" accs only
+        F_j [] c… a = a
+        F_j (x ∷ rest) c… a = F_j rest c… σ_j          -- σ_j reads a
+
+        F_j_fold : (ys : List T) → (c…) → (a : accTy_j)
+                   → F_j ys c… a ≡ foldl (λ a x. σ_j) a ys
+        F_j_fold [] c… a = refl
+        F_j_fold (x ∷ rest) c… a = F_j_fold rest c… σ_j
 
         -- induction scaffolding per shadow — both clause-proved
         -- (`?`s under `--holes`):
@@ -1204,15 +1248,19 @@ class _Renderer:
             ty = h.acc_tys[j]
             return Expr("var", ty.sort, value=LOOP_ACC + h.accs[j], ty=ty)
 
-        # steps `a ⊕ d` — shared by the ∷ clause and the spec's IH call
+        # steps `a ⊕ d` — shared by the ∷ clause and the spec's IH call;
+        # a `"fold"` acc's step is its whole residual σ (which reads
+        # `a` itself — `a ↦ σ`)
         steps = []
         for j, (op, d, ty) in enumerate(zip(h.acc_ops, h.deltas, h.acc_tys)):
             v = acc_var(j)
-            if op == "++":
+            if op == "fold":
+                steps.append(d)
+            elif op == "++":
                 steps.append(Expr("append", Sort.LIST, children=(v, d), ty=ty))
             else:
                 steps.append(Expr("binop", Sort.INT, value=op, children=(v, d), ty=ty))
-        step_args = " ".join(self.render(s) for s in steps)
+        step_args = self._app_args(tuple(steps))
 
         lines: list[str] = []
         if h.loc:
@@ -1431,6 +1479,57 @@ class _Renderer:
                 )
                 lines.append("")
 
+        # fold functions `F_j` — one per `"fold"` acc — with the `≡
+        # foldl` characterization `F_j_fold` (`?`s under `--holes`). The
+        # ∷ clause mirrors the helper's: `F (x ∷ rest) c… a = F rest c…
+        # σ`, and the characterization's step is its own IH since
+        # `foldl g a (x ∷ rest) = foldl g (g a x) rest` — `g a x` being
+        # exactly σ.
+        for j, f_name in fold_names.items():
+            ty = h.acc_tys[j]
+            sigma_s = self.render(h.deltas[j])
+            sigma_arg = self._app_args((h.deltas[j],))
+            f_binders = " ".join([*cap_binders, acc_binders[j]])
+            sig = " → ".join(
+                [list_ty, *(self._ty(t) for _, t in h.caps), self._ty(ty), self._ty(ty)]
+            )
+            lines.append(f"{f_name} : {sig}")
+            lines.append(f"{f_name} [] {f_binders} = {acc_binders[j]}".rstrip())
+            lines.append(
+                f"{f_name} ({x} ∷ {rest}) {f_binders} = "
+                f"{f_name} {rest} {' '.join([*cap_binders, sigma_arg])}".rstrip()
+            )
+            lines.append("")
+
+            char_name = fold_char_names[j]
+            self.ctx.use("foldl")
+            self.ctx.use("refl")
+            self.ctx.use("◌≡◌")
+            step_fn = f"(λ {acc_binders[j]} {x}. {sigma_s})"
+            f_app = f"{f_name} {src} {f_binders}"
+            lines.append(
+                f"{char_name} : ({src} : {list_ty}) → {cap_tele}"
+                f"({acc_binders[j]} : {self._ty(ty)}) → "
+                f"({f_app} ≡ foldl {step_fn} {acc_binders[j]} {src})"
+            )
+            lines.append(f"unfolding {f_name}")
+            if self.ctx.holes:
+                lines.append(
+                    f"{char_name} [] {f_binders} = ?{char_name}_base".rstrip()
+                )
+                lines.append(
+                    f"{char_name} ({x} ∷ {rest}) {f_binders} = ?{char_name}_step".rstrip()
+                )
+            else:
+                char_ih = (
+                    f"{char_name} {rest} {' '.join([*cap_binders, sigma_arg])}"
+                ).rstrip()
+                lines.append(f"{char_name} [] {f_binders} = refl".rstrip())
+                lines.append(
+                    f"{char_name} ({x} ∷ {rest}) {f_binders} = {char_ih}".rstrip()
+                )
+            lines.append("")
+
         # `Σ_j len (E_j ys c…) ≡ len ys` — one decl per complementary
         # family of `ite`-filtered shadows; the guards' truth vectors
         # over the three order states `(a<b, a≡b, b<a)` sum to one, so
@@ -1517,7 +1616,9 @@ class _Renderer:
             else self.render(Expr("all", Sort.PROP, children=tuple(goal_exprs)))
         )
         lines.append(f"{spec_name} : {' → '.join([*telescope, goal])}")
-        lines.append(f"unfolding {' '.join([antt_name, *shadow_names.values()])}")
+        lines.append(
+            f"unfolding {' '.join([antt_name, *shadow_names.values(), *fold_names.values()])}"
+        )
         holes = self.ctx.holes
         if holes:
             lines.append(f"{spec_name} [] {binders} = ?{spec_name}_base".rstrip())
@@ -1528,7 +1629,15 @@ class _Renderer:
             ih = f"{spec_name} {rest} {' '.join([*cap_binders, step_args])}".rstrip()
             base_ps, step_ps = [], []
             for j in range(len(h.accs)):
-                if h.acc_tys[j].listish:
+                if h.acc_ops[j] == "fold":
+                    # `L` and `F_j` step by the same σ — base is `a ≡ a`
+                    # and the step is exactly the IH (its `.j` component
+                    # for a tuple result).
+                    base_ps.append("refl")
+                    step_ps.append(
+                        ih if len(h.accs) == 1 else f"({ih}).{j}"
+                    )
+                elif h.acc_tys[j].listish:
                     base_ps.append(f"sym (append-nil {acc_binders[j]})")
                     step_ps.append(
                         f"grind (append_assoc"
@@ -1867,9 +1976,7 @@ class _Renderer:
             *(f"({param_names[p.name]} : {self._ty(p.ty)})" for p in fn.params),
         ]
         lines.append(f"{worker_spec_name} : {' → '.join(telescope)} → {spec_goal}")
-        unfold_names = [worker_name]
-        for h in fn.loops:
-            unfold_names.append(ctx.loop_names[h.id])
+        unfold_names = [worker_name, *self._loop_unfolds(fn)]
         if any(
             _expr_has_kind(t, "isnone")
             for t in (fn.body, *fn.requires, *fn.ensures)
@@ -2071,8 +2178,7 @@ class _Renderer:
         # line covers every member's needs (the block unfolds as a whole).
         unfold_names: list[str] = [worker_names[fn.name] for fn in fns]
         for fn in fns:
-            for h in fn.loops:
-                unfold_names.append(ctx.loop_names[h.id])
+            unfold_names.extend(self._loop_unfolds(fn))
             if any(
                 _expr_has_kind(t, "isnone")
                 for t in (fn.body, *fn.requires, *fn.ensures)
@@ -3237,7 +3343,7 @@ def _list_rulesets(e: Expr, out: set[str]) -> None:
     goals)."""
     if e.kind in ("append", "len", "take"):
         out.add("lengths")
-    if e.kind in ("getelem", "getor", "shadowcall"):
+    if e.kind in ("getelem", "getor", "shadowcall", "drop", "foldcall"):
         out.add("elements")
         out.add("lengths")
     if (
@@ -3260,6 +3366,17 @@ def _list_psi(h: ListLoopHelper, j: int) -> Expr:
     acc = Expr("var", ty.sort, value=LOOP_ACC + h.accs[j], ty=ty)
     src = Expr("var", Sort.LIST, value=LOOP_SRC, ty=Ty.list(h.elem_ty))
     op, d, shadow = h.acc_ops[j], h.deltas[j], h.shadows[j]
+    if op == "fold":
+        # `F_j src c… a` — the named fold is the invariant RHS itself.
+        return Expr(
+            "foldcall", ty.sort, value=(h.id, j),
+            children=(
+                src,
+                *(Expr("var", t.sort, value=LOOP_CAP + c, ty=t) for c, t in h.caps),
+                acc,
+            ),
+            ty=ty,
+        )
     if shadow is not None:
         e_app = Expr(
             "shadowcall", ty.sort, value=(h.id, j),
@@ -3847,6 +3964,10 @@ def render_project(
         # scaffolding decls per shadow: (fold-char name, property name,
         # lenle name, elems name) — `""` slots are not emitted
         shadow_aux_names: dict[tuple[str, int], tuple[str, str, str, str]] = {}
+        # general-fold accs: (helper id, acc j) -> `F_j` name and its
+        # `F_j_fold` (`≡ foldl`) characterization name
+        fold_names: dict[tuple[str, int], str] = {}
+        fold_char_names: dict[tuple[str, int], str] = {}
         # complementary filter-shadow families — member helper id ->
         # family, emit-site helper id -> families
         lensum_members: dict[str, _LensumFamily] = {}
@@ -3922,6 +4043,19 @@ def render_project(
                                 sanitize(f"{e_name}{prop}", used_names),
                                 lenle,
                                 elems,
+                            )
+                        if h.acc_ops[j] == "fold":
+                            # `F` is named for its accumulator too —
+                            # `<fn>_<acc>_fold`; the `≡ foldl`
+                            # characterization takes `_fold_char`.
+                            f_name = sanitize(
+                                f"{antt_names[fn.name]}_"
+                                f"{_decl_frag(h.accs[j])}_fold",
+                                used_names,
+                            )
+                            fold_names[(h.id, j)] = f_name
+                            fold_char_names[(h.id, j)] = sanitize(
+                                f"{f_name}_char", used_names
                             )
                 if isinstance(h, WhileLoopHelper):
                     while_aux_names[h.id] = (
@@ -4000,6 +4134,8 @@ def render_project(
             "loop_helpers": loop_helpers,
             "shadow_names": shadow_names,
             "shadow_aux_names": shadow_aux_names,
+            "fold_names": fold_names,
+            "fold_char_names": fold_char_names,
             "lensum_members": lensum_members,
             "lensum_emit": lensum_emit,
             "while_aux_names": while_aux_names,
@@ -4027,6 +4163,8 @@ def render_project(
         loop_helpers = t["loop_helpers"]  # type: ignore[assignment]
         shadow_names = t["shadow_names"]  # type: ignore[assignment]
         shadow_aux_names = t["shadow_aux_names"]  # type: ignore[assignment]
+        fold_names = t["fold_names"]  # type: ignore[assignment]
+        fold_char_names = t["fold_char_names"]  # type: ignore[assignment]
         lensum_members = t["lensum_members"]  # type: ignore[assignment]
         lensum_emit = t["lensum_emit"]  # type: ignore[assignment]
         while_aux_names = t["while_aux_names"]  # type: ignore[assignment]
@@ -4051,6 +4189,8 @@ def render_project(
             loop_spec_names=loop_spec_names,
             shadow_names=shadow_names,
             shadow_aux_names=shadow_aux_names,
+            fold_names=fold_names,
+            fold_char_names=fold_char_names,
             lensum_members=lensum_members,
             lensum_emit=lensum_emit,
             while_aux_names=while_aux_names,
@@ -4128,9 +4268,19 @@ def render_project(
                         h_shadow_aux = {
                             j: shadow_aux_names[(h.id, j)] for j in h_shadows
                         }
+                        h_folds = {
+                            j: fold_names[(h.id, j)]
+                            for j in range(len(h.accs))
+                            if h.acc_ops[j] == "fold"
+                        }
+                        h_fold_chars = {
+                            j: fold_char_names[(h.id, j)] for j in h_folds
+                        }
                         h_used |= set(h_shadows.values())
                         for pair in h_shadow_aux.values():
                             h_used |= {n for n in pair if n}
+                        h_used |= set(h_folds.values())
+                        h_used |= set(h_fold_chars.values())
                         h_used |= {f.name for f in lensum_emit.get(h.id, ())}
                         elem_base = h.x_name if h.x_name.isidentifier() else "x"
                         h_params = {
@@ -4145,7 +4295,8 @@ def render_project(
                         chunks.append(
                             renderer.render_list_loop_helper(
                                 h, loop_names[h.id], loop_spec_names[h.id],
-                                h_shadows, h_shadow_aux, h_params,
+                                h_shadows, h_shadow_aux, h_folds,
+                                h_fold_chars, h_params,
                                 lensum_emit.get(h.id, ()),
                             )
                         )

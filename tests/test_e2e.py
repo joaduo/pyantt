@@ -1379,6 +1379,194 @@ def f(xs: list[int]) -> int:
     assert result.returncode == 1
 
 
+# -- general folds (`a = step(a, x)`) and `match` destructuring ---------------
+
+
+def test_list_fold_min_verifies(tmp_path):
+    """`m = min(m, x)` — a general-fold accumulator. The helper steps
+    `a ↦ σ`, `F_m` names the fold, `F_m_fold_char` gives the `foldl`
+    characterization, and `L_spec` discharges by clause."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def fold_min(xs: list[int]) -> int:
+    m = 0
+    for x in xs:
+        m = min(m, x)
+    return m
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_fold_product_verifies(tmp_path):
+    """`p *= x` — a nonlinear step is a fold, not a rejection."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def prod(xs: list[int]) -> int:
+    p = 1
+    for x in xs:
+        p *= x
+    return p
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_fold_prepend_verifies(tmp_path):
+    """`out = [x] + out` — a prepend (acc not at the `++` spine head) is
+    a fold over `list`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def rev(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out = [x] + out
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_fold_mixed_accs_verify(tmp_path):
+    """An affine acc and a fold acc in one loop: `s += x` keeps its
+    `E`-shadow spec while `m = min(m, x)` gets `F_m`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def sums_min(xs: list[int]) -> int:
+    s = 0
+    m = 0
+    for x in xs:
+        s += x
+        m = min(m, x)
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_match_recursion_verifies(tmp_path):
+    """Structural recursion through `match` — `count_down` recurs on
+    `t` (`drop (up 1) xs`); `decreases=pa.len(v.xs)` discharges via
+    `length-drop` (the `lengths` ruleset)."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=v.result >= 0, decreases=pa.len(v.xs))
+def count_down(xs: list[int]) -> int:
+    match xs:
+        case []:
+            return 0
+        case [h, *t]:
+            return 1 + count_down(t)
+        case _:
+            return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_match_sum_recursion_verifies(tmp_path):
+    """`match` arm values fold into the return term — `total` sums via
+    head/tail destructuring."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=True, decreases=pa.len(v.xs))
+def total(xs: list[int]) -> int:
+    match xs:
+        case [h, *t]:
+            return h + total(t)
+        case _:
+            return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_match_fallthrough_verifies(tmp_path):
+    """A non-exhaustive `match` falls through to the continuation like
+    Python — `first` reads `xs[0]` under `len ≥ 1`, else 0."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def first(xs: list[int]) -> int:
+    match xs:
+        case [h, *t]:
+            return h
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_insert_structural_recursion_verifies(tmp_path):
+    """`insert` — an `if`-guarded self-call under a `match` cons arm:
+    the shape insertion sort needs."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=True, decreases=pa.len(v.xs))
+def insert(x: int, xs: list[int]) -> list[int]:
+    match xs:
+        case []:
+            return [x]
+        case [h, *t]:
+            if x <= h:
+                return [x, h] + t
+            return [h] + insert(x, t)
+        case _:
+            return [x]
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_insertion_sort_fold_verifies(tmp_path):
+    """Insertion sort as a fold — `out = insert(x, out)` reads the
+    accumulator through a contract call."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=True, decreases=pa.len(v.xs))
+def insert(x: int, xs: list[int]) -> list[int]:
+    match xs:
+        case []:
+            return [x]
+        case [h, *t]:
+            if x <= h:
+                return [x, h] + t
+            return [h] + insert(x, t)
+        case _:
+            return [x]
+
+@pa.contract(ensures=True)
+def insertion_sort(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out = insert(x, out)
+    return out
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 # -- bounded quantification: all(... for i in pa.range(...)) ------------------
 
 

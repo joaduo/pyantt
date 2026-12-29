@@ -27,11 +27,14 @@ src/pyantt/
   body.py       statement/expression bodies -> value IR (SSA-ish env merge,
                 `call` nodes for contract functions in the package,
                 `xs.append(e)` statement sugar, list-comprehension
-                desugar to `for`+`append`, `raise` -> `none` in
+                desugar to `for`+`append`, `match` on `list[T]` ->
+                `ite`/`getor`/`drop` destructuring, `raise` -> `none` in
                 `T | None` returns)
   loops.py      `for i in range(…)` + `for x in xs` recognition —
                 affine-form engine (range) / spine-analysis (lists);
-                rejects everything the invariant synthesis cannot state
+                non-affine `a = step(a, x)` updates become "fold" accs
+                (a generated `F_j` + `F_j_fold` `≡ foldl` decl); coupled
+                updates are rejected
   ir.py         Expr/Sort/Ty/Param/Signature/Function/LoopHelper/
                 ListLoopHelper dataclasses
   warnings.py   semantic-delta warnings (docs/subset.md §3.3):

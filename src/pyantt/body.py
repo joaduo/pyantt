@@ -232,6 +232,8 @@ class BodyCompiler:
             elif isinstance(stmt, ast.For):
                 env = self._for(stmt, env)
                 i += 1
+            elif isinstance(stmt, ast.Match):
+                return self._match(stmt, stmts, i, env, path)
             elif isinstance(stmt, ast.While):
                 env = self._while(stmt, env)
                 i += 1
@@ -538,6 +540,238 @@ class BodyCompiler:
             loc=loc, ty=self.return_ty,
         )
         return _Seq(cont.env, term, not _has_hole(term))
+
+    def _match(
+        self,
+        stmt: ast.Match,
+        stmts: list[ast.stmt],
+        i: int,
+        env: dict[str, Expr],
+        path: tuple[tuple[Expr, bool], ...],
+    ) -> _Seq:
+        """`match xs: case []: …; case [h, *t]: …` — list destructuring.
+
+        The subject must be a `list[T]`; each arm lowers to a `len` test
+        plus `get_or`/`drop` bindings (`[x₀, x₁, …, *rest]` matches
+        `len ≥ k` with `x_j ↦ xs[j]` and `rest ↦ xs[k:]`), so the whole
+        `match` is a right-nested `ite` over the arm tests — first
+        matching arm wins, exactly as Python. `case _:` (or `case
+        name:`) is an unconditional arm; without one a non-matching
+        subject falls through, like Python. Pattern names are scoped to
+        their arm: bound on all arms (or the fallthrough) they merge
+        into the continuation env; bound on some only they land in
+        `possibly_unbound`.
+        """
+        loc = Loc.from_node(stmt)
+        subj = self._value(stmt.subject, env)
+        if subj.ty is None or subj.ty.kind != "list" or not subj.ty.args:
+            raise PyanttError(
+                "only `match` on a `list[T]` value is supported — "
+                "`[]` / `[x, …, *rest]` / `_` sequence patterns "
+                "(no `str`/`bytes`/tuple subjects, no guards, no "
+                "literal or class patterns)",
+                loc,
+            )
+        elem_ty = subj.ty.args[0]
+        arms: list[tuple[Expr | None, list[ast.stmt], dict[str, Expr]]] = []
+        for idx, case in enumerate(stmt.cases):
+            if case.guard is not None:
+                raise PyanttError(
+                    "`case … if …` guards are not supported",
+                    Loc.from_node(case.pattern),
+                )
+            test, binds = self._match_pattern(case.pattern, subj, elem_ty)
+            aenv = env.copy()
+            aenv.update(binds)
+            arms.append((test, case.body, aenv))
+            if test is None and idx + 1 < len(stmt.cases):
+                raise PyanttError(
+                    "`case` after a catch-all pattern is unreachable",
+                    Loc.from_node(stmt.cases[idx + 1].pattern),
+                )
+        if not arms:
+            raise PyanttError("`match` needs at least one `case`", loc)
+
+        results: list[tuple[Expr | None, _Seq]] = []
+        priors: list[Expr] = []
+        for test, body, aenv in arms:
+            apath = (*path, *((t, False) for t in priors))
+            if test is not None:
+                apath = (*apath, (test, True))
+            results.append((test, self._seq(body, 0, aenv, apath)))
+            if test is not None:
+                priors.append(test)
+        exhaustive = results[-1][0] is None
+        all_nr = all(res.noreturn for _, res in results)
+
+        if all_nr and exhaustive:
+            if i + 1 < len(stmts):
+                raise PyanttError(
+                    "unreachable statement after a `match` whose cases "
+                    "all return",
+                    Loc.from_node(stmts[i + 1]),
+                )
+            term = results[-1][1].term
+            assert term is not None
+            for (test, res) in reversed(results[:-1]):
+                term = Expr(
+                    "ite", self.return_ty.sort,
+                    children=(test, res.term, term), loc=loc, ty=self.return_ty,
+                )
+            return _Seq(env, term, True)
+
+        # continuation env — the n-way analogue of `_merge_envs`: each
+        # name's post-match value is `ite t₀ v₀ (ite t₁ v₁ (… tail))`
+        # where `tail` is the fallthrough (base) value when the last arm
+        # is conditional.
+        names: set[str] = set(env)
+        for _, res in results:
+            names.update(res.env)
+        merged: dict[str, Expr] = {}
+        maybe_unbound: set[str] = set()
+        for name in names:
+            leaves: list[Expr | None] = []
+            missing = False
+            for _, res in results:
+                v = res.env.get(name)
+                if v is None:
+                    v = env.get(name)
+                    if v is None:
+                        missing = True
+                leaves.append(v)
+            tail = leaves[-1] if exhaustive else env.get(name)
+            if tail is None or missing:
+                if name in env or any(x is not None for x in leaves):
+                    maybe_unbound.add(name)
+                continue
+            vals = [*leaves, tail]
+            ref_ty = next(v.ty for v in vals if v is not None and v.ty)
+            for v in vals:
+                if v is not None and v.ty is not None and ref_ty is not None and (
+                    not tys_compatible(ref_ty, v.ty)
+                ):
+                    raise PyanttError(
+                        f"variable `{name}` has different types across "
+                        f"`match` cases ({ref_ty.value} vs {v.ty.value})",
+                        loc,
+                    )
+            assert tail is not None
+            val = tail
+            for (test, _), v in reversed(list(zip(results, leaves))):
+                if test is not None:
+                    val = Expr(
+                        "ite", v.sort, children=(test, v, val),
+                        loc=loc, ty=v.ty or tail.ty,
+                    )
+                else:
+                    val = v
+            merged[name] = val
+        self.possibly_unbound |= maybe_unbound
+        for name in list(self.possibly_unbound):
+            if name in merged:
+                self.possibly_unbound.discard(name)
+
+        # the continuation only provably runs under `all tests false`
+        # when every arm returns; otherwise any arm may fall through.
+        if all_nr:
+            cont_path = (*path, *((t, False) for t in priors))
+        else:
+            cont_path = path
+        cont = self._seq(stmts, i + 1, merged, cont_path)
+
+        def branch_term(res: _Seq) -> Expr | None:
+            if res.noreturn:
+                return res.term
+            if res.term is None:
+                return cont.term
+            return _fill_holes(res.term, cont.term)
+
+        term: Expr | None = cont.term if cont.term is not None else _hole(
+            self.return_ty, loc
+        )
+        for (test, res) in reversed(results):
+            bt = branch_term(res)
+            if test is None:
+                term = bt if bt is not None else _hole(self.return_ty, loc)
+            else:
+                term = Expr(
+                    "ite", self.return_ty.sort,
+                    children=(
+                        test,
+                        bt if bt is not None else _hole(self.return_ty, loc),
+                        term,
+                    ),
+                    loc=loc, ty=self.return_ty,
+                )
+        return _Seq(cont.env, term, not _has_hole(term))
+
+    def _match_pattern(
+        self, pat: ast.pattern, subj: Expr, elem_ty: Ty
+    ) -> tuple[Expr | None, dict[str, Expr]]:
+        """One `case` pattern over a `list[T]` subject: returns the arm's
+        Bool test (`None` = catch-all) and the names it binds.
+
+        Supported shapes: `[]`/`[x, …]`/`[x, …, *rest]` (`MatchSequence`
+        of `MatchAs` items plus an optional trailing `MatchStar`), and
+        `MatchAs` (`_` / `name`, or `<pat> as name`). `x_j` binds to
+        `get_or xs (up j) <dead>` — total like every generated list
+        read; `rest` binds to `drop (up k) xs` so `len` measures of
+        structural recursions decrease by `length-drop`."""
+        loc = Loc.from_node(pat)
+        len_s = Expr("len", Sort.INT, children=(subj,), loc=loc, ty=Ty.INT)
+        if isinstance(pat, ast.MatchAs):
+            binds: dict[str, Expr] = {}
+            test: Expr | None = None
+            if pat.pattern is not None:
+                test, binds = self._match_pattern(pat.pattern, subj, elem_ty)
+            if pat.name is not None:
+                binds[pat.name] = subj
+            return test, binds
+        if isinstance(pat, ast.MatchSequence):
+            items = list(pat.patterns)
+            star: ast.MatchStar | None = None
+            if items and isinstance(items[-1], ast.MatchStar):
+                star = items.pop()  # type: ignore[assignment]
+            binds = {}
+            for j, p in enumerate(items):
+                if not isinstance(p, ast.MatchAs) or p.pattern is not None:
+                    raise PyanttError(
+                        "only plain names (`case [x, y, *rest]`), `_` and "
+                        "`[]` are supported inside list patterns",
+                        Loc.from_node(p),
+                    )
+                if p.name is not None:
+                    binds[p.name] = Expr(
+                        "getor", elem_ty.sort,
+                        children=(subj, Expr.const(j, loc=loc), dead_expr(elem_ty)),
+                        loc=Loc.from_node(p), ty=elem_ty,
+                    )
+            if star is not None and star.name is not None:
+                binds[star.name] = Expr(
+                    "drop", Sort.LIST,
+                    children=(subj, Expr.const(len(items), loc=loc)),
+                    loc=Loc.from_node(star), ty=subj.ty,
+                )
+            if star is None:
+                test = Expr(
+                    "cmp", Sort.BOOL, value="==",
+                    children=(len_s, Expr.const(len(items), loc=loc)),
+                    loc=loc, ty=Ty.BOOL,
+                )
+            elif not items:
+                test = None  # `case [*rest]` matches any list
+            else:
+                test = Expr(
+                    "cmp", Sort.BOOL, value=">=",
+                    children=(len_s, Expr.const(len(items), loc=loc)),
+                    loc=loc, ty=Ty.BOOL,
+                )
+            return test, binds
+        raise PyanttError(
+            "unsupported `case` pattern — only `[]`, `[x, …]`, "
+            "`[x, …, *rest]` and `_`/`name` are supported on lists",
+            loc,
+        )
 
     def _merge_envs(
         self, test: Expr, env_t: dict[str, Expr], env_e: dict[str, Expr], base: dict[str, Expr]
@@ -1781,7 +2015,7 @@ def _subst_vars(e: Expr, env: dict[str, Expr]) -> Expr:
 
 
 def _has_call(e: Expr) -> bool:
-    return e.kind in ("call", "loopcall", "shadowcall") or any(
+    return e.kind in ("call", "loopcall", "shadowcall", "foldcall") or any(
         _has_call(c) for c in e.children
     )
 

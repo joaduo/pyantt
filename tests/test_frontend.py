@@ -2836,9 +2836,11 @@ def f(xs: list[int]) -> int:
 """))
 
 
-def test_for_list_nonlinear_rejected(tmp_path):
-    with pytest.raises(PyanttError, match="not affine"):
-        parse_file(write(tmp_path, """
+def test_for_list_fold_acc(tmp_path):
+    """`a = <expr reading a>` that is not an affine `a ⊕ d` spine is a
+    general fold: `acc_ops` is ``"fold"``, `deltas` keeps the whole
+    residual σ (which may read the acc itself), `shadows` stays None."""
+    fns = parse_file(write(tmp_path, """
 import pyantt as pa
 
 @pa.contract(ensures=True)
@@ -2847,6 +2849,98 @@ def f(xs: list[int]) -> int:
     for x in xs:
         p *= x
     return p
+"""))
+    h = fns[0].loops[0]
+    assert h.acc_ops == ("fold",)
+    assert h.shadows == (None,)
+    assert h.deltas[0].kind == "binop" and h.deltas[0].value == "*"
+
+
+def test_for_list_fold_min(tmp_path):
+    """`m = min(m, x)` lowers to an `ite` reading `m` — a fold acc."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    m = 0
+    for x in xs:
+        m = min(m, x)
+    return m
+"""))
+    h = fns[0].loops[0]
+    assert h.acc_ops == ("fold",)
+    assert h.deltas[0].kind == "ite"
+
+
+def test_for_list_fold_prepend(tmp_path):
+    """`out = [x] + out` (a prepend — acc not at spine head) is a fold,
+    not a `++` accumulator."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    out = []
+    for x in xs:
+        out = [x] + out
+    return out
+"""))
+    h = fns[0].loops[0]
+    assert h.acc_ops == ("fold",)
+    assert h.acc_tys[0].value == "list[int]"
+
+
+def test_for_list_fold_mixed_accs(tmp_path):
+    """An affine acc and a fold acc coexist; each gets its own op."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    s = 0
+    m = 0
+    for x in xs:
+        s += x
+        m = min(m, x)
+    return s
+"""))
+    h = fns[0].loops[0]
+    assert h.accs == ("m", "s")
+    assert h.acc_ops == ("fold", "+")
+    assert h.shadows[0] is None
+    assert h.shadows[1] is not None
+
+
+def test_for_list_fold_coupled_rejected(tmp_path):
+    """A fold residual may read only its own acc — another
+    loop-carried var stays rejected."""
+    with pytest.raises(PyanttError, match="coupled"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    s = 0
+    m = 0
+    for x in xs:
+        s += x
+        m = min(m, s)
+    return m
+"""))
+
+
+def test_for_list_fold_type_change_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="must keep its type"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    m = 0
+    for x in xs:
+        m = [x] + [m]
+    return m
 """))
 
 
@@ -2864,6 +2958,207 @@ def f(xs: list[int]) -> int:
     body = fns[0].body
     assert body.kind == "ite"
     assert body.children[2].kind == "getor"
+
+
+# -- `match` on `list[T]` ----------------------------------------
+
+
+def test_match_list_shape(tmp_path):
+    """`match xs: case []: …; case [h, *t]: …` lowers to nested `ite`s
+    over `len` tests; `t` binds to `drop (up 1) xs`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case []:
+            return 0
+        case [h, *t]:
+            return h
+        case _:
+            return -1
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    # [] arm test: `len xs == 0`
+    t0 = body.children[0]
+    assert t0.kind == "cmp" and t0.value == "=="
+    assert t0.children[0].kind == "len"
+    # cons arm test: `len xs >= 1`
+    inner = body.children[2]
+    assert inner.kind == "ite"
+    t1 = inner.children[0]
+    assert t1.kind == "cmp" and t1.value == ">="
+    # `h` renders as `getor xs 0 <dead>`
+    h_expr = inner.children[1]
+    assert h_expr.kind == "getor" and h_expr.children[1].value == 0
+
+
+def test_match_list_rest_binds_drop(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    match xs:
+        case [h, *t]:
+            return t
+        case _:
+            return xs
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    t_arm = body.children[1]
+    assert t_arm.kind == "drop"
+    assert t_arm.children[0].kind == "var" and t_arm.children[0].value == "xs"
+    assert t_arm.children[1].value == 1
+
+
+def test_match_list_fixed_width(tmp_path):
+    """`case [x, y]` (no star) tests `len == 2` and binds via getor."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case [a, b]:
+            return a + b
+        case _:
+            return 0
+"""))
+    body = fns[0].body
+    assert body.children[0].value == "=="
+    assert body.children[0].children[1].value == 2
+
+
+def test_match_arm_scoped_names(tmp_path):
+    """A name bound only inside an arm is not visible after the match."""
+    with pytest.raises(PyanttError):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case [h, *t]:
+            y = h
+        case _:
+            pass
+    return y
+"""))
+
+
+def test_match_merged_assign(tmp_path):
+    """A name assigned on every arm merges through the `ite`s."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case []:
+            y = 0
+        case [h, *t]:
+            y = h
+        case _:
+            y = -1
+    return y
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+
+
+def test_match_nonlist_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="list"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int) -> int:
+    match n:
+        case _:
+            return 0
+"""))
+
+
+def test_match_guard_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="guards"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case [h, *t] if h > 0:
+            return h
+        case _:
+            return 0
+"""))
+
+
+def test_match_unreachable_case_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="unreachable"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case _:
+            return 0
+        case []:
+            return 1
+"""))
+
+
+def test_match_pattern_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="pattern"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case 0:
+            return 0
+        case _:
+            return 1
+"""))
+
+
+def test_match_all_arms_return(tmp_path):
+    """An exhaustive all-return `match` contributes an `ite` of terms
+    and rejects trailing statements."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case []:
+            return 0
+        case _:
+            return 1
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    assert body.children[1].value == 0 and body.children[2].value == 1
+
+    with pytest.raises(PyanttError, match="unreachable"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> int:
+    match xs:
+        case []:
+            return 0
+        case _:
+            return 1
+    return 2
+"""))
 
 
 # -- append / comprehensions / raise ----------------------------

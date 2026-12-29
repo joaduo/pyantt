@@ -49,6 +49,9 @@ lowers contract-annotated functions to a small verification IR, renders
   implicit else, so `if a: (if b: return 1) … return 3` compiles to
   `ite a (ite b 1 3) …`, and a path that still falls off the end of
   the function is the usual `missing return` error.
+- `match` on a `list[T]` subject with `[]` / `[x, …]` /
+  `[x, …, *rest]` / `_`/`name` sequence patterns — the structural
+  list-destructuring surface (see its own section below).
 - `pass`, docstrings.
 - `xs.append(e)` as a statement — sugar for `xs = xs + [e]` (the only
   method-call surface; `extend`/item-assignment/`pop` don't exist).
@@ -451,6 +454,33 @@ statement shapes are recognized:
 - **Recomputed variables** — `x = E` where `E` mentions only caps and
   accumulators, resolved like the `range` case: the value after the
   last iteration, guarded so an empty list keeps the pre-loop value.
+- **General folds** — an accumulator update `a = σ` that reads `a`
+  itself without fitting the affine `a ⊕ d` spine — `m = min(m, x)`,
+  `p *= x`, `out = insert(x, out)` (a contract call), `out = [x] + out`
+  (a prepend) — is a *fold accumulator*: the helper still steps
+  `a ↦ σ` per element, and a generated *fold function* `F`
+  (`F [] c… a = a`, `F (x ∷ rest) c… a = F rest c… σ`) names the
+  folded result. The spec's per-acc invariant is `L xs c… a….j ≡
+  F xs c… a_j` — provable by construction since `L` and `F` step by
+  the same σ — so `result` reads as `F xs …` to the cascade.
+  Two generated decls make `F` usable: `F` itself (callable from a
+  `tactics=` string or a `@pa.lemma`) and `F_fold_char`, the
+  clause-proved `foldl` characterization
+  `F ys c… a ≡ foldl (λ a x. σ) a ys`.
+  σ may be *any* expression over the element, captured variables and
+  the accumulator itself — `ite`s, calls, nested arithmetic — but it
+  may read **only its own** accumulator: an update reading another
+  loop-carried variable stays rejected as coupled, and an update
+  changing the acc's type is rejected. Properties *of* the fold
+  (`𝟘 ≤ F xs`, `len (F xs) ≡ len xs`, sortedness) are **not**
+  synthesized — unlike `E`-shadow accs there is no `F_length`/`F_nonneg`
+  scaffold — so an ensures over a fold result needs the manual channel
+  (`tactics=` with a `@pa.lemma` induction, or `--holes`). The affine
+  fast path is unchanged: `a += x` still gets `E` shadows and the
+  closed/pointwise specs, which are strictly more informative.
+- **Generated-name stability for folds** — `F` is named
+  `<fn>_<acc>_fold` and its characterization `<fn>_<acc>_fold_char`
+  (same collision-suffix rule as the shadow names).
 
 A single-generator list comprehension `[f(x) for x in xs]` —
 optionally with `if p(x)` filters (multiple `if`s conjoin) — desugars
@@ -462,9 +492,9 @@ scoped to the comprehension, Python-style.
 
 Rejections mirror `range` loops: `break`/`continue`/`return`/`else`,
 nested loops, `if`-conditional updates that aren't append-only,
-coupled accumulators (including `a.append(e)` where `e` reads another
-loop-carried variable), deltas
-mentioning loop-carried non-acc variables, and non-plain targets
+coupled accumulators (any update — affine or fold — reading another
+loop-carried variable, including `a.append(e)` where `e` does), and
+non-plain targets
 (`for xs[0]`, `for (x, y)` nested deeper than one tuple level). The
 loop variable and tuple-element binders are scoped to the loop.
 
@@ -484,6 +514,70 @@ Semantic deltas vs Python:
   proposition, not a `Bool` term); contract `==` is `≡`.
 - `bool` elements and nested `list[list[…]]`/`tuple`/`Optional`
   elements follow the same type rules as their scalar versions.
+
+### `match` — list destructuring
+
+`match xs:` where `xs` is a `list[T]` is the head/tail destructuring
+surface (needs Python ≥ 3.10 — `match` statements only):
+
+```python
+match xs:
+    case []:
+        return 0
+    case [h, *t]:
+        return 1 + count_down(t)
+    case _:
+        return 0
+```
+
+- **Patterns**: `[]`, `[x₀, x₁, …]` (exact length), `[x₀, …, *rest]`
+  (at-least length, starred tail), `_` and bare `name` (catch-alls —
+  `name` rebinds the subject), and `<pat> as name`. Item sub-patterns
+  must be plain names or `_` — no literal, class, mapping, or nested
+  sequence patterns, and no `if` guards. A `case` after a catch-all is
+  an unreachable-case error.
+- **Lowering**: the `match` is a right-nested `ite` over arm tests —
+  first matching arm wins, exactly like Python. `case [x₀, …, *rest]`
+  tests `len xs ≥ k` (`== k` without a star); `x_j` binds to
+  `get_or xs (up j) <dead>` (total, like every generated list read —
+  the default is unreachable under the arm test) and `rest` binds to
+  `drop (up k) xs`.
+- **Scoping**: pattern names are bound only inside their arm — a name
+  bound on *every* arm (or on all arms plus the fallthrough path when
+  the match isn't exhaustive) merges into the continuation env like an
+  `if` merge; a name bound on some arms only reads as
+  possibly-unbound after the match. Python actually leaks pattern
+  bindings into the enclosing scope, but a non-taken arm would leave
+  them unbound — the conservative merge matches Python's runtime
+  behavior wherever it is well-defined.
+- **Fallthrough**: without a catch-all arm a non-matching subject just
+  skips the `match` (Python semantics) — the continuation runs under
+  all tests false.
+- Arms are ordinary statement sequences: `return`, `if`, `for`,
+  nested `match`, calls all work. A `match` inside `for`/`while`
+  bodies stays rejected with the other statement forms there.
+
+The `drop`-bound tail is what makes **structural list recursion** go:
+with `decreases=pa.len(v.xs)` (§Recursion), `f(t)` inside a cons arm
+recurs on `drop (up k) xs`, and the generated `f_size` obligation
+`of_nat (length (drop (up k) xs)) < of_nat (length xs)` discharges via
+`length-drop` (the `lengths` ruleset) under the arm's `len ≥ k` path
+condition. `insert`, `sum`, `map`, `filter`, insertion sort's
+`insert(h, sort(t))` all take this shape:
+
+```python
+@pa.contract(ensures=True, decreases=pa.len(v.xs))
+def insert(x: int, xs: list[int]) -> list[int]:
+    match xs:
+        case []:
+            return [x]
+        case [h, *t]:
+            if x <= h:
+                return [x, h] + t
+            return [h] + insert(x, t)
+        case _:
+            return [x]
+```
 
 ### `while cond:` — user invariants + a termination measure
 
@@ -557,7 +651,9 @@ A function may call **itself** when a decreasing measure is known:
   expression over the parameters (the same contract-expression language
   as `requires`, minus `pa.var.result`). Example:
   `decreases=pa.var.b` for `gcd`, `decreases=pa.var.n - pa.var.m` for a
-  compound measure.
+  compound measure, `decreases=pa.len(v.xs)` for structural list
+  recursion through `match` (the tail binds to `drop`, whose
+  `length-drop` fact discharges the size obligation).
 - If `decreases=` is omitted, it defaults to the **first `int`
   parameter** — `fact`/`fib`/`sum_to` need no annotation. A function
   that calls itself with neither `decreases=` nor an `int` parameter is
@@ -637,7 +733,8 @@ other class shape (no methods/inheritance — only `NamedTuple` fields,
 `__pa_bounds__` become types), `isinstance`,
 `dataclasses.replace`/`fields`, field access on non-record values,
 `try`/`with`/walrus, `raise` outside a `T | None` return or inside a
-loop body, module-level `assert` (only statement-level
+loop body, `match` on a non-`list` subject and `match` arms with
+guards, non-name sub-patterns, or a case after a catch-all, module-level `assert` (only statement-level
 `assert` inside contract bodies is meaningful), set/dict
 comprehensions and comprehensions over `range(…)` or with multiple
 `for` clauses (single-`for` list comprehensions work — §1), method
