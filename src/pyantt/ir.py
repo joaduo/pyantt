@@ -265,6 +265,9 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   rden     children: (rat e,)        `of_nat (den e)` — `x.denominator` (ℤ)
 #   cmp      value: op, children: (l, r)   comparison; sort BOOL (body) or PROP (contract)
 #   ite      children: (cond, then, else)
+#   hole     a fallthrough placeholder inside a `_Seq.term` template —
+#            substituted by the enclosing block's continuation before
+#            the term is complete; internal to `body.py`, never emitted
 #   result                      `pa.var.result` — the function's return value
 #   old      children: (e,)            `pa.old(e)`
 #   all      children: (args...)       `pa.all(...)`  -> ×

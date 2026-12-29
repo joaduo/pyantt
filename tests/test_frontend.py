@@ -361,6 +361,171 @@ def mx(x: int, y: int) -> int:
     assert fns[0].body.kind == "ite"
 
 
+def _const(e) -> int | None:
+    return e.value if e.kind == "const" else None
+
+
+def _walk(e):
+    yield e
+    for c in e.children:
+        yield from _walk(c)
+
+
+def test_if_without_else_return_keeps_branch(tmp_path):
+    """Regression: an `if` without `else` ending a block dropped a
+    returning branch — `return 1` vanished, leaving `ite(x>0, 3, 2)`.
+    The fallthrough continuation must fill the missing `else`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int) -> int:
+    if x > 0:
+        if y > 0:
+            return 1
+    else:
+        return 2
+    return 3
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    then, other = body.children[1], body.children[2]
+    assert _const(other) == 2
+    # then-branch: `ite(y>0, 1, <continuation 3>)`
+    assert then.kind == "ite"
+    assert _const(then.children[1]) == 1 and _const(then.children[2]) == 3
+
+
+def test_if_without_else_fallthrough_elif_chain(tmp_path):
+    """Both sides of an `if`/`elif` may carry partial returns; the
+    shared continuation fills each branch's hole."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    if x > 0:
+        if x > 10:
+            return 1
+    elif x < 0:
+        if x < -10:
+            return 2
+    return 3
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    then, other = body.children[1], body.children[2]
+    # `ite(x>10, 1, 3)` on the x>0 path
+    assert then.kind == "ite"
+    assert _const(then.children[1]) == 1 and _const(then.children[2]) == 3
+    # elif desugars to a nested `if` in the else slot:
+    # `ite(x<0, ite(x<-10, 2, 3), 3)`
+    assert other.kind == "ite"
+    ethen, eelse = other.children[1], other.children[2]
+    assert ethen.kind == "ite"
+    assert _const(ethen.children[1]) == 2 and _const(ethen.children[2]) == 3
+    assert _const(eelse) == 3
+
+
+def test_if_without_else_missing_return_still_rejected(tmp_path):
+    """A hole left unfilled at top level is a falling-off-the-end path —
+    still `missing return`, not a silently dropped branch."""
+    with pytest.raises(PyanttError, match="missing return"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    if x > 0:
+        if x > 10:
+            return 1
+"""))
+
+
+def test_if_without_else_call_preserved(tmp_path):
+    """PoC regression: a `call` inside the previously dropped branch must
+    survive into the emitted term."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0)
+def g(x: int) -> int:
+    return x + 1
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    if x > 0:
+        if x > 10:
+            return g(x)
+    return 0
+"""))
+    body = fns[1].body
+    assert body.kind == "ite"
+    calls = [e for e in _walk(body) if e.kind == "call"]
+    assert [c.value.name for c in calls] == ["g"]
+
+
+def test_if_without_else_recursion_preserved(tmp_path):
+    """The sorting-PoC shape: a recursive call under a nested
+    early-return `if` must not vanish."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(n: int) -> int:
+    if n > 0:
+        if n > 1:
+            return f(n - 1) + f(n - 2)
+    else:
+        return 0
+    return n
+"""))
+    body = fns[0].body
+    calls = [e for e in _walk(body) if e.kind == "call"]
+    assert len(calls) == 2
+
+
+def test_if_without_else_raise_optional(tmp_path):
+    """`raise` → `none` in an Optional function composes with the merge:
+    the continuation fills the missing `else` of the raising `if`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int | None:
+    if x > 0:
+        if x > 10:
+            raise ValueError()
+    return x
+"""))
+    body = fns[0].body
+    assert body.kind == "ite"
+    then = body.children[1]
+    assert then.kind == "ite"
+    assert then.children[1].kind == "none"   # raise → none
+    assert then.children[2].kind == "some"   # continuation `return x`
+    assert body.children[2].kind == "some"
+
+
+def test_assert_after_nested_early_return_path(tmp_path):
+    """Asserts after an inner early-return `if` keep both path-condition
+    polarities: the enclosing `if`'s True and the inner `if`'s False."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int, y: int) -> int:
+    if x > 0:
+        if y > 0:
+            return 1
+        assert y <= 0
+    return 0
+"""))
+    assert len(fns[0].asserts) == 1
+    _, path = fns[0].asserts[0]
+    assert [pol for _, pol in path] == [True, False]
+
+
 def test_pow_literal_exponent(tmp_path):
     fns = parse_file(write(tmp_path, """
 import pyantt as pa

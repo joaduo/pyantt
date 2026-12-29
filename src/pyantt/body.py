@@ -103,7 +103,16 @@ ORDER_OPS = {"<", "<=", ">", ">="}
 
 
 class _Seq:
-    """Result of compiling a statement sequence: env, return term, coverage."""
+    """Result of compiling a statement sequence: env, return term, coverage.
+
+    `term` is the sequence's return term when `noreturn` (every path
+    returns or raises). A non-noreturn sequence may still return on
+    *some* paths — then `term` is a template containing `hole` markers
+    where the enclosing block's continuation term goes (`if c: return …`
+    without `else` returns `c`-conditionally); `term=None` means no path
+    returns. `hole` nodes are always substituted before a term becomes
+    complete (`noreturn`) — they never reach the backend.
+    """
 
     __slots__ = ("env", "term", "noreturn")
 
@@ -503,16 +512,32 @@ class BodyCompiler:
             cont_path = path
         cont = self._seq(stmts, i + 1, kenv, cont_path)
 
-        def combine(then_term: Expr | None, else_term: Expr | None) -> Expr | None:
-            if then_term is None or else_term is None:
-                return None
-            return Expr("ite", self.return_ty.sort, children=(test, then_term, else_term), loc=loc, ty=self.return_ty)
+        # A falling-through branch's contribution to the return term is
+        # the continuation's — but first wrapped in the branch's own
+        # pending `ite`s: a non-noreturn `_Seq.term` is a template whose
+        # `hole` markers sit where the enclosing block's continuation
+        # goes, so `if c: return …` without `else` at the end of a block
+        # keeps its returned term instead of dropping it.
+        def branch_term(res: _Seq) -> Expr | None:
+            if res.noreturn:
+                return res.term
+            if res.term is None:
+                return cont.term
+            return _fill_holes(res.term, cont.term)
 
-        if nr_t:
-            return _Seq(cont.env, combine(ret_t, cont.term), cont.noreturn)
-        if nr_e:
-            return _Seq(cont.env, combine(cont.term, ret_e), cont.noreturn)
-        return _Seq(cont.env, cont.term, cont.noreturn)
+        term_t, term_e = branch_term(res_t), branch_term(res_e)
+        if term_t is None and term_e is None:
+            return _Seq(cont.env, None, False)
+        term = Expr(
+            "ite", self.return_ty.sort,
+            children=(
+                test,
+                term_t if term_t is not None else _hole(self.return_ty, loc),
+                term_e if term_e is not None else _hole(self.return_ty, loc),
+            ),
+            loc=loc, ty=self.return_ty,
+        )
+        return _Seq(cont.env, term, not _has_hole(term))
 
     def _merge_envs(
         self, test: Expr, env_t: dict[str, Expr], env_e: dict[str, Expr], base: dict[str, Expr]
@@ -1759,3 +1784,25 @@ def _has_call(e: Expr) -> bool:
     return e.kind in ("call", "loopcall", "shadowcall") or any(
         _has_call(c) for c in e.children
     )
+
+
+def _hole(ty: Ty, loc: Loc | None) -> Expr:
+    """A fallthrough marker inside a `_Seq.term` template — replaced by
+    the enclosing block's continuation term (see `_if`)."""
+    return Expr("hole", ty.sort, loc=loc, ty=ty)
+
+
+def _has_hole(e: Expr) -> bool:
+    return e.kind == "hole" or any(_has_hole(c) for c in e.children)
+
+
+def _fill_holes(e: Expr, cont: Expr | None) -> Expr:
+    """Substitute `cont` for every `hole` in a `_Seq.term` template.
+    `cont=None` (or a `cont` still carrying holes) leaves them pending
+    for an outer continuation."""
+    if e.kind == "hole":
+        return cont if cont is not None else e
+    children = tuple(_fill_holes(c, cont) for c in e.children)
+    if all(n is c for c, n in zip(e.children, children)):
+        return e
+    return dataclasses.replace(e, children=children)

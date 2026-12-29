@@ -905,6 +905,27 @@ def fib(n: int) -> int:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_if_without_else_early_return_verifies(tmp_path):
+    """Regression: the nested `if` without `else` used to drop its
+    returning branch — the continuation fills the missing `else`."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.var.result == 1 or pa.var.result == 2 or pa.var.result == 3,
+)
+def f(x: int, y: int) -> int:
+    if x > 0:
+        if y > 0:
+            return 1
+    else:
+        return 2
+    return 3
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_recursion_gcd_decreases_kwarg_verifies(tmp_path):
     src = _src(tmp_path, """
 import pyantt as pa

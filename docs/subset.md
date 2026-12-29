@@ -43,7 +43,12 @@ lowers contract-annotated functions to a small verification IR, renders
   subset keeps only "this path produced no value". `raise` in a
   non-`Optional` return, and inside `for`/`while` bodies, is rejected.
 - `if` / `elif` / `else`, including branches that assign different
-  variables (environments merge through `cond`).
+  variables (environments merge through `cond`). An early-returning
+  `if` without `else` — `if c: return …` at the end of a block —
+  keeps its returned term: the rest of the enclosing block is the
+  implicit else, so `if a: (if b: return 1) … return 3` compiles to
+  `ite a (ite b 1 3) …`, and a path that still falls off the end of
+  the function is the usual `missing return` error.
 - `pass`, docstrings.
 - `xs.append(e)` as a statement — sugar for `xs = xs + [e]` (the only
   method-call surface; `extend`/item-assignment/`pop` don't exist).
