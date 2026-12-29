@@ -1474,6 +1474,30 @@ def caller(x: int) -> int:
     assert "= twice_pos_spec x rq1" in antt
 
 
+def test_call_render_requires_lets_under_ite(tmp_path):
+    """A call inside an `if` arm: `rq`/`en` take the `P → …` implication
+    shape `while` sites get, so branch-local facts reach the callee's
+    requires proof."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.y > 0, ensures=pa.var.result == 2 * pa.var.y)
+def twice_pos(y: int) -> int:
+    return y + y
+
+@pa.contract(ensures=pa.var.result >= 0)
+def caller(x: int) -> int:
+    if x > 0:
+        return twice_pos(x)
+    return 0
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "let rq1 : ((𝟘 < x)) → ((𝟘 < x))" in antt
+    assert "let en1 : ((𝟘 < x)) →" in antt
+    # the en proof composes the callee spec with the path-gated rq
+    assert "twice_pos_spec x, rq1" in antt
+
+
 def test_call_spec_name_no_collision(tmp_path):
     """A python `foo_spec` function cannot collide with `foo`'s spec."""
     fns = parse_file(write(tmp_path, """

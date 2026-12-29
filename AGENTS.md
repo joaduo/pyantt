@@ -347,6 +347,13 @@ mirror — the canonical remote stays the local gitserver);
   requires> = first_of(…)` subgoals, then `let en : <instantiated
   ensures×goal> = <mod>.<callee>_spec args rq…` — let-bound facts are
   in scope for tactics automatically, `×`-ensures need no projections.
+  Under an `ite` path (`_call_sites_with_paths` collects `(cond,
+  polarity)` pairs the same way `_group_call_paths`/`_loop_sites_with_paths`
+  do — a call in the test sits at the enclosing level) both lets take
+  the implication shape `while` sites use: `let rq : P → requires` and
+  `let en : P → ensures`, the latter proved by a `first_of` whose
+  tactic entries compose `callee_spec args` with the `rq`s; path-gated
+  lets aren't ▸-fed to the ℚ channel.
 - Self-recursion lands via `decreases=<int expr>` on `@contract`
   (`Function.decreases`; auto-defaults to the first `int` param;
   `pa.var.result` is out of scope in the measure). The backend emits

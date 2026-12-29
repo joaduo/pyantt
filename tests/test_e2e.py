@@ -437,6 +437,67 @@ def quad_pos(x: int) -> int:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_call_requires_discharged_under_if_branch(tmp_path):
+    """A call inside an `if` arm: the `ite` path condition feeds the `rq`
+    subgoal (emitted `P → requires`, like `while` sites) — and the
+    path-gated `en` fact still closes the caller's ensures."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.y > 0, ensures=pa.var.result == 2 * pa.var.y)
+def twice_pos(y: int) -> int:
+    return y + y
+
+@pa.contract(ensures=pa.var.result >= 0)
+def caller(x: int) -> int:
+    if x > 0:
+        return twice_pos(x)
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_call_requires_discharged_under_else_branch(tmp_path):
+    """The else arm feeds the negated condition (`x <= 0` under
+    `not (x > 0)`)."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.y <= 0, ensures=pa.var.result == 2 * pa.var.y)
+def twice_nonpos(y: int) -> int:
+    return y + y
+
+@pa.contract(ensures=pa.var.result <= 0)
+def caller(x: int) -> int:
+    if x > 0:
+        return 0
+    return twice_nonpos(x)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_call_requires_under_if_branch_still_checked(tmp_path):
+    """The `P → requires` implication isn't vacuous: `x > -5` gives no
+    `x > 0`, so the `rq` subgoal still refuses."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.y > 0, ensures=pa.var.result == 2 * pa.var.y)
+def twice_pos(y: int) -> int:
+    return y + y
+
+@pa.contract(ensures=pa.var.result >= 0)
+def caller(x: int) -> int:
+    if x > -5:
+        return twice_pos(x)
+    return 0
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
 # -- bounded `for i in range(…)` loops ------------------------------------------
 
 

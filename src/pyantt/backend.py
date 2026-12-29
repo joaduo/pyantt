@@ -2473,7 +2473,15 @@ class _Renderer:
         # instantiate their contracts as tactic entries / en-lets so the
         # obligation discharges against callee specs (self-calls included:
         # they instantiate the public spec, like `f_size` decls do).
-        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
+        instantiated: list[
+            tuple[
+                Function,
+                Expr,
+                tuple[tuple[Expr, bool], ...],
+                list[Expr],
+                list[Expr],
+            ]
+        ] = []
         loop_lets: list[str] = []
         loop_goal_exprs: list[Expr] = []
         for t in (cond, *(c for c, _ in path)):
@@ -2483,7 +2491,7 @@ class _Renderer:
             loop_goal_exprs += lgexprs
         unfolds = _ext_decls(
             *fn.requires,
-            *(r for _, _, reqs, ens in instantiated for r in (*reqs, *ens)),
+            *(r for _, _, _, reqs, ens in instantiated for r in (*reqs, *ens)),
         )
         if unfolds:
             lines.append(f"unfolding {' '.join(unfolds)}")
@@ -2497,10 +2505,10 @@ class _Renderer:
             entries = [
                 f"{ctx.qual(callee.module, ctx.spec_names[callee.ref])} "
                 f"{self._app_args(site.children)}".rstrip()
-                for callee, site, _, _ in instantiated
+                for callee, site, _, _, _ in instantiated
             ]
             trees = [goal, *props, *fn.requires] + loop_goal_exprs
-            for _, _, reqs, ens in instantiated:
+            for _, _, _, reqs, ens in instantiated:
                 trees += reqs + ens
             def _assert_cascade() -> str:
                 sets = (
@@ -2580,10 +2588,10 @@ class _Renderer:
         entries = [
             f"{self.ctx.qual(callee.module, self.ctx.spec_names[callee.ref])} "
             f"{self._app_args(site.children)}".rstrip()
-            for callee, site, _, _ in instantiated
+            for callee, site, _, _, _ in instantiated
         ]
         trees = [clause_body, *fn.requires, *fn.ensures, *measures] + loop_goal_exprs
-        for _, _, reqs, ens in instantiated:
+        for _, _, _, reqs, ens in instantiated:
             trees += reqs + ens
         sets = self._arith_args(trees, measures) + ihs + entries
         if self.ctx.holes:
@@ -3225,9 +3233,12 @@ class _Renderer:
         for each call site (post-order — inner calls first), the callee's
         `requires` instantiated at the call arguments are discharged as `rq`
         subgoals, then `callee_spec args rq…` yields the instantiated
-        `ensures` as an `en` hypothesis. Let-bound facts are in scope for
-        later tactics, so the final cascade needs no explicit arguments —
-        and a callee `requires` that does not follow is rejected loudly.
+        `ensures` as an `en` hypothesis. Under an `ite` path both take
+        implication shape (`P → rq`, `P → en`) — the `while`-site feed —
+        so branch-local facts reach the `rq` discharge. Let-bound facts
+        are in scope for later tactics, so the final cascade needs no
+        explicit arguments — and a callee `requires` that does not follow
+        is rejected loudly.
 
         In holes mode the proof is a named hole `?<spec>` admitted by
         signature under `antt check --allow-holes`; the cascade's imports
@@ -3248,7 +3259,7 @@ class _Renderer:
             # goal is `Unit` / `Unit {0}` — `tt` proves it
             return f"?{spec_name}" if self.ctx.holes else "tt"  # type: ignore[union-attr]
         trees = list(fn.ensures) + [fn.body] + list(fn.requires) + loop_goal_exprs
-        for _, _, reqs, ens in instantiated:
+        for _, _, _, reqs, ens in instantiated:
             trees += reqs + ens
         trees += self._spec_bodies(trees)
         if self.ctx.holes:  # type: ignore[union-attr]
@@ -3341,25 +3352,45 @@ class _Renderer:
         taken: set[str],
         sum_lets: bool = False,
     ) -> tuple[
-        list[tuple[Function, Expr, list[Expr], list[Expr]]],
+        list[
+            tuple[
+                Function,
+                Expr,
+                tuple[tuple[Expr, bool], ...],
+                list[Expr],
+                list[Expr],
+            ]
+        ],
         list[str],
         list[Expr],
         list[tuple[str, Expr]],
     ]:
         """Instantiate callee contracts at `call` sites (post-order) and
-        build `en` lets for `loopcall` sites. A site whose `value` is in
-        `skip` — the recursion group's calls, re-encoded as IH entries by
-        the fuel workers — is excluded. `sum_lets` (a contract mentions
-        `pa.sum`, an `lfold` node) additionally feeds each list helper's
-        fold characterizations: `E_j src c… ≡ foldr (λ x a. d + a) 𝟘
-        src` per shadow acc, `F_j src c… a ≡ foldl (λ a x. σ) a src`
-        per `"fold"` acc — generated decl names auto-appended as facts,
+        build `en` lets for `loopcall` sites. Each site carries its `ite`
+        path (`(cond, polarity)` pairs) so `_callee_lets` can give the
+        `rq`/`en` facts the implication shape `P → …` that `while` sites
+        already get — a call inside a branch only ran under that
+        polarity. A site whose `value` is in `skip` — the recursion
+        group's calls, re-encoded as IH entries by the fuel workers — is
+        excluded. `sum_lets` (a contract mentions `pa.sum`, an `lfold`
+        node) additionally feeds each list helper's fold
+        characterizations: `E_j src c… ≡ foldr (λ x a. d + a) 𝟘 src`
+        per shadow acc, `F_j src c… a ≡ foldl (λ a x. σ) a src` per
+        `"fold"` acc — generated decl names auto-appended as facts,
         never a name the user must know. Returns (instantiated sites,
         loop en-let lines, loop goal exprs for the ruleset scan,
         let-bound `(name, prop)` facts the ℚ channel can ▸-feed)."""
         skip = skip or frozenset()
-        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
-        for site in _call_sites(body):
+        instantiated: list[
+            tuple[
+                Function,
+                Expr,
+                tuple[tuple[Expr, bool], ...],
+                list[Expr],
+                list[Expr],
+            ]
+        ] = []
+        for site, site_path in _call_sites_with_paths(body):
             if site.value in skip:
                 continue
             callee = self.ctx.module_fns[site.value]  # type: ignore[union-attr]
@@ -3368,6 +3399,7 @@ class _Renderer:
                 (
                     callee,
                     site,
+                    site_path,
                     [_subst_contract(r, pmap, site) for r in callee.requires],
                     [_subst_contract(e, pmap, site) for e in callee.ensures],
                 )
@@ -3379,9 +3411,13 @@ class _Renderer:
         #         = L_spec fuel args in        (range)
         #   let en : (L xs args).j ≡ acc_j ⊕ Ψ_j [× …]
         #         = L_spec xs args in          (list)
-        # Callees inside instantiated Ψs get their own rq/en lets too.
-        def instantiate_calls_in(psi: Expr) -> None:
-            for cs in _call_sites(psi):
+        # Callees inside instantiated Ψs get their own rq/en lets too —
+        # under the loop site's `ite` path (`base`), the same polarity the
+        # loop itself ran under.
+        def instantiate_calls_in(
+            psi: Expr, base: tuple[tuple[Expr, bool], ...]
+        ) -> None:
+            for cs, cs_path in _call_sites_with_paths(psi, base):
                 if cs.value in skip:
                     continue
                 callee = self.ctx.module_fns[cs.value]  # type: ignore[union-attr]
@@ -3390,6 +3426,7 @@ class _Renderer:
                     (
                         callee,
                         cs,
+                        cs_path,
                         [_subst_contract(r, cpmap, cs) for r in callee.requires],
                         [_subst_contract(e, cpmap, cs) for e in callee.ensures],
                     )
@@ -3436,7 +3473,7 @@ class _Renderer:
                     ),
                 )
                 for t in (i0, m0, post):
-                    instantiate_calls_in(t)
+                    instantiate_calls_in(t, site_path)
                 path_props = [_bool_prop(c, pol) for c, pol in site_path]
                 self.ctx.use("up")  # type: ignore[union-attr]
                 self.ctx.use("◌≤ₙ◌")  # type: ignore[union-attr]
@@ -3506,7 +3543,7 @@ class _Renderer:
                 en_exprs.append(
                     Expr("cmp", Sort.PROP, value="==", children=(lhs, psi))
                 )
-                instantiate_calls_in(psi)
+                instantiate_calls_in(psi, site_path)
             loop_goal_exprs.extend(en_exprs)
             en_type = (
                 en_exprs[0]
@@ -3665,21 +3702,44 @@ class _Renderer:
 
     def _callee_lets(
         self,
-        instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]],
+        instantiated: list[
+            tuple[
+                Function,
+                Expr,
+                tuple[tuple[Expr, bool], ...],
+                list[Expr],
+                list[Expr],
+            ]
+        ],
         taken: set[str],
         pool: "list[tuple[str, Expr]]",
         body: Expr | None,
     ) -> "tuple[list[str], list[tuple[str, Expr]]]":
         """`let rq/en` lines for instantiated callee contracts; also the
         `(name, prop)` feed pool for the ℚ channel, grown by each let —
-        a `rq` proven by `with`/`lin` keeps the cascade as fallback."""
+        a `rq` proven by `with`/`lin` keeps the cascade as fallback.
+
+        Under an `ite` path the facts take the implication shape `P → …`
+        that `while` sites already get: the call only ran under that
+        polarity, so the `rq` subgoal proves `P → requires` (the path
+        conditions are premises the cascade can spend) and the `en` fact
+        is `P → ensures` — unconditional lets either way (an implication
+        needn't hold to be let). Implication-shaped lets aren't ▸-fed to
+        the ℚ channel — like `while` `en`s, they stay cascade-visible."""
         lets: list[str] = []
-        for callee, site, reqs, ens in instantiated:
+        for callee, site, site_path, reqs, ens in instantiated:
+            path_props = [_bool_prop(c, pol) for c, pol in site_path]
+            prefix = [f"({self.render(p)})" for p in path_props]
             rq_names: list[str] = []
             for r in reqs:
                 rq = _fresh("rq", taken)
-                proof = self._rat_prop_proof(r, pool, body, taken)
+                proof = (
+                    self._rat_prop_proof(r, pool, body, taken)
+                    if not path_props
+                    else None
+                )
                 if proof is None:
+                    trees = [r, *path_props]
                     inner = "linear"
                     if self._uses_divmod(r) or any(
                         self._uses_divmod(b) for b in self._spec_bodies([r])
@@ -3693,11 +3753,13 @@ class _Renderer:
                     rlst = f"({inner})"
                     proof = (
                         f"first_of (omega {rlst}, "
-                        f"grind {rlst}{_grind_budget([r])})"
+                        f"grind {rlst}{_grind_budget(trees)})"
                     )
-                lets.append(f"let {rq} : ({self.render(r)}) = {proof} in")
+                rq_ty = " → ".join([*prefix, f"({self.render(r)})"])
+                lets.append(f"let {rq} : {rq_ty} = {proof} in")
                 rq_names.append(rq)
-                pool.append((rq, r))
+                if not path_props:
+                    pool.append((rq, r))
             if ens:
                 en = _fresh("en", taken)
                 goal = " × ".join(f"({self.render(e)})" for e in ens)
@@ -3706,17 +3768,28 @@ class _Renderer:
                 )
                 if site.children:
                     app += f" {self._app_args(site.children)}"
-                if rq_names:
-                    app += " " + " ".join(rq_names)
-                lets.append(f"let {en} : ({goal}) = {app} in")
-                pool.append(
-                    (
-                        en,
-                        ens[0]
-                        if len(ens) == 1
-                        else Expr("all", Sort.PROP, children=tuple(ens)),
+                if not path_props:
+                    if rq_names:
+                        app += " " + " ".join(rq_names)
+                    lets.append(f"let {en} : ({goal}) = {app} in")
+                    pool.append(
+                        (
+                            en,
+                            ens[0]
+                            if len(ens) == 1
+                            else Expr("all", Sort.PROP, children=tuple(ens)),
+                        )
                     )
-                )
+                else:
+                    en_ty = " → ".join([*prefix, f"({goal})"])
+                    site_trees = [*reqs, *ens, *path_props]
+                    sets = self._arith_args(site_trees, [], site_trees)
+                    elst = f"({', '.join([*sets, app, *rq_names])})"
+                    lets.append(
+                        f"let {en} : {en_ty} = "
+                        f"first_of (omega {elst}, "
+                        f"grind {elst}{_grind_budget(site_trees)}) in"
+                    )
         return lets, pool
 
     @staticmethod
@@ -3726,20 +3799,32 @@ class _Renderer:
         return any(_Renderer._uses_divmod(c) for c in e.children)
 
 
-def _call_sites(body: Expr) -> list[Expr]:
+def _call_sites_with_paths(
+    body: Expr, base: tuple[tuple[Expr, bool], ...] = ()
+) -> list[tuple[Expr, tuple[tuple[Expr, bool], ...]]]:
     """`call` nodes in post-order — a call's argument calls come first, so
-    their facts are let-bound before the outer site needs them."""
-    out: list[Expr] = []
+    their facts are let-bound before the outer site needs them — each with
+    the `ite` path conditions enclosing it (`(cond, polarity)` pairs like
+    `_group_call_paths`; a call inside a test sits at the enclosing path
+    level). `base` seeds the walk — the enclosing loop site's path for
+    calls inside helper Ψ/invariant terms."""
+    out: list[tuple[Expr, tuple[tuple[Expr, bool], ...]]] = []
     seen: set[Expr] = set()
 
-    def walk(e: Expr) -> None:
-        for c in e.children:
-            walk(c)
+    def walk(e: Expr, path: tuple[tuple[Expr, bool], ...]) -> None:
+        if e.kind == "ite":
+            c, t, el = e.children
+            walk(c, path)
+            walk(t, (*path, (c, True)))
+            walk(el, (*path, (c, False)))
+            return
+        for ch in e.children:
+            walk(ch, path)
         if e.kind == "call" and e not in seen:
             seen.add(e)
-            out.append(e)
+            out.append((e, path))
 
-    walk(body)
+    walk(body, base)
     return out
 
 

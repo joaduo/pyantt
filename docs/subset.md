@@ -79,6 +79,10 @@ lowers contract-annotated functions to a small verification IR, renders
   the arity and sorts; the caller's spec discharges each callee
   `requires` clause (instantiated at the call arguments) as a subgoal
   and takes the callee's `ensures` as facts about the call term.
+  Inside an `if`/`match` arm the discharge gets the enclosing path
+  conditions as premises (`P → requires`) and the `ensures` fact holds
+  under the same implication — so branch-local facts (e.g. a flag the
+  branch test just proved) reach the callee's `requires` proof.
   Forward references are fine — definitions may come in any order, and
   in any module of the package (`pyantt check pkg/` checks a whole
   directory; file arguments contribute their parent directory as the
