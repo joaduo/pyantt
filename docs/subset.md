@@ -175,13 +175,15 @@ lowers contract-annotated functions to a small verification IR, renders
   `%`, mixing with `float` (in either direction, either sort of
   expression), and non-literal `**` exponents are rejected. In
   contracts the same ops lower to `radd`/`rsub`/`rmul`/`rdiv`,
-  `≡`/`rlt`/`rle` props and `reqb`/`rltb`/`rleb` Bool tests. Note the
-  `first_of` cascade can't read `rle`/`rlt` props (they aren't `ℤ`
-  `≤`) — `ensures` mentioning Fraction order needs `tactics=` naming
-  the `r`-prefixed `native.Rat` lemmas (`rle_refl`, `rle_trans`,
-  `radd_comm`, `radd_mono`, `rmul_nonneg`, `rlt_add_one`, …; e.g.
-  `tactics=pa.tactics("search rle_trans")` for a chain, or
-  `"grind (linear, rle_refl)"` for reflexivity).
+  `≡`/`rlt`/`rle` props and `reqb`/`rltb`/`rleb` Bool tests. `ensures`
+  conjuncts over `ℚ` (`==`, `!=`, `<`, `<=`, …) are discharged by the
+  rational solver channel (§3.2) — the `first_of` cascade itself can't
+  read `rle`/`rlt` props, so anything the ℚ channel doesn't close
+  (nonlinear products of two non-constant terms, disjunctions, `→`
+  premises) still needs `tactics=` naming the `r`-prefixed
+  `native.Rat` lemmas (`rle_refl`, `rle_trans`, `radd_comm`,
+  `radd_mono`, `rmul_nonneg`, `rlt_add_one`, …; e.g.
+  `tactics=pa.tactics("search rle_trans")` for a chain).
 - **`str` and `bytes`**: literals lower to code-point lists
   (`"ab"` → `[97, 98]` — `List ℤ`, `'a'` is `97`); `+` concatenates
   (`s + t` → `s ++ t`), `pa.len(v.s)` / `len(s)` is the code-point
@@ -924,8 +926,26 @@ binders (`×` binders appear as projections `h.0`, `h.1`, …).
 as opaque atoms, so `mono x y ≥ 0` under `x,y ≥ 0` proves, and a
 conjunct that still needs case splits stays on the cascade (extended
 with `search positive`). Specs proved as a `let`-script (contract or
-loop calls in the body) always keep the cascade: `let`-bound `en`
-facts are out of `reify`'s reach.
+loop calls in the body) always keep the cascade on their int
+conjuncts: `let`-bound `en` facts are out of `reify`'s reach for the
+ℤ channel.
+
+**Rational goals go to the `reals` solver.** A `×`-conjunct whose
+leaves are all `Fraction` comparisons (`==`, `!=`, `<`, `<=`, `>`,
+`>=`, including negated shapes) is proved by a `with ℚ_algebra […]`
+term: the goal's ℚ subterms are `reify`'d into atoms, then `rw`/`simp`
+fold literals and bridge `of_int`/`fraction` spellings before `lin`,
+`refute`, `decide`, or `to_≡` closes the leaf. Unlike `first_of`, a
+`with` term *can* ▸-feed hypotheses — requires binders, `rq`/`en`
+let-facts from instantiated callee contracts and loop helpers, and
+`specref` abbrev bodies all reach the solver (readable `≤`/`<`/`≡`
+hypotheses feed through `of_<`/`of_≡`). `reify` normalizes the
+arithmetic — `s.b − a − f ≡ s.b − (a+f)`-shape ensures verify without
+matching the stated term's association. What it does not cover:
+nonlinear products of two non-constant terms (`x*y` is an opaque
+atom), `⊎`/`→`-shaped props, and non-`Fraction` leaves in the same
+conjunct — those keep the cascade or `tactics=`. The `reals` lib is
+mounted automatically into emitted projects when any spec uses it.
 
 **`omega` reads linear arithmetic.** With the `linear` ruleset it sees
 through the `ℤ` encoding (`up`, `down`, `of_nat`, `𝟘`, `𝟙`) and proves

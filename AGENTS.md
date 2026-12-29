@@ -296,14 +296,36 @@ user decision.
   calls, so no cascade-of-calls); untouched conjuncts get the cascade
   extended with `search positive` (`solver.OrderLaws ℤ_ordered`).
   Specs proved as let-scripts (`call`/`loopcall` sites) and
-  `tactics=` proofs keep the cascade — `reify` can't read `let`-bound
-  `en` facts. Emission mounts `lib/solver` and writes `SolverZ.antt`
+  `tactics=` proofs keep the cascade on their int conjuncts —
+  `reify` can't read `let`-bound `en` facts (`of_nat (up …)`
+  spellings, `⊎` premises). Emission mounts `lib/solver` and writes
+  `SolverZ.antt`
   (record-instances shim: `ℤ_linear`/`ℤ_ordered`/`ℤ_setting`) only
   when a solver name is actually used, plus in `--holes` mode when
   the lib exists. Same channel serves `@pa.lemma` proofs, `assert`
   decls, `f_size` decrease decls, and `while` `_pres`/`_dec` (facts =
   invariant + cond binders); `tactics=` text scanning registers
   `positive`/`monotone` ruleset imports.
+- A rational channel sits beside it for spec proofs: a conjunct
+  whose leaves are all `Fraction` comparisons (`_rat_leaf` — `eq`,
+  `neq`, `le`/`lt` and negations) is proved by
+  `with ℚ_algebra [atoms] λ ρ e…. feeds ▸ rw (e…) (simp (…) λ q…. body)`
+  (`_rat_prop_proof`/`_rat_with`) — `lin`/`refute`/`decide`/`to_≡`
+  close the leaves after `simp (reify, fold-// ρ, of_int-of_nat,
+  of_int-neg, fraction-of_nat, neg-fraction)` folds literals and
+  bridges `of_int`/`fraction` spellings. The feed pool (`rfacts` —
+  `(name, prop)` pairs flattened over `×`) covers requires binders
+  plus `rq`/`en`/`let` facts from `_collect_sites` (`_rat_feeds`:
+  `le` raw, `lt`/`nle` via `of_<`, `eq` via `of_≡`); `let`-scripts
+  feed `en` here even though ℤ `nlinarith` can't read them
+  (`z_ok=False` on that branch). Atoms must be `rw`'d
+  containers-before-contained (`_rat_order`) — `rw` rewrites
+  ▸-fed types too — and a `simp` at `rw`'s arg position needs ≥1
+  ▸-fed domain (`of_int-of_nat 0` is the zero-feed stand-in). An
+  all-ℚ conjunct that doesn't fit (nonlinear, `⊎`/`→` leaves)
+  keeps the cascade. `reals` mounts whenever a `reals.` name is
+  used or `--holes`; `Expr` equality includes `loc`, so dedupe
+  atoms via `_expr_uniq`/`_expr_eq`, not `dict.fromkeys`.
 - Bodies may call other `@contract` functions in the checked package
   (`call` IR node, `value` = `CalleeRef(module, name)` — python dotted
   module + name): `parse_package` loads each module's signatures first

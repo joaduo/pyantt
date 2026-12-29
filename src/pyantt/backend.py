@@ -2429,7 +2429,7 @@ class _Renderer:
         loop_lets: list[str] = []
         loop_goal_exprs: list[Expr] = []
         for t in (cond, *(c for c, _ in path)):
-            inst, llets, lgexprs = self._collect_sites(t, None, taken)
+            inst, llets, lgexprs, lfacts = self._collect_sites(t, None, taken)
             instantiated += inst
             loop_lets += llets
             loop_goal_exprs += lgexprs
@@ -2521,7 +2521,7 @@ class _Renderer:
             assert m_c is not None
             pmap = {p.name: a for p, a in zip(callee.params, s.children)}
             measures.append(_subst_contract(m_c, pmap, s))
-        instantiated, loop_lets, loop_goal_exprs = self._collect_sites(
+        instantiated, loop_lets, loop_goal_exprs, _lfacts = self._collect_sites(
             clause_body, group, taken
         )
         entries = [
@@ -2687,24 +2687,380 @@ class _Renderer:
         ctx.use_ext(ctx.solver_mod, "ℤ_ordered")
         ctx.use_ext("solver.OrderLaws ℤ_ordered", name)
 
+    # -- rational solver channel ------------------------------------------
+    #
+    # `rle`/`rlt`/`≡`-shaped conjuncts over ℚ are discharged by the
+    # bundled `reals` linear solver:
+    #
+    #   with ℚ_algebra [atoms] λ ρ e0 e1 ….
+    #       f_{m-1} ▸ … ▸ f_0 ▸ rw (e0, e1, …)
+    #           (simp (reify, fold-// ρ, of_int-of_nat, …) λ q0 … q_{m-1}.
+    #              <lin/decide/refute/to_≡ …>)
+    #
+    # Every ℚ-sorted subterm `reify` can't read — a variable, `of_int`/
+    # `fraction` of a nonliteral, `.f`/`.j` of an opaque head, `call`,
+    # `ite`, `oget`, `/`, `**` … — is listed as a `with` atom `x_i ≡ eval
+    # ρ (var i)`; `rw` rewrites each occurrence in the goal AND in the
+    # ▸-fed fact domains, so `(f args).balance` written the same way in
+    # an instantiated callee `ensures` shares the atom.
+    #
+    # Atom order matters: `rw` searches what the goal computes to — a
+    # `.balance` of a call computes through the callee's record literal —
+    # so `s.balance` occurs inside `(withdraw s a).balance`'s expansion.
+    # The containing atom must be rewritten first or the inner rewrite
+    # erases the outer's occurrence.
+
+    def _spec_leaf_inst(self, e: Expr) -> Expr:
+        """`specref`-chase like `_prop_leaf`, but instantiating the
+        abbrev's params at the node's args — atoms live at the applied
+        text (`solvent w` is `0 ≤ w.balance`, not `0 ≤ acc.balance`)."""
+        seen: set[CalleeRef] = set()
+        while e.kind == "specref":
+            ref = e.value
+            assert isinstance(ref, CalleeRef)
+            if ref in seen:
+                return e
+            seen.add(ref)
+            decl = self.ctx.spec_bodies.get(ref)  # type: ignore[union-attr]
+            if decl is None:
+                return e
+            pmap = {p.name: a for p, a in zip(decl.params, e.children)}
+            e = _subst_contract(decl.body, pmap, e)
+        return e
+
+    def _rat_leaf(self, e: Expr) -> "tuple[str, tuple[Expr, Expr]] | None":
+        """The ℚ-comparison shape of a prop leaf — "le"/"lt"/"eq" and
+        their `¬`-/`¬¬`-prefixed forms ("nle", "nlt", "neq", "nnle",
+        "nneq") — else None (not a ℚ `cmp`). Returns (shape, (l, r))."""
+        e = self._spec_leaf_inst(e)
+        negs = 0
+        while e.kind == "pnot" and len(e.children) == 1:
+            negs += 1
+            e = self._spec_leaf_inst(e.children[0])
+        if e.kind != "cmp" or len(e.children) != 2:
+            return None
+        if e.children[0].sort is not Sort.RAT:
+            return None
+        op = str(e.value)
+        if op in ("<=", ">="):
+            shape = "le"
+        elif op in ("<", ">"):
+            shape = "lt"
+        elif op == "==":
+            shape = "eq"
+        else:
+            shape = "neq"  # `!=` renders `¬ ≡` — a negated atom
+        if negs == 1:
+            shape = {"le": "nle", "lt": "nlt", "eq": "neq", "neq": "nneq"}[shape]
+        elif negs == 2:
+            shape = {"le": "nnle", "eq": "nneq"}.get(shape)
+            if shape is None:
+                return None
+        elif negs > 2:
+            return None
+        return shape, (e.children[0], e.children[1])
+
+    def _rat_residue(self, e: Expr, body: Expr | None) -> Expr:
+        """The term a `result`-/`attr`-/`proj`-chain computes to once the
+        spec's `unfolding f` fires: `result` becomes the body, `.j`/`.f`
+        collapse over tuple/record literals. Calls stay calls — an `en`
+        fact names them at this same level (`(g args).balance`)."""
+        if e.kind == "result" and body is not None:
+            return self._rat_residue(body, body)
+        if e.kind == "old":
+            return self._rat_residue(e.children[0], body)
+        if (
+            e.kind == "ite"
+            and len(e.children) == 3
+            and _expr_eq(e.children[1], e.children[2])
+        ):
+            return self._rat_residue(e.children[1], body)
+        if e.kind in ("attr", "proj"):
+            h = self._rat_residue(e.children[0], body)
+            if h is e.children[0]:
+                return e
+            r = (
+                Expr.attr(h, str(e.value))
+                if e.kind == "attr"
+                else Expr.proj(h, int(e.value))
+            )
+            return self._rat_residue(r, body)
+        return e
+
+    def _rat_expand(self, e: Expr, body: Expr | None, depth: int = 0) -> Expr:
+        """Deep expansion used only for atom ordering: calls unfold into
+        (substituted) bodies so a `s.bal` atom is known to sit inside
+        `(withdraw s a).balance`'s expansion — `rw` searches computed
+        forms, so the container must rewrite first."""
+        if depth > 12:
+            return e
+        if e.kind == "result" and body is not None:
+            return self._rat_expand(body, body, depth + 1)
+        if e.kind == "old" and e.children:
+            return self._rat_expand(e.children[0], body, depth + 1)
+        if e.kind == "call":
+            callee = self.ctx.module_fns.get(e.value)  # type: ignore[union-attr]
+            if callee is None or callee.recursive or callee.in_group:
+                return e
+            pmap = {p.name: a for p, a in zip(callee.params, e.children)}
+            return self._rat_expand(
+                _subst_contract(callee.body, pmap, e), body, depth + 1
+            )
+        if not e.children:
+            return e
+        children = tuple(
+            self._rat_expand(c, body, depth + 1) for c in e.children
+        )
+        e = dataclasses.replace(e, children=children)
+        if e.kind == "attr":
+            return Expr.attr(e.children[0], str(e.value))
+        if e.kind == "proj":
+            return Expr.proj(e.children[0], int(e.value))
+        return e
+
+    def _rat_term_atoms(self, t: Expr, body: Expr | None, out: list[Expr]) -> None:
+        """Collect the maximal opaque ℚ-sorted subterms — the `with`
+        atoms — of one term position. Arith descends; literals are
+        bridged to `lit`s; everything else is an atom at this text."""
+        t = self._rat_residue(t, body)
+        if t.kind == "var":
+            out.append(t)
+            return
+        if t.kind == "binop" and t.value in ("+", "-", "*"):
+            self._rat_term_atoms(t.children[0], body, out)
+            self._rat_term_atoms(t.children[1], body, out)
+            return
+        if t.kind in ("neg", "old"):
+            self._rat_term_atoms(t.children[0], body, out)
+            return
+        if _rat_lit(t):
+            return
+        out.append(t)
+
+    def _rat_order(self, atoms: list[Expr], body: Expr | None) -> list[Expr]:
+        """Emit containers before the atoms inside their expansions."""
+        exp = [(a, self._rat_expand(a, body)) for a in atoms]
+        remaining = list(exp)
+        out: list[Expr] = []
+        while remaining:
+            emitted = False
+            for a, ex in remaining:
+                if not any(
+                    b is not a and _expr_contains(exb, a)
+                    for b, exb in remaining
+                ):
+                    out.append(a)
+                    remaining.remove((a, ex))
+                    emitted = True
+                    break
+            if not emitted:
+                out.extend(a for a, _ in remaining)
+                break
+        return out
+
+    def _rat_feeds(
+        self, feed_pool: "list[tuple[str, Expr]]", body: Expr | None
+    ) -> "tuple[list[tuple[str, str]], list[Expr]]":
+        """(▸-feed text, shape) pairs and their atoms for every readable
+        ℚ leaf in the pool — `h : A × B × C` contributes `h.0`/`h.1.0`/
+        `h.1.1` like `_solver_facts`. `rle` leaves feed raw, `rlt`/`¬rle`
+        through `of_<`, `≡` through `of_≡`; the rest are unreadable."""
+        feeds: list[tuple[str, str]] = []
+        atoms: list[Expr] = []
+        for name, prop in feed_pool:
+            for leaf, suffix in _prop_conjuncts(prop):
+                sh = self._rat_leaf(leaf)
+                if sh is None:
+                    continue
+                shape, (l, r) = sh
+                fshape = {"le": "le", "lt": "lt", "nle": "lt", "eq": "eq"}.get(
+                    shape
+                )
+                if fshape is None:
+                    continue
+                self._rat_term_atoms(l, body, atoms)
+                self._rat_term_atoms(r, body, atoms)
+                feeds.append((name + suffix, fshape))
+        return feeds, atoms
+
+    @staticmethod
+    def _rat_binders(n: int, base: str, taken: set[str]) -> list[str]:
+        """Fresh `e0`/`q0`/`g`-style binder names, avoiding anything in
+        scope (a ▸-fed `e0` would otherwise capture the param `e0`)."""
+        out: list[str] = []
+        i = 0
+        while len(out) < n:
+            cand = f"{base}{i}"
+            i += 1
+            if cand not in taken:
+                out.append(cand)
+        return out
+
+    def _rat_leaf_term(
+        self,
+        shape: str,
+        feeds: "list[tuple[str, str]]",
+        qs: list[str],
+        denier: str,
+    ) -> str:
+        """The simp-body proof term for one leaf shape — `lin`/`decide`
+        for `≤`, `refute` for `¬(≤)`, `to_≡` for `≡`, `of_≡`/`of_<` on
+        the goal's own denial binder for `≠`/`≮`."""
+        conv = [
+            {"le": "", "lt": "of_< ", "eq": "of_≡ "}[s] + q
+            for (_, s), q in zip(feeds, qs)
+            if s != "skip"
+        ]
+        fs = " & ".join(conv)
+        lin = (
+            f"lin ({fs}) unfold follows in tt"
+            if conv
+            else "decide unfold follows in tt"
+        )
+        if shape == "le":
+            return lin
+        if shape in ("lt", "nle"):
+            arg = f"{denier} & {fs}" if conv else denier
+            return f"λ {denier}. refute ({arg}) unfold follows in tt"
+        if shape == "eq":
+            return f"to_≡ ({lin})"
+        if shape == "neq":
+            arg = f"of_≡ {denier} & {fs}" if conv else f"of_≡ {denier}"
+            return f"λ {denier}. refute ({arg}) unfold follows in tt"
+        if shape == "nlt":
+            arg = f"of_< {denier} & {fs}" if conv else f"of_< {denier}"
+            return f"λ {denier}. refute ({arg}) unfold follows in tt"
+        if shape == "nnle":
+            return f"λ {denier}. {denier} ({lin})"
+        assert shape == "nneq"
+        return f"λ {denier}. {denier} (to_≡ ({lin}))"
+
+    def _rat_with(
+        self,
+        atoms: list[Expr],
+        feeds: "list[tuple[str, str]]",
+        shapes: "list[tuple[str, tuple[Expr, Expr]]]",
+        taken: set[str],
+    ) -> str:
+        """Assemble `with ℚ_algebra [atoms] λ ρ e…. feeds ▸ rw (e…)
+        (simp rules λ q…. body)` — or the degenerate `simp`/`▸`-only
+        forms when the atom/feed lists are empty."""
+        ctx = self.ctx
+        assert ctx is not None
+        # `simp` at `rw`'s argument position only elaborates when its
+        # continuation is a `λ` — and a `λ` needs at least one ▸-fed
+        # domain. With no real fact to feed, `of_int-of_nat 0` is a
+        # concrete-typed stand-in (`tt` leaves `Unit`'s level free and
+        # `◌▸◌` can't infer it).
+        feed_items = feeds if feeds else [("of_int-of_nat 0", "skip")]
+        nconv = sum(1 for _, s in feed_items if s != "skip")
+        shape_set = {s for s, _ in shapes}
+        fshape_set = {s for _, s in feed_items}
+        lin_names = {"with", "◌▸◌"}
+        if nconv >= 2 or (
+            nconv >= 1 and shape_set & {"lt", "nle", "neq", "nlt"}
+        ):
+            lin_names.add("◌&◌")
+        if shape_set & {"lt", "nle", "neq", "nlt"}:
+            lin_names.add("refute")
+        if shape_set & {"eq", "nneq"}:
+            lin_names.add("to_≡")
+        if "neq" in shape_set or "eq" in fshape_set:
+            lin_names.add("of_≡")
+        if "nlt" in shape_set or "lt" in fshape_set:
+            lin_names.add("of_<")
+        if shape_set & {"le", "nnle", "eq", "nneq"}:
+            lin_names.add("lin" if nconv else "decide")
+        for n in sorted(lin_names):
+            ctx.use_ext("reals.Solver.Linear", n)
+        ctx.use_ext("reals.Solver.Poly", "follows")
+        for n in ("reify", "fold-//"):
+            ctx.use_ext("reals.Solver.RatSolve", n)
+        ctx.use_ext("reals.Rational.RatLaws", "ℚ_algebra")
+        for n in ("of_int-of_nat", "of_int-neg", "fraction-of_nat", "neg-fraction"):
+            ctx.use_ext("native.Rat", n)
+        ctx.use("[]")
+        qs = self._rat_binders(len(feed_items), "q", taken)
+        denier = self._rat_binders(1, "g", {*taken, *qs})[0]
+        body_term = _right_tuple(
+            [
+                self._rat_leaf_term(s, feed_items, qs, denier)
+                for s, _ in shapes
+            ]
+        )
+        rho = "ρ" if atoms else "[]"
+        rules = (
+            f"(reify, fold-// {rho}, of_int-of_nat, of_int-neg, "
+            "fraction-of_nat, neg-fraction)"
+        )
+        simp = f"simp {rules} λ {' '.join(qs)}. {body_term}"
+        chain = "".join(f"{txt} ▸ " for txt, _ in reversed(feed_items))
+        if not atoms:
+            return chain + simp
+        es = self._rat_binders(len(atoms), "e", {*taken, *qs, denier})
+        ctx.use("◌∷◌")
+        atom_list = "[ " + ", ".join(self.render(a) for a in atoms) + " ]"
+        rwt = f"rw ({', '.join(es)}) ({simp})"
+        return (
+            f"with ℚ_algebra {atom_list} λ ρ {' '.join(es)}. {chain}{rwt}"
+        )
+
+    def _rat_prop_proof(
+        self,
+        e: Expr,
+        feed_pool: "list[tuple[str, Expr]]",
+        body: Expr | None,
+        taken: set[str],
+    ) -> "str | None":
+        """`with`-term when every leaf of the prop is a ℚ `cmp` — else
+        None (the caller keeps its cascade)."""
+        shapes = []
+        for leaf, _ in _prop_conjuncts(e):
+            sh = self._rat_leaf(leaf)
+            if sh is None:
+                return None
+            shapes.append(sh)
+        feeds, atoms = self._rat_feeds(feed_pool, body)
+        for _, (l, r) in shapes:
+            self._rat_term_atoms(l, body, atoms)
+            self._rat_term_atoms(r, body, atoms)
+        atoms = self._rat_order(_expr_uniq(atoms), body)
+        return self._rat_with(atoms, feeds, shapes, taken)
+
     def _conjunct_proof(
-        self, e: Expr, facts: list[str], cascade: str, body: Expr | None
+        self,
+        e: Expr,
+        facts: list[str],
+        cascade: str,
+        body: Expr | None,
+        rfacts: "list[tuple[str, Expr]]" = (),
+        taken: "set[str] | None" = None,
+        rat_ok: bool = False,
     ) -> str:
         """Proof term for one `×`-conjunct: `all`/`pand` recurse into a
         right-nested tuple matching the goal's `×` shape; a solver
-        conjunct gets `ring`/`nlinarith`; anything else the cascade."""
+        conjunct gets `ring`/`nlinarith` (ℤ) or a `with ℚ_algebra …`
+        term (ℚ, when `rat_ok`); anything else the cascade."""
         if e.kind == "pand" and len(e.children) == 2:
-            l = self._conjunct_proof(e.children[0], facts, cascade, body)
-            r = self._conjunct_proof(e.children[1], facts, cascade, body)
+            l = self._conjunct_proof(
+                e.children[0], facts, cascade, body, rfacts, taken, rat_ok
+            )
+            r = self._conjunct_proof(
+                e.children[1], facts, cascade, body, rfacts, taken, rat_ok
+            )
             return f"({l}, {r})"
         if e.kind == "all":
             if not e.children:
                 return "tt"  # `pa.all()` renders `Unit {0}`
             terms = [
-                self._conjunct_proof(c, facts, cascade, body)
+                self._conjunct_proof(c, facts, cascade, body, rfacts, taken, rat_ok)
                 for c in e.children
             ]
             return _right_tuple(terms)
+        if rat_ok:
+            p = self._rat_prop_proof(e, rfacts, body, taken or set())
+            if p is not None:
+                return p
         op = self._solver_op(e, body)
         if op is not None:
             return self._solver_call(op, facts)
@@ -2716,16 +3072,27 @@ class _Renderer:
         facts: list[str],
         cascade: "Callable[[], str]",
         body: Expr | None = None,
+        rfacts: "list[tuple[str, Expr]]" = (),
+        taken: "set[str] | None" = None,
+        rat_ok: bool = False,
+        z_ok: bool = True,
     ) -> str:
         """A decl's proof term: `cascade()` unchanged when no conjunct
         triggers the solver channel, else a per-conjunct tuple (solver
         calls where triggered, `cascade()` + `search positive`
         elsewhere). `body` is the function's compiled body — the
-        `result` unfolding the solver sees through. `cascade` is a
+        `result` unfolding the solver sees through. `rfacts` is the
+        ℚ-channel feed pool: `(binder name, prop)` pairs — requires
+        hypotheses plus the `rq`/`en` let-bindings of an instantiated
+        callee contract — flattened over `×` and ▸-fed. `z_ok` gates the
+        ℤ solver channel: off when `en`/`rq` lets exist, whose facts
+        (`of_nat (up …)` spellings, `⊎` premises) `reify` can't read —
+        those conjuncts keep the cascade, as before. `cascade` is a
         thunk: building the `first_of` registers its ruleset imports,
         so it is only called when a `first_of` is actually emitted."""
         trig = [
-            self._solver_op(l, body) is not None
+            (rat_ok and self._rat_leaf(l) is not None)
+            or (z_ok and self._solver_op(l, body) is not None)
             for e in clauses
             for l, _ in _prop_conjuncts(e)
         ]
@@ -2739,7 +3106,10 @@ class _Renderer:
             self._use_search_ruleset("positive")
             hybrid = cascade()[:-1] + ", search positive)"
         return _right_tuple(
-            [self._conjunct_proof(e, facts, hybrid, body) for e in clauses]
+            [
+                self._conjunct_proof(e, facts, hybrid, body, rfacts, taken, rat_ok)
+                for e in clauses
+            ]
         )
 
     def _hyp_name(self, taken: set[str]) -> str:
@@ -2774,7 +3144,7 @@ class _Renderer:
         signature under `antt check --allow-holes`; the cascade's imports
         are still recorded so a hand-filled proof can use them.
         """
-        instantiated, loop_lets, loop_goal_exprs = self._collect_sites(
+        instantiated, loop_lets, loop_goal_exprs, loop_facts = self._collect_sites(
             fn.body, None, taken
         )
         trivial = not fn.ensures or all(
@@ -2792,6 +3162,16 @@ class _Renderer:
                 self.ctx.use("division")  # type: ignore[union-attr]
             self.ctx.use("linear")  # type: ignore[union-attr]
             return f"?{spec_name}"
+        req_pool = list(zip(req_binders, fn.requires))
+        lets: list[str] = []
+        rat_pool = [*req_pool, *loop_facts]
+        if instantiated:
+            # `en`/`rq` lets are ▸-fed into the ℚ channel: the callee's
+            # instantiated `ensures` is a fact `reify` reads, unlike the
+            # ℤ channel where they stay opaque.
+            lets, rat_pool = self._callee_lets(
+                instantiated, taken, rat_pool, fn.body
+            )
         if trivial:
             # `tt` proves a Unit goal — the en-lets still carry facts but
             # no tactic list is emitted, so no imports are recorded.
@@ -2836,22 +3216,29 @@ class _Renderer:
                 )
 
             if instantiated or loop_lets:
-                # the proof is a let-script: `en`/`rq` facts and the
-                # unfolding chain into callee/loop results are out of
-                # reach for `reify` — keep the cascade.
-                final = _cascade()
+                final = self._solver_spec_proof(
+                    list(fn.ensures),
+                    self._solver_facts(list(fn.requires), req_binders),
+                    _cascade,
+                    body=fn.body,
+                    rfacts=rat_pool,
+                    taken=taken,
+                    rat_ok=True,
+                    z_ok=False,
+                )
             else:
                 final = self._solver_spec_proof(
                     list(fn.ensures),
                     self._solver_facts(list(fn.requires), req_binders),
                     _cascade,
                     body=fn.body,
+                    rfacts=req_pool,
+                    taken=taken,
+                    rat_ok=True,
                 )
         if not instantiated and not loop_lets:
             return final
-        return " ".join(
-            [*self._callee_lets(instantiated, taken), *loop_lets, final]
-        )
+        return " ".join([*lets, *loop_lets, final])
 
     def _collect_sites(
         self, body: Expr, skip: "frozenset[CalleeRef] | None", taken: set[str]
@@ -2859,12 +3246,14 @@ class _Renderer:
         list[tuple[Function, Expr, list[Expr], list[Expr]]],
         list[str],
         list[Expr],
+        list[tuple[str, Expr]],
     ]:
         """Instantiate callee contracts at `call` sites (post-order) and
         build `en` lets for `loopcall` sites. A site whose `value` is in
         `skip` — the recursion group's calls, re-encoded as IH entries by
         the fuel workers — is excluded. Returns (instantiated sites, loop
-        en-let lines, loop goal exprs for the ruleset scan)."""
+        en-let lines, loop goal exprs for the ruleset scan, let-bound
+        `(name, prop)` facts the ℚ channel can ▸-feed)."""
         skip = skip or frozenset()
         instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
         for site in _call_sites(body):
@@ -2905,6 +3294,7 @@ class _Renderer:
 
         loop_lets: list[str] = []
         loop_goal_exprs: list[Expr] = []
+        let_facts: list[tuple[str, Expr]] = []
         seen_lensum: set[str] = set()
         for site, site_path in _loop_sites_with_paths(body):
             h = self.ctx.loop_helpers[str(site.value)]  # type: ignore[union-attr]
@@ -2976,6 +3366,7 @@ class _Renderer:
                     loop_lets.append(
                         f"let {en} : ({post_s}) = {app} {rqm} {rq} in"
                     )
+                    let_facts.append((en, post))
                 else:
                     en_ty = " → ".join(
                         [*(f"({self.render(p)})" for p in path_props),
@@ -3022,6 +3413,7 @@ class _Renderer:
             en = _fresh("en", taken)
             app = f"{self.ctx.loop_spec_names[h.id]} {self._app_args(site.children)}"  # type: ignore[union-attr]
             loop_lets.append(f"let {en} : ({self.render(en_type)}) = {app} in")
+            let_facts.append((en, en_type))
             if not isinstance(h, ListLoopHelper):
                 continue
             # scaffolding facts, let-bound so the final cascade reads
@@ -3064,6 +3456,7 @@ class _Renderer:
                 loop_lets.append(
                     f"let {en} : ({self.render(goal)}) = {app} in"
                 )
+                let_facts.append((en, goal))
             fam = self.ctx.lensum_members.get(h.id)  # type: ignore[union-attr]
             if fam is not None and fam.name not in seen_lensum:
                 seen_lensum.add(fam.name)
@@ -3096,36 +3489,44 @@ class _Renderer:
                 loop_lets.append(
                     f"let {en} : ({self.render(goal)}) = {app} in"
                 )
-        return instantiated, loop_lets, loop_goal_exprs
+                let_facts.append((en, goal))
+        return instantiated, loop_lets, loop_goal_exprs, let_facts
 
     def _callee_lets(
         self,
         instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]],
         taken: set[str],
-    ) -> list[str]:
-        """`let rq/en` lines for instantiated callee contracts."""
+        pool: "list[tuple[str, Expr]]",
+        body: Expr | None,
+    ) -> "tuple[list[str], list[tuple[str, Expr]]]":
+        """`let rq/en` lines for instantiated callee contracts; also the
+        `(name, prop)` feed pool for the ℚ channel, grown by each let —
+        a `rq` proven by `with`/`lin` keeps the cascade as fallback."""
         lets: list[str] = []
         for callee, site, reqs, ens in instantiated:
             rq_names: list[str] = []
             for r in reqs:
                 rq = _fresh("rq", taken)
-                inner = "linear"
-                if self._uses_divmod(r) or any(
-                    self._uses_divmod(b) for b in self._spec_bodies([r])
-                ):
-                    inner += ", division"
-                    self.ctx.use("division")  # type: ignore[union-attr]
-                self.ctx.use("linear")  # type: ignore[union-attr]
-                entries = self._lemma_entries()
-                if entries:
-                    inner += ", " + ", ".join(entries)
-                rlst = f"({inner})"
-                lets.append(
-                    f"let {rq} : ({self.render(r)}) = "
-                    f"first_of (omega {rlst}, "
-                    f"grind {rlst}{_grind_budget([r])}) in"
-                )
+                proof = self._rat_prop_proof(r, pool, body, taken)
+                if proof is None:
+                    inner = "linear"
+                    if self._uses_divmod(r) or any(
+                        self._uses_divmod(b) for b in self._spec_bodies([r])
+                    ):
+                        inner += ", division"
+                        self.ctx.use("division")  # type: ignore[union-attr]
+                    self.ctx.use("linear")  # type: ignore[union-attr]
+                    entries = self._lemma_entries()
+                    if entries:
+                        inner += ", " + ", ".join(entries)
+                    rlst = f"({inner})"
+                    proof = (
+                        f"first_of (omega {rlst}, "
+                        f"grind {rlst}{_grind_budget([r])})"
+                    )
+                lets.append(f"let {rq} : ({self.render(r)}) = {proof} in")
                 rq_names.append(rq)
+                pool.append((rq, r))
             if ens:
                 en = _fresh("en", taken)
                 goal = " × ".join(f"({self.render(e)})" for e in ens)
@@ -3137,7 +3538,15 @@ class _Renderer:
                 if rq_names:
                     app += " " + " ".join(rq_names)
                 lets.append(f"let {en} : ({goal}) = {app} in")
-        return lets
+                pool.append(
+                    (
+                        en,
+                        ens[0]
+                        if len(ens) == 1
+                        else Expr("all", Sort.PROP, children=tuple(ens)),
+                    )
+                )
+        return lets, pool
 
     @staticmethod
     def _uses_divmod(e: Expr) -> bool:
@@ -3340,6 +3749,43 @@ def _int_cmp(e: Expr) -> bool:
     )
 
 
+def _expr_eq(a: Expr, b: Expr) -> bool:
+    """Structural equality ignoring `loc`/`ty` — two atoms written the
+    same are the same rewrite target even when they sit at different
+    source positions (`Expr.__eq__` would keep them distinct)."""
+    return (
+        a.kind == b.kind
+        and a.sort == b.sort
+        and a.value == b.value
+        and len(a.children) == len(b.children)
+        and all(_expr_eq(x, y) for x, y in zip(a.children, b.children))
+    )
+
+
+def _expr_contains(e: Expr, sub: Expr) -> bool:
+    """Structural subterm check (loc-insensitive)."""
+    return _expr_eq(e, sub) or any(_expr_contains(c, sub) for c in e.children)
+
+
+def _expr_uniq(exprs: list[Expr]) -> list[Expr]:
+    out: list[Expr] = []
+    for e in exprs:
+        if not any(_expr_eq(e, u) for u in out):
+            out.append(e)
+    return out
+
+
+def _rat_lit(e: Expr) -> bool:
+    """A ℚ literal the bridge lemmas turn into a `lit` atom — `of_int`
+    of an int literal or `of_nat`-form, `fraction` of a nonnegative int
+    literal (`neg_of_nat` numerators have no bridge — they stay atoms)."""
+    if e.kind == "ofint":
+        return e.children[0].kind in ("const", "ofnat")
+    if e.kind == "frac":
+        return e.children[0].kind == "const" and int(e.children[0].value) >= 0
+    return False
+
+
 def _prop_leaf(e: Expr, spec_bodies: "dict[CalleeRef, SpecDecl]") -> Expr:
     """Chase a `specref` leaf to its abbrev body — an `abbrev pub` is
     transparent, so `reify` sees the spec's statement, not its name."""
@@ -3367,22 +3813,22 @@ def _prop_conjuncts(e: Expr) -> list[tuple[Expr, str]]:
             *[(l, ".1" + s) for l, s in _prop_conjuncts(e.children[1])],
         ]
     if e.kind == "all" and len(e.children) > 1:
-        n = len(e.children)
+        # `all` renders `A × B × C` — a FLAT n-tuple (`×` flattens an
+        # unparenthesized chain), so child i projects as `h.i`.
         out: list[tuple[Expr, str]] = []
         for i, c in enumerate(e.children):
-            prefix = ".1" * i + (".0" if i < n - 1 else "")
-            out.extend((l, prefix + s) for l, s in _prop_conjuncts(c))
+            out.extend((l, f".{i}" + s) for l, s in _prop_conjuncts(c))
         return out
     return [(e, "")]
 
 
 def _right_tuple(terms: list[str]) -> str:
-    """A right-nested tuple literal — the proof-term shape of `infixr 2`
-    `×` goals: `[t]` -> `t`, `[a, b]` -> `(a, b)`, `[a, b, c]` ->
-    `(a, (b, c))`."""
+    """A flat tuple literal — the proof-term shape of `×` goals
+    (`×` is flat: `(a, b, c)` is one triple): `[t]` -> `t`,
+    `[a, b, c]` -> `(a, b, c)`."""
     if len(terms) == 1:
         return terms[0]
-    return f"({terms[0]}, {_right_tuple(terms[1:])})"
+    return "(" + ", ".join(terms) + ")"
 
 
 def _loop_sites_with_paths(body: Expr) -> list[tuple[Expr, tuple[tuple[Expr, bool], ...]]]:
@@ -4055,6 +4501,7 @@ def render_project(
     solver_mod = sanitize("SolverZ", set(mods.values()))
     solver_mod_qual = f"pyantt.{solver_mod}"
     solver_used = False
+    reals_used = False
 
     # Pass 1 — name tables. Cross-module `call`/`specref`/record
     # references resolve through the CalleeRef-keyed globals; the
@@ -4522,6 +4969,8 @@ def render_project(
             k == solver_mod_qual or k.startswith("solver.") for k in imports
         ):
             solver_used = True
+        if any(k.startswith("reals.") for k in imports):
+            reals_used = True
         header = [
             f"-- Generated by PyAnTT from {_module_file(module)} — do not edit by hand."
         ]
@@ -4552,6 +5001,10 @@ def render_project(
     }
     if solver_used or (holes and solver_avail):
         mounts["solver"] = str(solver_dir)
+    reals_dir = Path(antt_home) / "lib" / "reals"
+    reals_avail = (reals_dir / "antt-project.json").is_file()
+    if reals_used or (holes and reals_avail):
+        mounts["reals"] = str(reals_dir)
     if _project_uses_float(decls):
         # RattleIntegers comes in transitively through RattleIeee's own
         # mounts; the generated modules only name RattleIeee.* directly.
