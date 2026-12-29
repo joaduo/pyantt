@@ -74,6 +74,7 @@ jobs:
         uses: ./.github/actions/build-antt
         with:
           ref: ${{ steps.decide.outputs.upstream }}
+          purpose: runtime
 
       - uses: astral-sh/setup-uv@v10.4.2
         if: steps.decide.outputs.bump == 'true'

@@ -1,11 +1,31 @@
 name: build-antt
 description: >-
-  Sparse-checkout anthropics/rattle, restore-or-build the antt binary
-  (cached by resolved SHA), and stage it at .cache/antt/antt.
+  Provide a staged antt binary at .cache/antt/antt: from a run artifact
+  (binary-artifact), or the SHA-keyed binary cache, or a cold cargo
+  build of anthropics/rattle. The rattle working tree is checked out
+  whenever the caller needs ANTT_HOME libs or a build must run.
 inputs:
   ref:
     description: rattle ref to build (commit SHA, tag, or branch)
     required: true
+  binary-artifact:
+    description: >-
+      name of a workflow artifact holding a prebuilt antt binary;
+      skips the binary cache and the cargo build entirely
+    required: false
+    default: ''
+  purpose:
+    description: >-
+      'build' (default) or 'runtime' — runtime uses a slimmer sparse
+      checkout; a build still gets the full set when cargo must run
+    required: false
+    default: 'build'
+  skip-rattle-on-hit:
+    description: >-
+      'true' skips the rattle checkout when the binary came from
+      cache — for jobs that only produce the binary and never run it
+    required: false
+    default: 'false'
 outputs:
   sha:
     description: resolved rattle commit SHA
@@ -13,11 +33,51 @@ outputs:
 runs:
   using: composite
   steps:
+    # Resolve without a checkout: the pin is already a literal SHA;
+    # a branch/tag name resolves over ls-remote instead.
+    - name: Resolve antt revision
+      id: antt-sha
+      shell: bash
+      run: |
+        ref="${{ inputs.ref }}"
+        if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+          sha="$ref"
+        else
+          sha=$(git ls-remote https://github.com/anthropics/rattle.git "$ref" | cut -f1)
+        fi
+        test -n "$sha" || { echo "::error::could not resolve rattle ref $ref"; exit 1; }
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+    # Cache only the ~48 MB binary, keyed by the resolved rattle SHA —
+    # never a partial restore-key hit, a wrong antt would silently
+    # change verdicts.
+    - name: Restore antt binary
+      id: antt-cache
+      if: inputs.binary-artifact == ''
+      uses: actions/cache@v6
+      with:
+        path: .cache/antt
+        key: antt-bin-v1-${{ runner.os }}-rattle-${{ steps.antt-sha.outputs.sha }}
+
+    - name: Fetch antt binary
+      if: inputs.binary-artifact != ''
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.binary-artifact }}
+        path: .cache/antt
+
     # Sparse checkout: only what `cargo build -p antt` and the runtime
     # libs (std/native/solver + RattleIeee via rattle/logic/semantics)
     # need, plus the third_party/port trees that crates and libs
     # symlink into — the monorepo is ~150 MB, this is ~110 MB.
-    - name: Checkout rattle
+    # The runtime set drops the cargo-only trees (crates, kernels,
+    # tools, manifests) for callers that never compile.
+    - name: Checkout rattle (full set)
+      if: >-
+        (inputs.binary-artifact == '' && steps.antt-cache.outputs.cache-hit != 'true')
+        || (inputs.binary-artifact != '' && inputs.purpose != 'runtime')
+        || (inputs.binary-artifact == '' && steps.antt-cache.outputs.cache-hit == 'true'
+            && inputs.skip-rattle-on-hit != 'true' && inputs.purpose != 'runtime')
       uses: actions/checkout@v7
       with:
         repository: anthropics/rattle
@@ -39,15 +99,32 @@ runs:
           /rattle/third_party
         sparse-checkout-cone-mode: false
 
-    - name: Resolve antt revision
-      id: antt-sha
-      shell: bash
-      run: echo "sha=$(git -C rattle rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    - name: Checkout rattle (runtime set)
+      if: >-
+        (inputs.binary-artifact != '' || steps.antt-cache.outputs.cache-hit == 'true')
+        && inputs.purpose == 'runtime'
+      uses: actions/checkout@v7
+      with:
+        repository: anthropics/rattle
+        ref: ${{ inputs.ref }}
+        path: rattle
+        fetch-depth: 1
+        sparse-checkout: |
+          /antt/lib
+          /antt/third_party
+          /antt/port
+          /rattle/logic/semantics
+          /rattle/antt
+          /rattle/third_party
+        sparse-checkout-cone-mode: false
 
     # Fail fast when the sparse set misses a symlink target — a
     # dangling link otherwise surfaces much later as a cryptic
     # "file not found for module" cargo error.
     - name: Check for dangling symlinks
+      if: >-
+        inputs.binary-artifact != '' || steps.antt-cache.outputs.cache-hit != 'true'
+        || inputs.skip-rattle-on-hit != 'true'
       shell: bash
       run: |
         dangling=$(find -L rattle/antt rattle/rattle -type l -print)
@@ -59,20 +136,10 @@ runs:
           exit 1
         fi
 
-    # Cache only the ~48 MB binary, keyed by the resolved rattle SHA —
-    # never a partial restore-key hit, a wrong antt would silently
-    # change verdicts.
-    - name: Restore antt binary
-      id: antt-cache
-      uses: actions/cache@v6
-      with:
-        path: .cache/antt
-        key: antt-bin-v1-${{ runner.os }}-rattle-${{ steps.antt-sha.outputs.sha }}
-
     - name: Build and stage antt
       shell: bash
       run: |
-        if [ "${{ steps.antt-cache.outputs.cache-hit }}" != "true" ]; then
+        if [ "${{ inputs.binary-artifact }}" = "" ] && [ "${{ steps.antt-cache.outputs.cache-hit }}" != "true" ]; then
           # rust-toolchain.toml in rattle/antt pins nightly-2026-08-15;
           # rustup auto-installs it on first cargo invocation.
           (cd rattle/antt && cargo build --release --locked -p antt)

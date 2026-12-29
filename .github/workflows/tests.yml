@@ -29,14 +29,48 @@ jobs:
       - run: uv sync --locked --python ${{ matrix.python }}
       - run: uv run pytest tests/test_frontend.py -q
 
-  # Full suite incl. test_e2e.py, which shells out to a real `antt`
-  # built at the pinned rattle commit in .github/antt-pin — the binary
-  # cache hits on every run except the weekly pin bump (see
-  # antt-pin-bump.yml, whose own run exercises upstream main before
-  # opening the bump PR). The pin is a plain file, not workflow text,
-  # because the bump commit lands via GITHUB_TOKEN.
+  # Builds antt once at the pinned rattle commit in .github/antt-pin and
+  # hands the binary down as a run artifact — without this, every matrix
+  # leg below would cargo-build the same thing in parallel on a cache
+  # miss. On a binary-cache hit this job skips the rattle checkout
+  # entirely and finishes in seconds.
+  antt:
+    name: build antt
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read antt pin
+        id: antt-pin
+        run: |
+          ref=$(sed -nE 's/^sha=([0-9a-f]{40})/\1/p' .github/antt-pin)
+          test -n "$ref" || { echo "::error::no pin in .github/antt-pin"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Build and stage antt
+        uses: ./.github/actions/build-antt
+        with:
+          ref: ${{ steps.antt-pin.outputs.ref }}
+          skip-rattle-on-hit: 'true'
+
+      - name: Publish antt binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: antt-bin
+          path: .cache/antt/antt
+          include-hidden-files: true   # .cache/ is hidden — skipped by default
+          if-no-files-found: error
+          retention-days: 1
+
+  # Full suite incl. test_e2e.py, which shells out to a real `antt`.
+  # Legs never compile: they download the artifact from the `antt` job
+  # and check out only the runtime lib tree (ANTT_HOME needs it).
+  # The pin lives in a plain file, not workflow text, because the
+  # weekly bump commit lands via GITHUB_TOKEN (see antt-pin-bump.yml).
   e2e:
     name: e2e py${{ matrix.python }}
+    needs: antt
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -53,10 +87,12 @@ jobs:
           test -n "$ref" || { echo "::error::no pin in .github/antt-pin"; exit 1; }
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
-      - name: Build and stage antt
+      - name: Stage antt
         uses: ./.github/actions/build-antt
         with:
           ref: ${{ steps.antt-pin.outputs.ref }}
+          binary-artifact: antt-bin
+          purpose: runtime
 
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv python install ${{ matrix.python }}
