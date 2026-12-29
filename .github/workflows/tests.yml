@@ -8,11 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Pinned rattle commit for the e2e legs — the weekly antt-pin-bump
-  # workflow advances it to upstream main once the pin is ≥7 days old.
-  ANTT_REF: '3237c1496bb7566637d2bacf51c67d8c984d4e56'  # rattle main @ 2026-12-28
-
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
@@ -35,9 +30,11 @@ jobs:
       - run: uv run pytest tests/test_frontend.py -q
 
   # Full suite incl. test_e2e.py, which shells out to a real `antt`
-  # built at the pinned rattle commit in ANTT_REF — the binary cache
-  # hits on every run except the weekly pin bump (see antt-pin-bump.yml,
-  # whose own run exercises upstream main before opening the bump PR).
+  # built at the pinned rattle commit in .github/antt-pin — the binary
+  # cache hits on every run except the weekly pin bump (see
+  # antt-pin-bump.yml, whose own run exercises upstream main before
+  # opening the bump PR). The pin is a plain file, not workflow text,
+  # because the bump commit lands via GITHUB_TOKEN.
   e2e:
     name: e2e py${{ matrix.python }}
     runs-on: ubuntu-latest
@@ -49,10 +46,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Read antt pin
+        id: antt-pin
+        run: |
+          ref=$(sed -nE 's/^sha=([0-9a-f]{40})/\1/p' .github/antt-pin)
+          test -n "$ref" || { echo "::error::no pin in .github/antt-pin"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
       - name: Build and stage antt
         uses: ./.github/actions/build-antt
         with:
-          ref: ${{ env.ANTT_REF }}
+          ref: ${{ steps.antt-pin.outputs.ref }}
 
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv python install ${{ matrix.python }}

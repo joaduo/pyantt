@@ -1,0 +1,6 @@
+# Pinned rattle commit for the e2e legs — the weekly antt-pin-bump
+# workflow advances it to upstream main once the pin is ≥7 days old.
+# A plain file, not a workflow file: GITHUB_TOKEN cannot push changes
+# under .github/workflows/, so the pin lives here.
+sha=3237c1496bb7566637d2bacf51c67d8c984d4e56
+date=2026-12-28

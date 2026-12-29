@@ -1,6 +1,6 @@
 name: antt-pin-bump
 
-# Weekly: advance the pinned rattle commit (ANTT_REF in tests.yml) to
+# Weekly: advance the pinned rattle commit (.github/antt-pin) to
 # anthropics/rattle main when upstream moved and the pin is ≥7 days old
 # — upstream breakage surfaces once a week, not per commit, and the
 # antt binary cache keeps hitting on every other run.
@@ -31,23 +31,23 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      workflows: write   # the bump commits tests.yml itself — a workflow file
     steps:
       - uses: actions/checkout@v7
 
-      # The "main @ <date>" marker on the ANTT_REF line records the last
-      # bump — the ≥7-day gate reads it, so cron firing early or a
-      # manual dispatch can never bump twice in a week.
+      # The "date=" line in .github/antt-pin records the last bump — the
+      # ≥7-day gate reads it, so cron firing early or a manual dispatch
+      # can never bump twice in a week. The pin lives in a plain file
+      # because GITHUB_TOKEN cannot push changes under .github/workflows/.
       - name: Decide whether to bump
         id: decide
         run: |
           set -euo pipefail
-          wf=.github/workflows/tests.yml
-          pinned=$(sed -nE "s|^ *ANTT_REF: '([0-9a-f]{40})'.*|\1|p" "$wf")
-          pin_date=$(sed -nE "s|^ *ANTT_REF:.*main @ ([0-9]{4}-[0-9]{2}-[0-9]{2}).*|\1|p" "$wf")
+          pinfile=.github/antt-pin
+          pinned=$(sed -nE 's/^sha=([0-9a-f]{40})/\1/p' "$pinfile")
+          pin_date=$(sed -nE 's/^date=([0-9]{4}-[0-9]{2}-[0-9]{2})/\1/p' "$pinfile")
           upstream=$(git ls-remote https://github.com/anthropics/rattle.git refs/heads/main | cut -f1)
           if [ -z "$pinned" ] || [ -z "$upstream" ]; then
-            echo "::error::could not read ANTT_REF from $wf or resolve rattle main"
+            echo "::error::could not read the pin from $pinfile or resolve rattle main"
             exit 1
           fi
           echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
@@ -56,7 +56,7 @@ jobs:
           if [ "$pinned" = "$upstream" ]; then
             echo "Pin already tracks upstream main ($pinned) — nothing to do."
           elif [ -z "$pin_date" ]; then
-            echo "::warning::no 'main @ <date>' marker on the ANTT_REF line — treating the pin as stale"
+            echo "::warning::no 'date=' line in $pinfile — treating the pin as stale"
             bump=true
           else
             age=$(( ($(date +%s) - $(date -d "$pin_date" +%s)) / 86400 ))
@@ -104,11 +104,11 @@ jobs:
           E2E: ${{ steps.e2e.outcome }}
         run: |
           set -euo pipefail
-          wf=.github/workflows/tests.yml
+          pinfile=.github/antt-pin
           today=$(date +%F)
           short=${UPSTREAM:0:8}
           branch=ci/antt-pin-bump
-          sed -iE "s|^ *ANTT_REF:.*|  ANTT_REF: '${UPSTREAM}'  # rattle main @ ${today}|" "$wf"
+          sed -iE "s|^sha=.*|sha=${UPSTREAM}|; s|^date=.*|date=${today}|" "$pinfile"
           git checkout -B "$branch"
           git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
