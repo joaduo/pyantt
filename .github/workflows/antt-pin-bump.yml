@@ -31,6 +31,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      workflows: write   # the bump commits tests.yml itself — a workflow file
     steps:
       - uses: actions/checkout@v7
 
