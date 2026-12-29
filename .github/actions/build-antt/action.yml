@@ -1,0 +1,83 @@
+name: build-antt
+description: >-
+  Sparse-checkout anthropics/rattle, restore-or-build the antt binary
+  (cached by resolved SHA), and stage it at .cache/antt/antt.
+inputs:
+  ref:
+    description: rattle ref to build (commit SHA, tag, or branch)
+    required: true
+outputs:
+  sha:
+    description: resolved rattle commit SHA
+    value: ${{ steps.antt-sha.outputs.sha }}
+runs:
+  using: composite
+  steps:
+    # Sparse checkout: only what `cargo build -p antt` and the runtime
+    # libs (std/native/solver + RattleIeee via rattle/logic/semantics)
+    # need, plus the third_party/port trees that crates and libs
+    # symlink into — the monorepo is ~150 MB, this is ~110 MB.
+    - name: Checkout rattle
+      uses: actions/checkout@v7
+      with:
+        repository: anthropics/rattle
+        ref: ${{ inputs.ref }}
+        path: rattle
+        fetch-depth: 1
+        sparse-checkout: |
+          /antt/Cargo.toml
+          /antt/Cargo.lock
+          /antt/rust-toolchain.toml
+          /antt/crates
+          /antt/kernels
+          /antt/tools/agda2antt
+          /antt/lib
+          /antt/third_party
+          /antt/port
+          /rattle/logic/semantics
+          /rattle/antt
+          /rattle/third_party
+        sparse-checkout-cone-mode: false
+
+    - name: Resolve antt revision
+      id: antt-sha
+      shell: bash
+      run: echo "sha=$(git -C rattle rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+    # Fail fast when the sparse set misses a symlink target — a
+    # dangling link otherwise surfaces much later as a cryptic
+    # "file not found for module" cargo error.
+    - name: Check for dangling symlinks
+      shell: bash
+      run: |
+        dangling=$(find -L rattle/antt rattle/rattle -type l -print)
+        if [ -n "$dangling" ]; then
+          echo "::error::sparse checkout left dangling symlinks:" >&2
+          echo "$dangling" | while read -r l; do
+            echo "  $l -> $(readlink "$l")" >&2
+          done
+          exit 1
+        fi
+
+    # Cache only the ~48 MB binary, keyed by the resolved rattle SHA —
+    # never a partial restore-key hit, a wrong antt would silently
+    # change verdicts.
+    - name: Restore antt binary
+      id: antt-cache
+      uses: actions/cache@v6
+      with:
+        path: .cache/antt
+        key: antt-bin-v1-${{ runner.os }}-rattle-${{ steps.antt-sha.outputs.sha }}
+
+    - name: Build and stage antt
+      shell: bash
+      run: |
+        if [ "${{ steps.antt-cache.outputs.cache-hit }}" != "true" ]; then
+          # rust-toolchain.toml in rattle/antt pins nightly-2026-08-15;
+          # rustup auto-installs it on first cargo invocation.
+          (cd rattle/antt && cargo build --release --locked -p antt)
+          mkdir -p .cache/antt
+          cp rattle/antt/target/release/antt .cache/antt/antt
+        fi
+        chmod +x .cache/antt/antt
+        test -x .cache/antt/antt

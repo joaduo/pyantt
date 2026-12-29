@@ -1,0 +1,136 @@
+name: antt-pin-bump
+
+# Weekly: advance the pinned rattle commit (ANTT_REF in tests.yml) to
+# anthropics/rattle main when upstream moved and the pin is ≥7 days old
+# — upstream breakage surfaces once a week, not per commit, and the
+# antt binary cache keeps hitting on every other run.
+#
+# The job runs the e2e suite against the candidate itself (PRs opened
+# with GITHUB_TOKEN do not trigger pull_request workflows, so the PR
+# would show no checks) and then opens or updates the bump PR
+# unconditionally — green or red, the result is information for the
+# merge decision. GitHub notifies repo watchers on the new PR.
+
+on:
+  schedule:
+    - cron: '23 6 * * 1'   # Mondays, 06:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: antt-pin-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: bump antt pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # The "main @ <date>" marker on the ANTT_REF line records the last
+      # bump — the ≥7-day gate reads it, so cron firing early or a
+      # manual dispatch can never bump twice in a week.
+      - name: Decide whether to bump
+        id: decide
+        run: |
+          set -euo pipefail
+          wf=.github/workflows/tests.yml
+          pinned=$(sed -nE "s|^ *ANTT_REF: '([0-9a-f]{40})'.*|\1|p" "$wf")
+          pin_date=$(sed -nE "s|^ *ANTT_REF:.*main @ ([0-9]{4}-[0-9]{2}-[0-9]{2}).*|\1|p" "$wf")
+          upstream=$(git ls-remote https://github.com/anthropics/rattle.git refs/heads/main | cut -f1)
+          if [ -z "$pinned" ] || [ -z "$upstream" ]; then
+            echo "::error::could not read ANTT_REF from $wf or resolve rattle main"
+            exit 1
+          fi
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          bump=false
+          if [ "$pinned" = "$upstream" ]; then
+            echo "Pin already tracks upstream main ($pinned) — nothing to do."
+          elif [ -z "$pin_date" ]; then
+            echo "::warning::no 'main @ <date>' marker on the ANTT_REF line — treating the pin as stale"
+            bump=true
+          else
+            age=$(( ($(date +%s) - $(date -d "$pin_date" +%s)) / 86400 ))
+            echo "Last bump: $pin_date (${age}d ago)"
+            if [ "$age" -ge 7 ]; then
+              bump=true
+            else
+              echo "Pin is ${age}d old (< 7) — skipping."
+            fi
+          fi
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
+
+      - name: Build and stage antt at upstream main
+        if: steps.decide.outputs.bump == 'true'
+        uses: ./.github/actions/build-antt
+        with:
+          ref: ${{ steps.decide.outputs.upstream }}
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        if: steps.decide.outputs.bump == 'true'
+      - name: Install Python
+        if: steps.decide.outputs.bump == 'true'
+        run: uv python install 3.13
+      - name: Install dependencies
+        if: steps.decide.outputs.bump == 'true'
+        run: uv sync --locked --python 3.13
+
+      # continue-on-error on purpose: the bump PR opens unconditionally —
+      # a red run is information for the merge decision, not a blocker.
+      - name: e2e against upstream main
+        id: e2e
+        if: steps.decide.outputs.bump == 'true'
+        continue-on-error: true
+        env:
+          ANTT_HOME: ${{ github.workspace }}/rattle/antt
+          ANTT_BIN: ${{ github.workspace }}/.cache/antt/antt
+        run: uv run pytest tests/ -q
+
+      - name: Update the pin and open a PR
+        if: steps.decide.outputs.bump == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PINNED: ${{ steps.decide.outputs.pinned }}
+          UPSTREAM: ${{ steps.decide.outputs.upstream }}
+          E2E: ${{ steps.e2e.outcome }}
+        run: |
+          set -euo pipefail
+          wf=.github/workflows/tests.yml
+          today=$(date +%F)
+          short=${UPSTREAM:0:8}
+          branch=ci/antt-pin-bump
+          sed -iE "s|^ *ANTT_REF:.*|  ANTT_REF: '${UPSTREAM}'  # rattle main @ ${today}|" "$wf"
+          git checkout -B "$branch"
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -qam "ci: bump pinned rattle commit to ${short} (main @ ${today})"
+          git push -f origin "$branch"
+          verdict="e2e against ${short}: **${E2E}**"
+          if [ "$E2E" != "success" ]; then
+            echo "::warning::e2e against upstream main failed — opening the bump PR anyway per policy"
+          fi
+          body=$(cat <<EOF
+          Weekly antt pin bump: rattle ${PINNED:0:8} → ${short} (main @ ${today}).
+
+          ${verdict} — see the workflow run that opened this PR. A red result is information for the merge decision, not a blocker: GITHUB_TOKEN-opened PRs do not trigger pull_request CI, so the suite ran inside the bump run itself.
+
+          Merge to adopt the new pin.
+          EOF
+          )
+          existing=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh pr comment "$existing" --body "$body"
+            echo "Refreshed existing bump PR #$existing"
+          else
+            gh pr create \
+              --title "ci: bump pinned rattle commit to ${short}" \
+              --body "$body"
+          fi

@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Pinned rattle commit for the e2e legs — the weekly antt-pin-bump
+  # workflow advances it to upstream main once the pin is ≥7 days old.
+  ANTT_REF: '3237c1496bb7566637d2bacf51c67d8c984d4e56'  # rattle main @ 2026-12-28
+
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
@@ -29,90 +34,25 @@ jobs:
       - run: uv sync --locked --python ${{ matrix.python }}
       - run: uv run pytest tests/test_frontend.py -q
 
-  # Full suite incl. test_e2e.py, which shells out to a real `antt`.
-  # Two legs per Python: `pinned` builds antt at a fixed rattle commit,
-  # `latest` floats with upstream main — a red latest leg next to a green
-  # pinned one means upstream broke, not pyantt.
+  # Full suite incl. test_e2e.py, which shells out to a real `antt`
+  # built at the pinned rattle commit in ANTT_REF — the binary cache
+  # hits on every run except the weekly pin bump (see antt-pin-bump.yml,
+  # whose own run exercises upstream main before opening the bump PR).
   e2e:
-    name: e2e antt-${{ matrix.antt.name }} py${{ matrix.python }}
+    name: e2e py${{ matrix.python }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python: ['3.10', '3.11', '3.12', '3.13']
-        antt:
-          # Pinned rattle commit (main @ 2026-12-28) — bump deliberately.
-          - { name: pinned, ref: '3237c1496bb7566637d2bacf51c67d8c984d4e56' }
-          - { name: latest, ref: 'main' }
     steps:
       - uses: actions/checkout@v7
 
-      # Sparse checkout: only what `cargo build -p antt` and the runtime
-      # libs (std/native/solver + RattleIeee via rattle/logic/semantics)
-      # need, plus the third_party/port trees that crates and libs
-      # symlink into — the monorepo is ~150 MB, this is ~110 MB.
-      - name: Checkout rattle
-        uses: actions/checkout@v7
-        with:
-          repository: anthropics/rattle
-          ref: ${{ matrix.antt.ref }}
-          path: rattle
-          fetch-depth: 1
-          sparse-checkout: |
-            /antt/Cargo.toml
-            /antt/Cargo.lock
-            /antt/rust-toolchain.toml
-            /antt/crates
-            /antt/kernels
-            /antt/tools/agda2antt
-            /antt/lib
-            /antt/third_party
-            /antt/port
-            /rattle/logic/semantics
-            /rattle/antt
-            /rattle/third_party
-          sparse-checkout-cone-mode: false
-
-      - name: Resolve antt revision
-        id: antt-sha
-        run: echo "sha=$(git -C rattle rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      # Fail fast when the sparse set misses a symlink target — a
-      # dangling link otherwise surfaces much later as a cryptic
-      # "file not found for module" cargo error.
-      - name: Check for dangling symlinks
-        run: |
-          dangling=$(find -L rattle/antt rattle/rattle -type l -print)
-          if [ -n "$dangling" ]; then
-            echo "::error::sparse checkout left dangling symlinks:" >&2
-            echo "$dangling" | while read -r l; do
-              echo "  $l -> $(readlink "$l")" >&2
-            done
-            exit 1
-          fi
-
-      # Cache only the ~48 MB binary, keyed by the resolved rattle SHA —
-      # never a partial restore-key hit, a wrong antt would silently
-      # change verdicts.
-      - name: Restore antt binary
-        id: antt-cache
-        uses: actions/cache@v6
-        with:
-          path: .cache/antt
-          key: antt-bin-v1-${{ runner.os }}-rattle-${{ steps.antt-sha.outputs.sha }}
-
       - name: Build and stage antt
-        run: |
-          if [ "${{ steps.antt-cache.outputs.cache-hit }}" != "true" ]; then
-            # rust-toolchain.toml in rattle/antt pins nightly-2026-08-15;
-            # rustup auto-installs it on first cargo invocation.
-            (cd rattle/antt && cargo build --release --locked -p antt)
-            mkdir -p .cache/antt
-            cp rattle/antt/target/release/antt .cache/antt/antt
-          fi
-          chmod +x .cache/antt/antt
-          test -x .cache/antt/antt
+        uses: ./.github/actions/build-antt
+        with:
+          ref: ${{ env.ANTT_REF }}
 
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv python install ${{ matrix.python }}
