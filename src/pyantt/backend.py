@@ -2911,13 +2911,14 @@ class _Renderer:
 
     def _rat_feeds(
         self, feed_pool: "list[tuple[str, Expr]]", body: Expr | None
-    ) -> "tuple[list[tuple[str, str]], list[Expr]]":
-        """(▸-feed text, shape) pairs and their atoms for every readable
-        ℚ leaf in the pool — `h : A × B × C` contributes `h.0`/`h.1.0`/
-        `h.1.1` like `_solver_facts`. `rle` leaves feed raw, `rlt`/`¬rle`
-        through `of_<`, `≡` through `of_≡`; the rest are unreadable."""
+    ) -> "tuple[list[tuple[str, str]], list[list[Expr]]]":
+        """(▸-feed text, shape) pairs plus each feed's own atoms, for
+        every readable ℚ leaf in the pool — `h : A × B × C` contributes
+        `h.0`/`h.1.0`/`h.1.1` like `_solver_facts`. `rle` leaves feed
+        raw, `rlt`/`¬rle` through `of_<`, `≡` through `of_≡`; the rest
+        are unreadable."""
         feeds: list[tuple[str, str]] = []
-        atoms: list[Expr] = []
+        fatoms: list[list[Expr]] = []
         for name, prop in feed_pool:
             for leaf, suffix in _prop_conjuncts(prop):
                 sh = self._rat_leaf(leaf)
@@ -2929,10 +2930,12 @@ class _Renderer:
                 )
                 if fshape is None:
                     continue
+                atoms: list[Expr] = []
                 self._rat_term_atoms(l, body, atoms)
                 self._rat_term_atoms(r, body, atoms)
                 feeds.append((name + suffix, fshape))
-        return feeds, atoms
+                fatoms.append(atoms)
+        return feeds, fatoms
 
     @staticmethod
     def _rat_binders(n: int, base: str, taken: set[str]) -> list[str]:
@@ -3071,27 +3074,29 @@ class _Renderer:
             if sh is None:
                 return None
             shapes.append(sh)
-        expanded = [
-            self._rat_expand(t, body)
-            for _, (l, r) in shapes
-            for t in (l, r)
-        ]
-        feeds, atoms = self._rat_feeds(feed_pool, body)
+        feeds, fatoms = self._rat_feeds(feed_pool, body)
         goal_atoms: list[Expr] = []
         for _, (l, r) in shapes:
             self._rat_term_atoms(l, body, goal_atoms)
             self._rat_term_atoms(r, body, goal_atoms)
-        # `rw` insists every listed atom occur in what the goal computes
-        # to — a fact-side atom that never does (an intermediate `E`/`F`
-        # value shared by two ▸-fed facts, say) makes it fail outright.
-        # An unlisted opaque term is still atomized consistently by
-        # `reify`, so such atoms are simply left out.
-        atoms = [
-            a
-            for a in atoms
-            if any(_expr_contains(x, a) for x in expanded)
-        ]
-        atoms = self._rat_order(_expr_uniq(goal_atoms + atoms), body)
+        # Every ▸-fed fact is reified inside the `simp` scope, so *all*
+        # atoms it mentions must be `with`-listed: a hypothesis whose
+        # atoms straddle the list leaves a half-reified domain that
+        # can't type as a `Holds` (the ▸-feed TypeMismatch). `rw`
+        # searches the whole applied type — the goal *and* each fed
+        # domain — so a kept feed's atoms are found in its own domain;
+        # `with` can cover them even when the goal never mentions them.
+        # The only unfeedable props are the ones whose atoms the
+        # computation erases — their `let`s still feed the cascade.
+        keep = [all(map(_rat_stable, al)) for al in fatoms]
+        feeds = [f for f, k in zip(feeds, keep) if k]
+        atoms = self._rat_order(
+            _expr_uniq(
+                goal_atoms
+                + [a for al, k in zip(fatoms, keep) if k for a in al]
+            ),
+            body,
+        )
         return self._rat_with(atoms, feeds, shapes, taken)
 
     def _conjunct_proof(
@@ -3922,6 +3927,50 @@ def _expr_uniq(exprs: list[Expr]) -> list[Expr]:
         if not any(_expr_eq(e, u) for u in out):
             out.append(e)
     return out
+
+
+# Kinds whose rendered heads never occur in a type's computed form:
+# clause-compiled definitions elaborate to recursor applications
+# (`foldl`/`foldr`, `length`, `get_or`/`lget_or`, `get_elem?`, `take`,
+# `drop`, `◌++◌`, `cond`, `Option-elim`, `fraction`), and the generated
+# `L`/`E`/`F` loop decls are erased by the spec's `unfolding` line. A
+# `with` atom containing one is a pattern `rw` can't find.
+_RAT_UNSTABLE_KINDS = frozenset(
+    {
+        "loopcall",
+        "shadowcall",
+        "foldcall",
+        "lfold",
+        "oget",
+        "getor",
+        "getelem",
+        "len",
+        "take",
+        "drop",
+        "append",
+        "ite",
+        "isnone",
+        "frac",
+    }
+)
+
+# Clause-compiled operator heads — `◌^◌` (recursion on the exponent),
+# `◌//◌`/`◌%◌` (Euclidean recursion) — vs `+`/`-`/`*`/`/` on ℚ, which
+# are single-rhs abbreviations and stay findable.
+_RAT_UNSTABLE_BINOPS = frozenset({"**", "//", "%"})
+
+
+def _rat_stable(e: Expr) -> bool:
+    """Does `e`'s rendered form survive the ▸-applied type's
+    computation? `rw` matches a `with` atom's surface form, so the atom
+    must reach the computed type unchanged — a var, a `.f`/`.j`
+    projection, a contract `call` (`pub` defs unfold only where named),
+    or a single-rhs head like `rdiv`/`of_int`/`up` all survive."""
+    if e.kind in _RAT_UNSTABLE_KINDS:
+        return False
+    if e.kind == "binop" and e.value in _RAT_UNSTABLE_BINOPS:
+        return False
+    return all(_rat_stable(c) for c in e.children)
 
 
 def _rat_lit(e: Expr) -> bool:

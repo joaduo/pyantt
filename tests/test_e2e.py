@@ -2753,6 +2753,54 @@ def sub(x: Fraction, y: Fraction) -> Fraction:
     assert result.returncode == 1
 
 
+def test_fraction_rq_feed_mixed_atoms_verifies(tmp_path):
+    """▸-fed requires whose atoms straddle the rq goal's `with` list:
+    `a <= b.amount` mixes listed `a` with feed-only `b.amount`. The
+    `with` environment must cover every atom a fed hypothesis reifies,
+    or the half-reified `q` can't type as a `Holds` (TypeMismatch)."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "core.py").write_text("""
+from dataclasses import dataclass
+from fractions import Fraction
+
+import pyantt as pa
+
+v = pa.var
+
+
+@dataclass(frozen=True)
+class Box:
+    amount: Fraction
+
+
+@pa.contract(
+    requires=(v.a >= 0, v.a <= v.b.amount),
+    ensures=v.result.amount == v.b.amount - v.a,
+)
+def take(b: Box, a: Fraction) -> Box:
+    return Box(b.amount - a)
+""")
+    (pkg / "user.py").write_text("""
+from fractions import Fraction
+
+import pyantt as pa
+from core import Box, take
+
+v = pa.var
+
+
+@pa.contract(
+    requires=(v.a >= 0, v.a <= v.b.amount),
+    ensures=v.result.amount == v.b.amount - v.a,
+)
+def use_take(b: Box, a: Fraction) -> Box:
+    return take(b, a)
+""")
+    result = verify([pkg], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 # ---------------------------------------------------------------------------
 # bounded-int wrappers — `class X(int)` with `__pa_bounds__`
 # ---------------------------------------------------------------------------
