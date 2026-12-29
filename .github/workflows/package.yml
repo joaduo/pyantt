@@ -18,6 +18,12 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      channels:
+        description: "Wheel channels to build: stable, rolling, or all"
+        required: false
+        type: string
+        default: all
   schedule:
     # Mondays 08:11 UTC — the rolling wheels pick up any upstream rattle
     # movement once a week, alongside the antt-pin bump.
@@ -31,6 +37,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # `workflow_call` callers (release.yml) may restrict which wheel
+  # channels to build — a stable release tag shouldn't pay for rolling
+  # wheels. Every other trigger builds both. The sdist is unconditional.
+  channels:
+    name: wheel channels
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.m.outputs.list }}
+    steps:
+      - id: m
+        run: |
+          case "${{ inputs.channels || 'all' }}" in
+            stable)   list='["stable"]' ;;
+            rolling)  list='["rolling"]' ;;
+            all|'')   list='["stable","rolling"]' ;;
+            *) echo "::error::unknown channels '${{ inputs.channels }}'"; exit 1 ;;
+          esac
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
   sdist:
     name: sdist
     runs-on: ubuntu-latest
@@ -57,13 +83,14 @@ jobs:
   # glibc 2.28 rather than merely tagged for it.
   wheels-linux:
     name: ${{ matrix.channel }} manylinux_2_28_x86_64
+    needs: channels
     runs-on: ubuntu-latest
     container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        channel: [stable, rolling]
+        channel: ${{ fromJSON(needs.channels.outputs.list) }}
     steps:
       # manylinux ships no Rust toolchain; rust-toolchain.toml in
       # rattle/antt selects the pinned nightly on first cargo invocation.
@@ -138,12 +165,13 @@ jobs:
 
   wheels-macos:
     name: ${{ matrix.channel }} macosx_11_0_arm64
+    needs: channels
     runs-on: macos-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        channel: [stable, rolling]
+        channel: ${{ fromJSON(needs.channels.outputs.list) }}
     steps:
       - uses: actions/checkout@v7
 

@@ -45,6 +45,11 @@ sdist, which ships no binary. The rattle commit baked into a wheel is
 recorded in `pyantt/_native/REVISION` — `pyantt antt-info` prints it
 along with the resolved library and binary.
 
+Releases are tag-triggered: `scripts/release.sh vX.Y.Z` bumps
+`__version__`, tags, and pushes to the GitHub mirror, where
+`release.yml` publishes `pyantt` to PyPI via OIDC trusted publishing.
+See [docs/release.md](docs/release.md).
+
 ## Requirements (development / binary-free installs)
 
 - Python >= 3.10, [uv](https://docs.astral.sh/uv/)

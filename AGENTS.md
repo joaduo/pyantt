@@ -154,12 +154,19 @@ rewrites `antt-project.json` mounts to `lib/`-relative paths (only
 top-level lib mounts must resolve; deeper `tests/`/`examples/` projects
 are upstream dev artifacts and may keep dead mounts).
 
-CI: `.github/workflows/package.yml` (push/PR/dispatch/weekly + callable)
-builds sdist + `{stable,rolling} × {manylinux_2_28_x86_64 in a manylinux
+CI: `.github/workflows/package.yml` (push/PR/dispatch/weekly + callable —
+its `channels` input narrows the wheel matrix for callers) builds sdist +
+`{stable,rolling} × {manylinux_2_28_x86_64 in a manylinux
 container, macosx_11_0_arm64}` wheels and smoke-installs each
-(`pyantt check` with no antt setup); `release.yml` is manual-dispatch
-trusted publishing on top of it — no stored tokens, publishing stays a
-user decision.
+(`pyantt check` with no antt setup); `release.yml` publishes the
+artifacts to PyPI via OIDC trusted publishing — no stored tokens. It
+runs on an annotated `vX.Y.Z` tag push (stable channel only — a `verify`
+job rejects tags that don't equal `v` + `__version__`) and on manual
+dispatch with a `channel` input (`stable`/`rolling`/`all`; rolling has
+no sdist). `scripts/release.sh` is the tag cutter (bump `__version__` →
+`Release X.Y.Z` commit → annotated tag → push branch+tag to the GitHub
+mirror — the canonical remote stays the local gitserver);
+`docs/release.md` is the runbook.
 
 ## Conventions
 
