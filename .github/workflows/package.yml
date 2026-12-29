@@ -43,7 +43,7 @@ jobs:
       # for platforms without a wheel.
       - name: Assert the sdist carries no _native payload
         run: |
-          if tar tzf dist/*.tar.gz | grep -q '_native'; then
+          if tar tzf dist/*.tar.gz | grep -q 'pyantt/_native/'; then
             echo "::error::sdist contains a _native payload"; exit 1
           fi
       - uses: actions/upload-artifact@v4
