@@ -31,7 +31,11 @@ def norm(p: Point) -> int:
 
 @pa.contract(
     requires=pa.var.acc.balance >= 0,
-    ensures=pa.var.result.balance >= 0,
+    ensures=(
+        pa.var.result.balance
+        == pa.var.acc.balance + pa.abs(pa.var.amt),
+        pa.var.result.frozen == pa.var.acc.frozen,
+    ),
 )
 def credit(acc: Account, amt: int) -> Account:
     return Account(acc.balance + abs(amt), acc.frozen)

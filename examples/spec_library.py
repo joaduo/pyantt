@@ -27,7 +27,10 @@ def sq_nonneg(x: int):
     return pa.var.x * pa.var.x >= 0
 
 
-@pa.contract(requires=nonneg(pa.var.x), ensures=nonneg(pa.var.result))
+@pa.contract(
+    requires=nonneg(pa.var.x),
+    ensures=(nonneg(pa.var.result), pa.var.result == pa.var.x + 1),
+)
 def bump(x: int) -> int:
     return x + 1
 

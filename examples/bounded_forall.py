@@ -11,7 +11,10 @@ v = pa.var
 
 @pa.contract(
     requires=v.n >= 0,
-    ensures=all(v.result >= i for i in pa.range(v.result)),
+    ensures=(
+        v.result == v.n,
+        all(v.result >= i for i in pa.range(v.result)),
+    ),
 )
 def ident(n: int) -> int:
     """`∀ i. 0 ≤ i < n → result ≥ i` — the returned `n` dominates every
@@ -61,7 +64,10 @@ def nonzero_sum(xs: list[int]) -> int:
 
 
 @pa.contract(
-    ensures=all(v.result[i] == v.xs[i] for i in pa.range(pa.len(v.xs))),
+    ensures=(
+        pa.len(v.result) == pa.len(v.xs),
+        all(v.result[i] == v.xs[i] for i in pa.range(pa.len(v.xs))),
+    ),
 )
 def clone(xs: list[int]) -> list[int]:
     out = []

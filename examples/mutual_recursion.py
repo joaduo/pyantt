@@ -15,7 +15,7 @@ v = pa.var
 
 @pa.contract(
     requires=v.n >= 0,
-    ensures=v.result >= 0,
+    ensures=v.result == v.n,
 )
 def walk_down(n: int) -> int:
     """`walk_down`/`hop_back` ping-pong down from `n`: each member's
@@ -28,7 +28,7 @@ def walk_down(n: int) -> int:
 
 @pa.contract(
     requires=v.n >= 0,
-    ensures=v.result >= 0,
+    ensures=v.result == v.n,
 )
 def hop_back(n: int) -> int:
     if n == 0:
@@ -42,7 +42,7 @@ def hop_back(n: int) -> int:
 
 @pa.contract(
     requires=(v.n >= 0, v.m >= 0),
-    ensures=v.result >= 0,
+    ensures=v.result == v.n + v.m,
     decreases=v.n + v.m,
 )
 def merge(n: int, m: int) -> int:
@@ -53,7 +53,7 @@ def merge(n: int, m: int) -> int:
 
 @pa.contract(
     requires=v.k >= 0,
-    ensures=v.result >= 0,
+    ensures=v.result == v.k,
 )
 def split(k: int) -> int:
     if k == 0:

@@ -5,7 +5,7 @@ v = pa.var
 
 @pa.contract(
     pa.requires(v.x == v.x),  # not NaN: IEEE `eq` is reflexive off NaN
-    pa.ensures(v.result >= 0.0),
+    pa.ensures((v.result == v.x) or (v.result == -v.x)),
 )
 def magnitude(x: float) -> float:
     return abs(x)
@@ -13,7 +13,7 @@ def magnitude(x: float) -> float:
 
 @pa.contract(
     pa.requires(v.x >= 0, v.y >= 0),
-    pa.ensures(v.result >= 0),
+    ensures=(v.result == v.x - v.y) or (v.result == v.y - v.x),
 )
 def gap(x: int, y: int) -> int:
     lo = min(x, y)

@@ -21,10 +21,15 @@ v = pa.var
 # Comprehension lowering: `[x for x in xs]` is the `[x]`-singleton delta,
 # so `length` is provable with no scaffolding.
 
-@pa.contract(ensures=pa.len(v.result) == pa.len(v.xs))
+@pa.contract(
+    ensures=(
+        pa.len(v.result) == pa.len(v.xs),
+        all(v.result[i] == v.xs[i] for i in pa.range(pa.len(v.xs))),
+    ),
+)
 def identity(xs: list[int]) -> list[int]:
-    """`[x for x in xs]` ≡ `xs` at the length level — the singleton `++`
-    delta specializes the spec to `[] ++ xs`."""
+    """`[x for x in xs]` ≡ `xs` — the singleton `++` delta specializes the
+    spec to `[] ++ xs`, so even elementwise equality is provable."""
     return [x for x in xs]
 
 

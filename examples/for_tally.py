@@ -29,10 +29,11 @@ def countdown(n: int) -> int:
 
 @pa.contract(
     requires=v.n >= 0,
-    ensures=v.result >= v.n - 1,
+    ensures=(v.result == v.n - 1) or ((v.n == 0) and (v.result == 0)),
 )
 def last_i(n: int) -> int:
-    """Recomputed variables get a closed form — no helper needed."""
+    """Recomputed variables get a closed form — no helper needed. For
+    `n >= 1` the last index is `n - 1`; `n == 0` leaves `j = 0`."""
     j = 0
     for i in range(n):
         j = i

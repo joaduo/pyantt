@@ -5,7 +5,7 @@ v = pa.var
 
 @pa.contract(
     requires=v.x > 0,
-    ensures=pa.is_some(v.result),
+    ensures=v.result == pa.some(1),
 )
 def sign(x: int) -> int | None:
     """`int | None` (= `Optional[int]`) lowers to `Option ℤ`; `return 1` is
