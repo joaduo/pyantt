@@ -62,6 +62,7 @@ _MODULE_OF = {
     "neg": "native.Int", "𝟘": "native.Int", "𝟙": "native.Int",
     "ltb": "native.Int", "leb": "native.Int", "eqb": "native.Int",
     "linear": "native.Int", "division": "native.Int",
+    "of_nat-add": "native.Int",
     "◌+◌": "native.Int", "◌-◌": "native.Int", "◌*◌": "native.Int",
     "◌/◌": "native.Int", "◌%◌": "native.Int", "◌^◌": "native.Int",
     "◌<◌": "native.Int", "◌≤◌": "native.Int",
@@ -268,9 +269,15 @@ class _RenderCtx:
     loop_names: dict[str, str] = field(default_factory=dict)  # helper id -> antt name
     loop_spec_names: dict[str, str] = field(default_factory=dict)  # helper id -> spec name
     shadow_names: dict[tuple[str, int], str] = field(default_factory=dict)  # (helper id, acc j) -> E name
-    # (helper id, acc j) -> (fold-char decl name, property decl name) —
-    # the induction scaffolding emitted with each shadow `E_j`
-    shadow_aux_names: dict[tuple[str, int], tuple[str, str]] = field(default_factory=dict)
+    # (helper id, acc j) -> (fold-char name, property name, lenle name,
+    # elems name) — the induction scaffolding emitted with each shadow
+    # `E`; `""` means the decl is not emitted for that acc.
+    shadow_aux_names: dict[tuple[str, int], tuple[str, str, str, str]] = field(default_factory=dict)
+    # complementary filter-shadow families: member helper id -> family
+    # (for spec `en`-let injection), emit-site helper id -> families
+    # whose `<fn>_lensum` decl that helper's block closes with
+    lensum_members: dict[str, "_LensumFamily"] = field(default_factory=dict)
+    lensum_emit: dict[str, list["_LensumFamily"]] = field(default_factory=dict)
     # helper id -> (preservation name, decrease name) for `while` helpers
     while_aux_names: dict[str, tuple[str, str]] = field(default_factory=dict)
     antt_ref_mods: dict[str, str] = field(default_factory=dict)  # resolved path -> qualified module
@@ -629,7 +636,9 @@ class _Renderer:
             taken.update(m.values())
         taken.update(ctx.shadow_names.values())
         for pair in ctx.shadow_aux_names.values():
-            taken.update(pair)
+            taken.update(n for n in pair if n)
+        for fam in ctx.lensum_members.values():
+            taken.add(fam.name)
         taken.update(ctx.quals)
         taken.add(ctx.fn_name)
         taken.update(ctx.workers.values())
@@ -1121,8 +1130,9 @@ class _Renderer:
         antt_name: str,
         spec_name: str,
         shadow_names: dict[int, str],
-        shadow_aux: dict[int, tuple[str, str]],
+        shadow_aux: dict[int, tuple[str, str, str, str]],
         param_names: dict[str, str],
+        lensum_families: "tuple[_LensumFamily, ...] | list[_LensumFamily]" = (),
     ) -> str:
         """Render a spine-recursive `for x in xs` helper, its shadow
         functions `E_j`, and the spec — clause-style on `[]`/`∷`.
@@ -1160,8 +1170,11 @@ class _Renderer:
         `param_names` maps binder keys (`elem`, `rest`, `src`, `cap:<n>`,
         `acc:<n>`) to antt names; `shadow_names` maps acc index -> E name
         for the accs whose deltas depend on the element; `shadow_aux`
-        maps acc index -> (fold decl name, property decl name) for the
-        same accs.
+        maps acc index -> (fold decl name, property decl name, lenle
+        decl name, elems decl name) for the same accs (`""` for decls
+        that don't exist); `lensum_families` are the complementary
+        families whose `<fn>_lensum` decl this helper's block closes
+        with.
         """
         assert self.ctx is not None
         self.ctx.fn_name = antt_name
@@ -1256,14 +1269,16 @@ class _Renderer:
             lines.append("")
 
             # ---- scaffolding ------------------------------------------------
-            fold_name, prop_name = shadow_aux[j]
+            fold_name, prop_name, lenle_name, elems_name = shadow_aux[j]
             e_app = Expr(
                 "shadowcall", ty.sort, value=(h.id, j),
                 children=(src_var, *cap_vars), ty=ty,
             )
             e_app_s = self.render(e_app)
             sh_s = self.render(sh)
-            aux_taken = self._binder_taken() | {fold_name, prop_name}
+            aux_taken = self._binder_taken() | {
+                n for n in (fold_name, prop_name, lenle_name, elems_name) if n
+            }
             a_name = sanitize("a", aux_taken)
             h_name = sanitize("h", aux_taken)
             is_list = ty.listish
@@ -1338,6 +1353,136 @@ class _Renderer:
                 )
                 lines.append(
                     f"{prop_name} ({x} ∷ {rest}) {' '.join(cap_binders)} {h_name} = {prop_step}".rstrip()
+                )
+            lines.append("")
+
+            # `len (E ys c…) ≤ len ys` — auto-provable for deltas that
+            # append at most one element per step (`cond`-guarded
+            # appends, empty appends); unconditional singleton deltas get
+            # the stronger `len ≡` from `E_length` instead. Both facts
+            # are let into the owner spec's proof at each call site.
+            if lenle_name:
+                self.ctx.use("◌≤◌")
+                lenle_ih = f"{lenle_name} {rest} {' '.join(cap_binders)}".rstrip()
+                lines.append(
+                    f"{lenle_name} : ({src} : {list_ty}) → {cap_tele}"
+                    f"({self.render(Expr('len', Sort.INT, children=(e_app,), ty=Ty.INT))} ≤ "
+                    f"{self.render(Expr('len', Sort.INT, children=(src_var,), ty=Ty.INT))})"
+                )
+                lines.append(f"unfolding {e_name}")
+                if self.ctx.holes:
+                    lines.append(
+                        f"{lenle_name} [] {' '.join(cap_binders)} = ?{lenle_name}_base".rstrip()
+                    )
+                    lines.append(
+                        f"{lenle_name} ({x} ∷ {rest}) {' '.join(cap_binders)} = ?{lenle_name}_step".rstrip()
+                    )
+                else:
+                    step = (
+                        f"first_of (omega ({lin}, elements, lengths, {lenle_ih}), "
+                        f"grind ({lin}, elements, lengths, {lenle_ih}))"
+                    )
+                    lines.append(
+                        f"{lenle_name} [] {' '.join(cap_binders)} = omega ({lin})".rstrip()
+                    )
+                    lines.append(
+                        f"{lenle_name} ({x} ∷ {rest}) {' '.join(cap_binders)} = {step}".rstrip()
+                    )
+                lines.append("")
+
+            # `∀ i < len (E ys). P(E[i])` for a `cond`-filtered
+            # element-append (`P` = the guard as a proposition): the
+            # pointwise fact sortedness arguments need. The cascade
+            # cannot prove it — the induction step's IH is `∀`-typed and
+            # neither `omega` nor `grind` instantiates it — so it is
+            # emitted only under `--holes` as a named `?` fill target.
+            if elems_name and self.ctx.holes:
+                g = _filter_guard(sh)
+                i_key = "i"
+                i_name = sanitize(i_key, self._binder_taken() | {elems_name})
+                payload = Expr(
+                    "getor", h.elem_ty.sort,
+                    children=(
+                        e_app,
+                        Expr("var", Sort.INT, value=i_key),
+                        dead_expr(h.elem_ty),
+                    ),
+                    ty=h.elem_ty,
+                )
+                elems_goal = Expr.forall(
+                    i_key,
+                    Expr.const(0),
+                    Expr("len", Sort.INT, children=(e_app,), ty=Ty.INT),
+                    _subst_var(_bool_prop(g, True), LOOP_ELEM, payload),
+                )
+                h1 = sanitize("h1", self._binder_taken() | {i_name})
+                h2 = sanitize("h2", self._binder_taken() | {i_name, h1})
+                lines.append(
+                    f"{elems_name} : ({src} : {list_ty}) → {cap_tele}"
+                    f"{self.render(elems_goal)}"
+                )
+                lines.append(f"unfolding {e_name}")
+                binders_i = " ".join([*cap_binders, i_name, h1, h2])
+                lines.append(
+                    f"{elems_name} [] {binders_i} = ?{elems_name}_base".rstrip()
+                )
+                lines.append(
+                    f"{elems_name} ({x} ∷ {rest}) {binders_i} = ?{elems_name}_step".rstrip()
+                )
+                lines.append("")
+
+        # `Σ_j len (E_j ys c…) ≡ len ys` — one decl per complementary
+        # family of `ite`-filtered shadows; the guards' truth vectors
+        # over the three order states `(a<b, a≡b, b<a)` sum to one, so
+        # `grind`'s `cond` splits close each step after `of_nat-add`
+        # reassociates the sum.
+        for fam in lensum_families:
+            terms = [
+                self.render(
+                    Expr(
+                        "len", Sort.INT,
+                        children=(
+                            Expr(
+                                "shadowcall", Sort.LIST,
+                                value=(hid, j),
+                                children=(src_var, *cap_vars),
+                                ty=self.ctx.loop_helpers[hid].acc_tys[j],
+                            ),
+                        ),
+                        ty=Ty.INT,
+                    )
+                )
+                for hid, j in fam.members
+            ]
+            sum_s = terms[0]
+            for t in terms[1:]:
+                sum_s = f"({sum_s} + {t})"
+            lines.append(
+                f"{fam.name} : ({src} : {list_ty}) → {cap_tele}"
+                f"({sum_s} ≡ {self.render(Expr('len', Sort.INT, children=(src_var,), ty=Ty.INT))})"
+            )
+            lines.append(
+                f"unfolding {' '.join(self.ctx.shadow_names[m] for m in fam.members)}"
+            )
+            lensum_ih = f"{fam.name} {rest} {' '.join(cap_binders)}".rstrip()
+            if self.ctx.holes:
+                lines.append(
+                    f"{fam.name} [] {' '.join(cap_binders)} = ?{fam.name}_base".rstrip()
+                )
+                lines.append(
+                    f"{fam.name} ({x} ∷ {rest}) {' '.join(cap_binders)} = ?{fam.name}_step".rstrip()
+                )
+            else:
+                self.ctx.use("of_nat-add")
+                step = (
+                    f"first_of (omega ({lin}, elements, lengths, of_nat-add, {lensum_ih}), "
+                    f"grind ({lin}, elements, lengths, of_nat-add, {lensum_ih}))"
+                )
+                lines.append(
+                    f"{fam.name} [] {' '.join(cap_binders)} = omega ({lin})".rstrip()
+                )
+                lines.append(
+                    f"{fam.name} ({x} ∷ {rest}) {' '.join(cap_binders)} = {step}".rstrip()
                 )
             lines.append("")
 
@@ -2587,6 +2732,7 @@ class _Renderer:
 
         loop_lets: list[str] = []
         loop_goal_exprs: list[Expr] = []
+        seen_lensum: set[str] = set()
         for site, site_path in _loop_sites_with_paths(body):
             h = self.ctx.loop_helpers[str(site.value)]  # type: ignore[union-attr]
             if isinstance(h, WhileLoopHelper):
@@ -2703,6 +2849,80 @@ class _Renderer:
             en = _fresh("en", taken)
             app = f"{self.ctx.loop_spec_names[h.id]} {self._app_args(site.children)}"  # type: ignore[union-attr]
             loop_lets.append(f"let {en} : ({self.render(en_type)}) = {app} in")
+            if not isinstance(h, ListLoopHelper):
+                continue
+            # scaffolding facts, let-bound so the final cascade reads
+            # them: `len (E src c…)` relations per list shadow — the
+            # exact `≡ len src` for ≡1-element deltas (via `E_length`,
+            # premise `(λ _a. grind (lengths))`), the `≤ len src` bound
+            # for other ≤1-element deltas (via `E_lenle`) — and the
+            # family's `Σ len E_j ≡ len src` complementarity sum.
+            src_arg, cap_args = site.children[0], site.children[1 : 1 + ncap]
+            for j, sh in enumerate(h.shadows):
+                if sh is None or not h.acc_tys[j].listish:
+                    continue
+                aux = self.ctx.shadow_aux_names[(h.id, j)]  # type: ignore[union-attr]
+                e_app = Expr(
+                    "shadowcall", h.acc_tys[j].sort, value=(h.id, j),
+                    children=(src_arg, *cap_args), ty=h.acc_tys[j],
+                )
+                e_len = Expr("len", Sort.INT, children=(e_app,), ty=Ty.INT)
+                src_len = Expr("len", Sort.INT, children=(src_arg,), ty=Ty.INT)
+                if _len_eq1(sh):
+                    goal = Expr(
+                        "cmp", Sort.PROP, value="==", children=(e_len, src_len)
+                    )
+                    en = _fresh("en", taken)
+                    app = (
+                        f"{aux[1]} {self._app_args((src_arg, *cap_args))} "
+                        "(λ _a. grind (linear, lengths))"
+                    )
+                elif aux[2]:
+                    goal = Expr(
+                        "cmp", Sort.PROP, value="<=", children=(e_len, src_len)
+                    )
+                    en = _fresh("en", taken)
+                    app = f"{aux[2]} {self._app_args((src_arg, *cap_args))}"
+                else:
+                    continue
+                self.ctx.use("linear")  # type: ignore[union-attr]
+                self.ctx.use("lengths")  # type: ignore[union-attr]
+                loop_goal_exprs.append(goal)
+                loop_lets.append(
+                    f"let {en} : ({self.render(goal)}) = {app} in"
+                )
+            fam = self.ctx.lensum_members.get(h.id)  # type: ignore[union-attr]
+            if fam is not None and fam.name not in seen_lensum:
+                seen_lensum.add(fam.name)
+                terms = [
+                    Expr(
+                        "len", Sort.INT,
+                        children=(
+                            Expr(
+                                "shadowcall", Sort.LIST, value=(hid, j),
+                                children=(src_arg, *cap_args),
+                                ty=self.ctx.loop_helpers[hid].acc_tys[j],  # type: ignore[union-attr]
+                            ),
+                        ),
+                        ty=Ty.INT,
+                    )
+                    for hid, j in fam.members
+                ]
+                total = terms[0]
+                for t in terms[1:]:
+                    total = Expr(
+                        "binop", Sort.INT, value="+", children=(total, t)
+                    )
+                goal = Expr(
+                    "cmp", Sort.PROP, value="==",
+                    children=(total, Expr("len", Sort.INT, children=(src_arg,), ty=Ty.INT)),
+                )
+                en = _fresh("en", taken)
+                app = f"{fam.name} {self._app_args((src_arg, *cap_args))}"
+                loop_goal_exprs.append(goal)
+                loop_lets.append(
+                    f"let {en} : ({self.render(goal)}) = {app} in"
+                )
         return instantiated, loop_lets, loop_goal_exprs
 
     def _callee_lets(
@@ -3012,12 +3232,20 @@ def _loop_psi(acc_name: str, delta: Expr) -> Expr:
 def _list_rulesets(e: Expr, out: set[str]) -> None:
     """native.List rulesets a goal may need as tactic entries — `lengths`
     rewrites `length`/`take`/append combinations, `elements` covers
-    `get_or`/`get_elem?` indexing facts."""
+    `get_or`/`get_elem?` indexing facts; `of_nat-add` pushes `of_nat`
+    through the `+`s between `length`s (the `lensum`/`E_length` let
+    goals)."""
     if e.kind in ("append", "len", "take"):
         out.add("lengths")
     if e.kind in ("getelem", "getor", "shadowcall"):
         out.add("elements")
         out.add("lengths")
+    if (
+        e.kind == "binop"
+        and e.value in ("+", "-")
+        and _expr_has_kind(e, "len")
+    ):
+        out.add("of_nat-add")
     for c in e.children:
         _list_rulesets(c, out)
 
@@ -3052,6 +3280,214 @@ def _list_psi(h: ListLoopHelper, j: int) -> Expr:
         ty=Ty.INT,
     )
     return Expr("binop", Sort.INT, value=op, children=(acc, coef), ty=ty)
+
+
+def _expr_key(e: Expr) -> tuple:
+    """A structural, position- and type-insensitive key for `Expr`s —
+    for comparing iterated sources, guards and captures across helpers
+    (different `loc`s of the same variable still compare equal)."""
+    return (
+        e.kind,
+        e.sort,
+        e.value,
+        tuple(_expr_key(c) for c in e.children),
+    )
+
+
+def _lit_len(e: Expr) -> int | None:
+    """Static length of a list literal — `None` for anything else."""
+    if e.kind == "list":
+        return len(e.children)
+    return None
+
+
+def _len_le1(e: Expr) -> bool:
+    """`len e ≤ 1` statically: a list literal of ≤ 1 element, or an
+    `ite` both of whose arms satisfy it — the shape of filtered and
+    singleton appends."""
+    if e.kind == "ite" and len(e.children) == 3:
+        return _len_le1(e.children[1]) and _len_le1(e.children[2])
+    l = _lit_len(e)
+    return l is not None and l <= 1
+
+
+def _len_eq1(e: Expr) -> bool:
+    """`len e ≡ 1` statically — `E`'s per-element contribution is
+    provably one element (`[e]`, `ite g [a] [b]`)."""
+    if e.kind == "ite" and len(e.children) == 3:
+        return _len_eq1(e.children[1]) and _len_eq1(e.children[2])
+    return _lit_len(e) == 1
+
+
+def _filter_guard(sh: Expr) -> Expr | None:
+    """The guard of a `cond`-filtered element append `ite g [x] []` —
+    `None` for other delta shapes."""
+    if sh.kind == "ite" and len(sh.children) == 3:
+        t, el = sh.children[1], sh.children[2]
+        if (
+            t.kind == "list"
+            and len(t.children) == 1
+            and t.children[0].kind == "var"
+            and t.children[0].value == LOOP_ELEM
+            and el.kind == "list"
+            and not el.children
+        ):
+            return sh.children[0]
+    return None
+
+
+def _atom_vec(
+    l: Expr, r: Expr, op: str, pair: tuple[tuple, tuple] | None
+) -> "tuple[tuple[bool, bool, bool] | None, tuple[tuple, tuple]]":
+    """A `cmp` atom as a truth vector over the three order states
+    `(a < b, a ≡ b, b < a)` of the family's canonical pair (`pair` as
+    `_expr_key`s — the first atom seen fixes it)."""
+    kl, kr = _expr_key(l), _expr_key(r)
+    if pair is None:
+        pair = (kl, kr)
+        flipped = False
+    elif (kl, kr) == pair:
+        flipped = False
+    elif (kr, kl) == pair:
+        flipped = True
+    else:
+        return None, pair
+    vec = {
+        "<": (True, False, False),
+        "<=": (True, True, False),
+        ">": (False, False, True),
+        ">=": (False, True, True),
+        "==": (False, True, False),
+        "!=": (True, False, True),
+    }[op]
+    if flipped:
+        vec = (vec[2], vec[1], vec[0])
+    return vec, pair
+
+
+def _guard_vec(
+    e: Expr, pair: tuple[tuple, tuple] | None
+) -> "tuple[tuple[bool, bool, bool] | None, tuple[tuple, tuple] | None]":
+    """A `cond` guard's truth vector over the pair's three order states —
+    `None` when the guard is not a Boolean combination of integer
+    comparisons over the family's single pair."""
+    if e.kind == "not":
+        v, pair = _guard_vec(e.children[0], pair)
+        return (None if v is None else tuple(not x for x in v)), pair
+    if e.kind == "binop" and e.value in ("&&", "||"):
+        lv, pair = _guard_vec(e.children[0], pair)
+        rv, pair = _guard_vec(e.children[1], pair)
+        if lv is None or rv is None:
+            return None, pair
+        op = all if e.value == "&&" else any
+        return tuple(op(x) for x in zip(lv, rv)), pair
+    if (
+        e.kind == "cmp"
+        and e.sort is Sort.BOOL
+        and e.value in ("<", "<=", ">", ">=", "==", "!=")
+        and e.children[0].sort is Sort.INT
+        and e.children[1].sort is Sort.INT
+    ):
+        return _atom_vec(e.children[0], e.children[1], str(e.value), pair)
+    if e.kind == "const" and e.sort is Sort.BOOL:
+        return (bool(e.value),) * 3, pair
+    return None, pair
+
+
+def _shadow_contrib(
+    sh: Expr, pair: tuple[tuple, tuple] | None
+) -> "tuple[tuple[bool, bool, bool] | None, int, int] | None":
+    """A shadow delta's per-element length contribution —
+    `(guard-vector | None for unconditional, len when guard, len when
+    ¬guard)` — or `None` when the delta's length isn't statically ≤ 1
+    or its guard isn't over the family's order pair."""
+    if sh.kind == "ite" and len(sh.children) == 3:
+        lt, le = _lit_len(sh.children[1]), _lit_len(sh.children[2])
+        if lt is None or le is None or lt > 1 or le > 1:
+            return None
+        v, _ = _guard_vec(sh.children[0], pair)
+        if v is None:
+            return None
+        return (v, lt, le)
+    l = _lit_len(sh)
+    if l is None or l > 1:
+        return None
+    return (None, l, l)
+
+
+@dataclasses.dataclass(frozen=True)
+class _LensumFamily:
+    """A complementary set of list-shadow accs whose guards are jointly
+    exhaustive and exclusive — `Σ_j len (E_j xs c…) ≡ len xs`. Members
+    are `(helper id, acc index)` pairs, ordered by emission."""
+
+    name: str
+    members: tuple[tuple[str, int], ...]
+    helper: "ListLoopHelper"  # the first member's helper — sig source
+
+
+def _lensum_family(
+    members: list[tuple["ListLoopHelper", int]],
+) -> tuple[tuple[str, int], ...] | None:
+    """The complementary family these shadows form — `(helper id, j)`
+    members — or `None` when their deltas' guards don't cover the three
+    order states of one comparison pair exactly once each."""
+    if len(members) < 2:
+        return None
+    pair: tuple[tuple, tuple] | None = None
+    terms = []
+    for h, j in members:
+        sh = h.shadows[j]
+        assert sh is not None
+        # find the family's pair from the first ite-guarded delta
+        if pair is None and sh.kind == "ite" and len(sh.children) == 3:
+            c = sh.children[0]
+            for atom in _cmp_atoms(c):
+                pair = (_expr_key(atom[0]), _expr_key(atom[1]))
+                break
+        terms.append((h, j, sh))
+    out = []
+    for h, j, sh in terms:
+        c = _shadow_contrib(sh, pair)
+        if c is None:
+            return None
+        out.append((h, j, c))
+    for s in range(3):
+        total = 0
+        for _, _, (vec, lt, le) in out:
+            total += lt if vec is None or vec[s] else le
+        if total != 1:
+            return None
+    return tuple((h.id, j) for h, j, _ in out)
+
+
+def _cmp_atoms(e: Expr, out: list[tuple[Expr, Expr]] | None = None) -> list[tuple[Expr, Expr]]:
+    """`cmp` atoms of a Bool expression, in order."""
+    if out is None:
+        out = []
+    if e.kind == "cmp":
+        out.append((e.children[0], e.children[1]))
+    for c in e.children:
+        _cmp_atoms(c, out)
+    return out
+
+
+def _subst_var(e: Expr, key: str, repl: Expr) -> Expr:
+    """Replace `var` nodes keyed `key` (`elem`/`cap:*`) by `repl`."""
+    if e.kind == "var" and e.value == key:
+        return repl
+    if not e.children:
+        return e
+    return dataclasses.replace(
+        e, children=tuple(_subst_var(c, key, repl) for c in e.children)
+    )
+
+
+def _decl_frag(name: str) -> str:
+    """A decl-name fragment from a loop-variable label — `", ".join`
+    tuple targets become `a_b`; empty -> `x`."""
+    frag = re.sub(r"[^0-9A-Za-z]+", "_", name).strip("_")
+    return frag or "x"
 
 
 def _tonat_sources(e: Expr, out: list[Expr]) -> None:
@@ -3408,8 +3844,13 @@ def render_project(
         loop_names: dict[str, str] = {}
         loop_spec_names: dict[str, str] = {}
         shadow_names: dict[tuple[str, int], str] = {}
-        # scaffolding decls per shadow: (fold-char name, property name)
-        shadow_aux_names: dict[tuple[str, int], tuple[str, str]] = {}
+        # scaffolding decls per shadow: (fold-char name, property name,
+        # lenle name, elems name) — `""` slots are not emitted
+        shadow_aux_names: dict[tuple[str, int], tuple[str, str, str, str]] = {}
+        # complementary filter-shadow families — member helper id ->
+        # family, emit-site helper id -> families
+        lensum_members: dict[str, _LensumFamily] = {}
+        lensum_emit: dict[str, list[_LensumFamily]] = {}
         # recursion encoding: worker `f_rec`, its spec, and one `f_size_i`
         # decl per group call site (self-call sites for a lone recursive
         # fn; all member calls for a mutual group)
@@ -3434,8 +3875,13 @@ def render_project(
                         f"{antt_names[fn.name]}_{h.label}", used_names
                     )
                 else:
+                    # `for` helpers are named for the loop variable —
+                    # `<fn>_loop_<var>` (`for a, b in …` -> `_a_b`) —
+                    # so a name only moves when its source names do.
+                    var = h.x_name if isinstance(h, ListLoopHelper) else h.i_name
                     loop_names[h.id] = sanitize(
-                        f"{antt_names[fn.name]}_loop_{h.index}", used_names
+                        f"{antt_names[fn.name]}_loop_{_decl_frag(var)}",
+                        used_names,
                     )
                 loop_spec_names[h.id] = sanitize(
                     f"{loop_names[h.id]}_spec", used_names
@@ -3443,20 +3889,74 @@ def render_project(
                 if isinstance(h, ListLoopHelper):
                     for j in range(len(h.accs)):
                         if h.shadows[j] is not None:
+                            # `E` is named for its accumulator —
+                            # `<fn>_<acc>`; a generated comprehension
+                            # acc (`_comp`, `__comp`, …) takes the loop
+                            # variable's name instead.
+                            acc = h.accs[j]
+                            frag = (
+                                _decl_frag(h.x_name)
+                                if re.fullmatch(r"_+comp", acc)
+                                else _decl_frag(acc)
+                            )
                             e_name = sanitize(
-                                f"{loop_names[h.id]}_e{j + 1}", used_names
+                                f"{antt_names[fn.name]}_{frag}", used_names
                             )
                             shadow_names[(h.id, j)] = e_name
+                            sh = h.shadows[j]
                             prop = "_length" if h.acc_tys[j].listish else "_nonneg"
+                            lenle = (
+                                sanitize(f"{e_name}_lenle", used_names)
+                                if h.acc_tys[j].listish
+                                and _len_le1(sh)
+                                and not _len_eq1(sh)
+                                else ""
+                            )
+                            elems = (
+                                sanitize(f"{e_name}_elems", used_names)
+                                if _filter_guard(sh) is not None
+                                else ""
+                            )
                             shadow_aux_names[(h.id, j)] = (
                                 sanitize(f"{e_name}_fold", used_names),
                                 sanitize(f"{e_name}{prop}", used_names),
+                                lenle,
+                                elems,
                             )
                 if isinstance(h, WhileLoopHelper):
                     while_aux_names[h.id] = (
                         sanitize(f"{loop_names[h.id]}_pres", used_names),
                         sanitize(f"{loop_names[h.id]}_dec", used_names),
                     )
+            # `Σ_j len (E_j xs c…) ≡ len xs` — one `<fn>_lensum` decl per
+            # complementary family of `ite`-filtered shadow accs sharing
+            # an iterated source and captures (e.g. `a += [x] if x<p`
+            # plus `b += [x] if not x<p`, or a `<`/`==`/`>` trichotomy
+            # spread over several loops). The decl renders at the last
+            # member helper's block; every member's call site lets it.
+            fam_groups: dict[tuple, list[tuple[ListLoopHelper, int]]] = {}
+            for h in fn.loops:
+                if not isinstance(h, ListLoopHelper):
+                    continue
+                key = (
+                    _expr_key(h.source),
+                    tuple((c, t) for c, t in h.caps),
+                )
+                for j in range(len(h.accs)):
+                    if h.shadows[j] is not None and h.acc_tys[j].listish:
+                        fam_groups.setdefault(key, []).append((h, j))
+            for group in fam_groups.values():
+                members = _lensum_family(group)
+                if members is None:
+                    continue
+                fam = _LensumFamily(
+                    sanitize(f"{antt_names[fn.name]}_lensum", used_names),
+                    members,
+                    group[0][0],
+                )
+                for hid, _ in members:
+                    lensum_members[hid] = fam
+                lensum_emit.setdefault(members[-1][0], []).append(fam)
         # `assert` obligations: one `f_assert_i` decl per site
         assert_names: dict[str, list[str]] = {}
         for fn in fns:
@@ -3500,6 +4000,8 @@ def render_project(
             "loop_helpers": loop_helpers,
             "shadow_names": shadow_names,
             "shadow_aux_names": shadow_aux_names,
+            "lensum_members": lensum_members,
+            "lensum_emit": lensum_emit,
             "while_aux_names": while_aux_names,
             "rec_names": rec_names,
             "assert_names": assert_names,
@@ -3525,6 +4027,8 @@ def render_project(
         loop_helpers = t["loop_helpers"]  # type: ignore[assignment]
         shadow_names = t["shadow_names"]  # type: ignore[assignment]
         shadow_aux_names = t["shadow_aux_names"]  # type: ignore[assignment]
+        lensum_members = t["lensum_members"]  # type: ignore[assignment]
+        lensum_emit = t["lensum_emit"]  # type: ignore[assignment]
         while_aux_names = t["while_aux_names"]  # type: ignore[assignment]
         rec_names = t["rec_names"]  # type: ignore[assignment]
         assert_names = t["assert_names"]  # type: ignore[assignment]
@@ -3547,6 +4051,8 @@ def render_project(
             loop_spec_names=loop_spec_names,
             shadow_names=shadow_names,
             shadow_aux_names=shadow_aux_names,
+            lensum_members=lensum_members,
+            lensum_emit=lensum_emit,
             while_aux_names=while_aux_names,
             antt_ref_mods=ref_mods,
             record_names=g_record_names,
@@ -3624,7 +4130,8 @@ def render_project(
                         }
                         h_used |= set(h_shadows.values())
                         for pair in h_shadow_aux.values():
-                            h_used |= set(pair)
+                            h_used |= {n for n in pair if n}
+                        h_used |= {f.name for f in lensum_emit.get(h.id, ())}
                         elem_base = h.x_name if h.x_name.isidentifier() else "x"
                         h_params = {
                             LOOP_ELEM: sanitize(elem_base, h_used),
@@ -3639,6 +4146,7 @@ def render_project(
                             renderer.render_list_loop_helper(
                                 h, loop_names[h.id], loop_spec_names[h.id],
                                 h_shadows, h_shadow_aux, h_params,
+                                lensum_emit.get(h.id, ()),
                             )
                         )
                         continue

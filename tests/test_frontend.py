@@ -2091,11 +2091,11 @@ def tally(n: int) -> int:
     return s
 """))
     antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
-    assert "tally_loop_1 : ℕ → ℤ → ℤ" in antt
-    assert "tally_loop_1 zero s = s" in antt
-    assert "tally_loop_1 (suc f) s = tally_loop_1 f (s + of_nat 2)" in antt
-    assert "unfolding tally_loop_1" in antt
-    assert "tally_loop_1_spec zero s = omega (linear)" in antt
+    assert "tally_loop_i : ℕ → ℤ → ℤ" in antt
+    assert "tally_loop_i zero s = s" in antt
+    assert "tally_loop_i (suc f) s = tally_loop_i f (s + of_nat 2)" in antt
+    assert "unfolding tally_loop_i" in antt
+    assert "tally_loop_i_spec zero s = omega (linear)" in antt
     assert "let en1 : (" in antt
     assert "one_part" in antt
 
@@ -3330,25 +3330,25 @@ def f(xs: list[int]) -> int:
     return s
 """))
     antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
-    assert "f_loop_1_e1 : List ℤ → ℤ" in antt
+    assert "f_s : List ℤ → ℤ" in antt
     assert (
-        "f_loop_1_e1_fold : (xs : List ℤ) → "
-        "(f_loop_1_e1 xs ≡ foldr (λ x a. (x * x) + a) 𝟘 xs)"
+        "f_s_fold : (xs : List ℤ) → "
+        "(f_s xs ≡ foldr (λ x a. (x * x) + a) 𝟘 xs)"
     ) in antt
-    assert "f_loop_1_e1_fold []  = refl" in antt
+    assert "f_s_fold []  = refl" in antt
     assert (
-        "f_loop_1_e1_fold (x ∷ rest)  = omega (linear, f_loop_1_e1_fold rest)"
+        "f_s_fold (x ∷ rest)  = omega (linear, f_s_fold rest)"
         in antt
     )
     assert (
-        "f_loop_1_e1_nonneg : (xs : List ℤ) → "
-        "(h : ((x : ℤ) → 𝟘 ≤ (x * x))) → (𝟘 ≤ f_loop_1_e1 xs)"
+        "f_s_nonneg : (xs : List ℤ) → "
+        "(h : ((x : ℤ) → 𝟘 ≤ (x * x))) → (𝟘 ≤ f_s xs)"
     ) in antt
     assert (
-        "f_loop_1_e1_nonneg (x ∷ rest)  h = "
-        "omega (linear, h x, f_loop_1_e1_nonneg rest  h)"
+        "f_s_nonneg (x ∷ rest)  h = "
+        "omega (linear, h x, f_s_nonneg rest  h)"
     ) in antt
-    assert "?f_loop_1_e1_nonneg" not in antt
+    assert "?f_s_nonneg" not in antt
 
 
 def test_list_shadow_scaffolding_list_acc(tmp_path):
@@ -3365,10 +3365,10 @@ def f(xs: list[int]) -> list[int]:
     return out
 """))
     antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
-    assert "f_loop_1_e1_fold" in antt
-    assert "grind (append_assoc, f_loop_1_e1_fold rest)" in antt
-    assert "f_loop_1_e1_length" in antt
-    assert "(of_nat (length (f_loop_1_e1 xs)) ≡ of_nat (length (xs)))" in antt
+    assert "f_out_fold" in antt
+    assert "grind (append_assoc, f_out_fold rest)" in antt
+    assert "f_out_length" in antt
+    assert "(of_nat (length (f_out xs)) ≡ of_nat (length (xs)))" in antt
 
 
 def test_list_shadow_scaffolding_holes(tmp_path):
@@ -3387,9 +3387,76 @@ def f(xs: list[int]) -> int:
     antt = backend.render_project(
         fns, antt_home="/tmp/antt", holes=True
     )["src/example.antt"]
-    assert "?f_loop_1_e1_fold_base" in antt
-    assert "?f_loop_1_e1_nonneg_base" in antt
-    assert "?f_loop_1_e1_nonneg_step" in antt
+    assert "?f_s_fold_base" in antt
+    assert "?f_s_nonneg_base" in antt
+    assert "?f_s_nonneg_step" in antt
+
+
+def test_list_shadow_source_derived_names(tmp_path):
+    """Generated decls are named from source identifiers: the helper is
+    `<fn>_loop_<elem-var>`, each shadow `<fn>_<acc>`, and the
+    complementary `if`/`else` append shadows get `E_lenle` bounds and
+    one `<fn>_lensum` complementarity decl; the owner spec's proof
+    receives the facts as injected `en` lets."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs) + 1)
+def f(xs: list[int]) -> list[int]:
+    lo: list[int] = []
+    hi: list[int] = []
+    for y in xs:
+        if y <= 0:
+            lo.append(y)
+        else:
+            hi.append(y)
+    return lo + [0] + hi
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_loop_y : List ℤ → List ℤ → List ℤ → (List ℤ × List ℤ)" in antt
+    assert "f_lo : List ℤ → List ℤ" in antt
+    assert "f_hi : List ℤ → List ℤ" in antt
+    assert (
+        "f_lo_lenle : (xs : List ℤ) → "
+        "(of_nat (length (f_lo xs)) ≤ of_nat (length (xs)))"
+    ) in antt
+    assert "f_hi_lenle" in antt
+    assert (
+        "f_lensum : (xs : List ℤ) → "
+        "((of_nat (length (f_hi xs)) + of_nat (length (f_lo xs))) "
+        "≡ of_nat (length (xs)))"
+    ) in antt
+    # spec proof gets the facts as lets after the helper's `en` let
+    assert "let en2 : ((of_nat (length (f_hi xs)) ≤ of_nat (length (xs)))) = f_hi_lenle xs" in antt
+    assert "let en3 : ((of_nat (length (f_lo xs)) ≤ of_nat (length (xs)))) = f_lo_lenle xs" in antt
+    assert "= f_lensum xs in" in antt
+
+
+def test_list_shadow_elems_holes(tmp_path):
+    """Under `--holes`, filtered list shadows get `E_elems` — the
+    pointwise guard fact `∀ i < len E. guard(E[i])` — as `?`-fill
+    clause proofs (the cascade can't do ∀-headed spine induction, so
+    no proved form is emitted)."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    lo: list[int] = []
+    for y in xs:
+        if y <= 0:
+            lo.append(y)
+    return lo
+"""))
+    antt = backend.render_project(
+        fns, antt_home="/tmp/antt", holes=True
+    )["src/example.antt"]
+    assert "f_lo_elems : (xs : List ℤ)" in antt
+    assert "(lget_or (f_lo xs) (up (i)) (𝟘) ≤ 𝟘)" in antt
+    assert "?f_lo_elems_base" in antt
+    assert "?f_lo_elems_step" in antt
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_lo_elems" not in antt
 
 
 def test_list_lemma_clause_proof(tmp_path):

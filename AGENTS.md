@@ -353,13 +353,25 @@ user decision.
   `tt` goals stay import-free). Recomputed vars use
   `cond (len xs ≡ 0) v_pre e[elem ↦ get_or …, acc ↦ penult]`.
   Each shadow also gets induction scaffolding
-  (`shadow_aux_names`): a proved `E_j_fold` foldr characterization and
+  (`shadow_aux_names`, a 4-tuple `(fold, prop, lenle, elems)` with `""`
+  for absent decls): a proved `E_j_fold` foldr characterization and
   a proved conditional `E_j_nonneg` (`(∀x. 𝟘 ≤ d) → 𝟘 ≤ E ys c…`,
   int accs) / `E_j_length` (`(∀x. len d ≡ 𝟙) → len (E ys c…) ≡ len
-  ys`, list accs) — clause-style `?`s under `--holes`. The function
-  spec must still *apply* them (`tactics=` entries like
-  `omega (linear, <L>_e1_nonneg xs <premise>)` — typically a
-  `@pa.lemma` proof — or `ap length en1, <L>_e1_length xs (λ x.
+  ys`, list accs) — clause-style `?`s under `--holes` — plus
+  `<E>_lenle` (`len (E ys c…) ≤ len ys`, proved, list accs whose
+  delta appends ≤ 1 element) and, `--holes`-only, `<E>_elems`
+  (`∀`-pointwise `?`-fill target). Complementary list shadows (guards
+  partition every element: a `p`/`not p` pair or exhaustive three-way)
+  share one proved `<fn>_lensum` decl `Σ len E_j ys ≡ len ys`, and
+  `_collect_sites` injects `enK` lets applying `E_length`/`E_lenle`/
+  `lensum` at each `loopcall` site. Names are source-derived and
+  stable: `L` → `<fn>_loop_<elem-var>` (`tally_loop_i`), `E` →
+  `<fn>_<acc>` (`sumsq_s`, or the element var for comprehension
+  accs), collisions `_1`/`_2` (see docs/subset.md §2 "Generated-name
+  stability"). For facts the lets don't cover the function
+  spec must still *apply* the aux decls (`tactics=` entries like
+  `omega (linear, <fn>_<acc>_nonneg xs <premise>)` — typically a
+  `@pa.lemma` proof — or `ap length en1, <fn>_<acc>_length xs (λ x.
   refl)` for `len result ≡ len xs`); the cascade never references the
   shadow aux decls on its own.
 - `@pa.lemma` with a `list` param emits `name_proof` clause-style

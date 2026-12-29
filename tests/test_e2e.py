@@ -1528,12 +1528,46 @@ def test_list_shadow_scaffold_emitted_and_proved(tmp_path):
     out = tmp_path / "out"
     emit_project(collect_functions([src]), out, resolve_antt_home())
     text = (out / "src" / "prog.antt").read_text()
-    assert "sumsq_loop_1_e1_fold" in text
-    assert "sumsq_loop_1_e1_nonneg" in text
+    assert "sumsq_s_fold" in text
+    assert "sumsq_s_nonneg" in text
     r = verify_project(out, antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     # scaffolding admitted; only `sumsq_spec` rejected
     assert "6 declaration(s) admitted, 1 rejected" in r.stdout + r.stderr
     assert r.returncode == 1
+
+
+_PARTITION = """
+import pyantt as pa
+
+@pa.contract(ensures=pa.len(pa.var.result) == pa.len(pa.var.xs) + 1)
+def f(xs: list[int]) -> list[int]:
+    lo: list[int] = []
+    hi: list[int] = []
+    for y in xs:
+        if y <= 0:
+            lo.append(y)
+        else:
+            hi.append(y)
+    return lo + [0] + hi
+"""
+
+
+def test_list_shadow_partition_lensum_verifies(tmp_path):
+    """Two complementary guarded append shadows emit `E_lenle` +
+    `<fn>_lensum` and the owner spec's injected `en` lets discharge
+    `len result ≡ len xs + 1` — complementarity closed by the cascade."""
+    from pyantt.verify import collect_functions, emit_project, verify_project
+
+    src = _src(tmp_path, _PARTITION)
+    out = tmp_path / "out"
+    emit_project(collect_functions([src]), out, resolve_antt_home())
+    text = (out / "src" / "prog.antt").read_text()
+    assert "f_lo_lenle" in text
+    assert "f_hi_lenle" in text
+    assert "f_lensum" in text
+    assert "= f_lensum xs in" in text
+    r = verify_project(out, antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 def test_list_shadow_nonneg_manual_fill(tmp_path):
@@ -1546,27 +1580,27 @@ def test_list_shadow_nonneg_manual_fill(tmp_path):
     emit_project(collect_functions([src]), out, resolve_antt_home(), holes=True)
     antt_file = out / "src" / "prog.antt"
     text = antt_file.read_text()
-    assert "?sumsq_loop_1_e1_nonneg_base" in text
+    assert "?sumsq_s_nonneg_base" in text
     text = text.replace(
-        "?sumsq_loop_1_e1_nonneg_base", "omega (linear)"
+        "?sumsq_s_nonneg_base", "omega (linear)"
     ).replace(
-        "?sumsq_loop_1_e1_nonneg_step",
-        "omega (linear, h x, sumsq_loop_1_e1_nonneg rest  h)",
+        "?sumsq_s_nonneg_step",
+        "omega (linear, h x, sumsq_s_nonneg rest  h)",
     ).replace(
-        "?sumsq_loop_1_e1_fold_base", "refl"
+        "?sumsq_s_fold_base", "refl"
     ).replace(
-        "?sumsq_loop_1_e1_fold_step",
-        "omega (linear, sumsq_loop_1_e1_fold rest)",
+        "?sumsq_s_fold_step",
+        "omega (linear, sumsq_s_fold rest)",
     ).replace(
-        "?sumsq_loop_1_spec_base", "omega (linear)"
+        "?sumsq_loop_x_spec_base", "omega (linear)"
     ).replace(
-        "?sumsq_loop_1_spec_step",
-        "omega (linear, sumsq_loop_1_spec rest (s + (x * x)))",
+        "?sumsq_loop_x_spec_step",
+        "omega (linear, sumsq_loop_x_spec rest (s + (x * x)))",
     ).replace(
         "?sumsq_spec",
-        "let en1 : ((sumsq_loop_1 xs 𝟘 ≡ (𝟘 + sumsq_loop_1_e1 xs))) = "
-        "sumsq_loop_1_spec xs 𝟘 in "
-        "omega (linear, sumsq_loop_1_e1_nonneg xs sq_pos)",
+        "let en1 : ((sumsq_loop_x xs 𝟘 ≡ (𝟘 + sumsq_s xs))) = "
+        "sumsq_loop_x_spec xs 𝟘 in "
+        "omega (linear, sumsq_s_nonneg xs sq_pos)",
     )
     antt_file.write_text(text.replace(
         "pub sumsq : List ℤ → ℤ",
@@ -1594,7 +1628,7 @@ def sq_nonneg(x: int):
 @pa.contract(
     ensures=pa.var.result >= 0,
     tactics=pa.tactics(
-        "omega (linear, sumsq_loop_1_e1_nonneg xs sq_nonneg_proof)"
+        "omega (linear, sumsq_s_nonneg xs sq_nonneg_proof)"
     ),
 )
 def sumsq(xs: list[int]) -> int:
@@ -1620,9 +1654,9 @@ v = pa.var
     ensures=pa.len(pa.var.result) == pa.len(pa.var.xs),
     tactics=pa.tactics(
         "omega (linear, lengths, ap length en1, "
-        "map_sq_loop_1_e1_length xs (λ x. refl)), "
+        "map_sq_out_length xs (λ x. refl)), "
         "grind (linear, elements, lengths, "
-        "map_sq_loop_1_e1_length xs (λ x. refl))"
+        "map_sq_out_length xs (λ x. refl))"
     ),
 )
 def map_sq(xs: list[int]) -> list[int]:

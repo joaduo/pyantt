@@ -408,18 +408,46 @@ statement shapes are recognized:
   `ite p [e] []` — filtered accumulation. Guards that assign anything
   else stay rejected.
 - **Shadow induction scaffolding** — every shadow `E` is emitted
-  with two extra decls, both proved by the same spine recursion as the
+  with extra decls proved by the same spine recursion as the
   loop spec (and `?`-holed under `emit --holes` for the manual
   channel): `E_fold`, the `foldr` characterization
   `E ys c… ≡ foldr (λ x a. d ⊕ a) e₀ ys`, and a conditional property
   lemma — `E_nonneg` for `int` accs
   (`(∀x. 𝟘 ≤ d(x)) → 𝟘 ≤ E ys c…`) resp. `E_length` for list accs
-  (`(∀x. len d(x) ≡ 𝟙) → len (E ys c…) ≡ len ys`). Facts the cascade
-  cannot reach — `𝟘 ≤ E xs`, `len (E xs) ≡ len xs`, `∀i<len(E xs). …`
-  — are thereby a `tactics=` application away: name the premise
+  (`(∀x. len d(x) ≡ 𝟙) → len (E ys c…) ≡ len ys`). List-acc shadows
+  additionally get `E_lenle`, the proved unconditional bound
+  `len (E ys c…) ≤ len ys` when the delta appends at most one
+  element (`ite`-guarded singletons qualify); and, only under
+  `emit --holes`, `E_elems` — the `∀`-pointwise goal
+  `∀ i < len (E ys c…). i's element satisfies its filter guard` —
+  emitted as a `?` clause proof because the cascade cannot prove a
+  `∀`-headed spine induction (nothing instantiates its `∀`-typed IH).
+  When a loop's list shadows are *complementary* — their `ite` guards
+  partition every element (a `p`/`not p` pair, or an exhaustive
+  three-way split) — the family gets one proved `<fn>_lensum` decl:
+  `Σ len E_j ys ≡ len ys`. The owner function's spec proof also
+  receives these as `let`-bound facts automatically: at every
+  `loopcall` site, `E_length`/`E_lenle`/`lensum` applications are
+  injected as `enK` lets after the helper's `en` let, so `len`-shaped
+  ensures close without `tactics=`. Facts the cascade still
+  cannot reach — `𝟘 ≤ E xs`, `∀i<len(E xs). …`, "a filter of a
+  sorted list is sorted" — are thereby a `tactics=` application
+  away: name the premise
   (typically a `@pa.lemma`) and list `E_nonneg xs <premise>` /
   `ap length en1, E_length xs (λ x. refl)` in the spec's tactic list.
   See `examples/list_element_facts.py`.
+- **Generated-name stability** — the loop helper `L`, each shadow
+  `E`, and the aux decls are named from *source* identifiers, so a
+  `tactics=` string, a `pa.antt` external file, or a `--holes` fill
+  can name them across emits: `L` is `<fn>_loop_<elem-var>`
+  (`tally_loop_i`), each `E` is `<fn>_<acc>` (`sumsq_s`; an
+  anonymous comprehension accumulator takes the element variable
+  name), and the auxiliaries are `<E>_fold`, `<E>_nonneg`,
+  `<E>_length`, `<E>_lenle`, `<E>_elems`, `<fn>_lensum`.
+  Collisions append `_1`, `_2`, … in emission order (three
+  comprehensions over the same variable `y` give
+  `partition_sort_y`, `partition_sort_y_1`, `partition_sort_y_2`,
+  and their helpers `partition_sort_loop_y`, `…_y_1`, `…_y_2`).
 - **Recomputed variables** — `x = E` where `E` mentions only caps and
   accumulators, resolved like the `range` case: the value after the
   last iteration, guarded so an empty list keeps the pre-loop value.
