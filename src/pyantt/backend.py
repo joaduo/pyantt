@@ -857,7 +857,10 @@ class _Renderer:
 
                     def _lemma_cascade() -> str:
                         lst = f"({', '.join(self._arith_args(trees, []))})"
-                        return f"first_of (omega {lst}, grind {lst})"
+                        return (
+                            f"first_of (omega {lst}, "
+                            f"grind {lst}{_grind_budget(trees)})"
+                        )
 
                     proof = self._solver_spec_proof(
                         [decl.body], [], _lemma_cascade
@@ -892,7 +895,10 @@ class _Renderer:
                         if extra:
                             args = [*args, extra]
                         lst = f"({', '.join(args)})"
-                        return f"first_of (omega {lst}, grind {lst})"
+                        return (
+                            f"first_of (omega {lst}, "
+                            f"grind {lst}{_grind_budget(trees)})"
+                        )
 
                     base = self._solver_spec_proof(
                         [decl.body], [], lambda: _lemma_cascade()
@@ -1351,7 +1357,10 @@ class _Renderer:
                 )
             else:
                 if is_list:
-                    fold_step = f"grind (append_assoc{', ' + ', '.join(entries) if entries else ''}, {fold_ih})"
+                    fold_step = (
+                        f"grind (append_assoc{', ' + ', '.join(entries) if entries else ''}, "
+                        f"{fold_ih}){_grind_budget([sh])}"
+                    )
                 else:
                     fold_step = f"omega ({lin}, {fold_ih})"
                 lines.append(f"{fold_name} [] {' '.join(cap_binders)} = refl".rstrip())
@@ -1428,7 +1437,8 @@ class _Renderer:
                 else:
                     step = (
                         f"first_of (omega ({lin}, elements, lengths, {lenle_ih}), "
-                        f"grind ({lin}, elements, lengths, {lenle_ih}))"
+                        f"grind ({lin}, elements, lengths, {lenle_ih})"
+                        f"{_grind_budget([sh])})"
                     )
                     lines.append(
                         f"{lenle_name} [] {' '.join(cap_binders)} = omega ({lin})".rstrip()
@@ -1573,9 +1583,15 @@ class _Renderer:
                 )
             else:
                 self.ctx.use("of_nat-add")
+                deltas = [
+                    s
+                    for hid, j in fam.members
+                    if (s := self.ctx.loop_helpers[hid].shadows[j]) is not None
+                ]
                 step = (
                     f"first_of (omega ({lin}, elements, lengths, of_nat-add, {lensum_ih}), "
-                    f"grind ({lin}, elements, lengths, of_nat-add, {lensum_ih}))"
+                    f"grind ({lin}, elements, lengths, of_nat-add, {lensum_ih})"
+                    f"{_grind_budget(deltas)})"
                 )
                 lines.append(
                     f"{fam.name} [] {' '.join(cap_binders)} = omega ({lin})".rstrip()
@@ -1639,10 +1655,11 @@ class _Renderer:
                     )
                 elif h.acc_tys[j].listish:
                     base_ps.append(f"sym (append-nil {acc_binders[j]})")
+                    deltas = [s for s in (h.shadows[j],) if s is not None]
                     step_ps.append(
                         f"grind (append_assoc"
                         + (", " + ", ".join(entries) if entries else "")
-                        + f", {ih})"
+                        + f", {ih}){_grind_budget(deltas)}"
                     )
                 else:
                     base_ps.append(f"omega ({lin})")
@@ -1792,9 +1809,13 @@ class _Renderer:
             lines.append(f"{pres_name} {binders} {h1} {h2} = ?{pres_name}".rstrip())
         else:
             def _pres_cascade() -> str:
-                sets = self._arith_args([h.invariant, c_prop, i_step], [])
+                trees = [h.invariant, c_prop, i_step]
+                sets = self._arith_args(trees, [])
                 lst = f"({', '.join(sets)})"
-                return f"first_of (omega {lst}, grind {lst})"
+                return (
+                    f"first_of (omega {lst}, "
+                    f"grind {lst}{_grind_budget(trees)})"
+                )
 
             proof = self._solver_spec_proof(
                 [i_step],
@@ -1827,11 +1848,13 @@ class _Renderer:
             lines.append(f"{dec_name} {binders} {h1} {h2} = ?{dec_name}".rstrip())
         else:
             def _dec_cascade() -> str:
-                sets = self._arith_args(
-                    [h.invariant, c_prop, h.measure, m_step, dec_goal], []
-                )
+                trees = [h.invariant, c_prop, h.measure, m_step, dec_goal]
+                sets = self._arith_args(trees, [])
                 lst = f"({', '.join(sets)})"
-                return f"first_of (omega {lst}, grind {lst})"
+                return (
+                    f"first_of (omega {lst}, "
+                    f"grind {lst}{_grind_budget(trees)})"
+                )
 
             proof = self._solver_spec_proof(
                 [dec_goal],
@@ -1870,18 +1893,21 @@ class _Renderer:
                 f"?{spec_name}_step".rstrip()
             )
         else:
+            spec_trees = [h.invariant, c_prop, not_c_prop, h.measure, m_step, post]
             sets = self._arith_args(
-                [h.invariant, c_prop, not_c_prop, h.measure, m_step, post],
-                [h.measure, m_step],
+                spec_trees, [h.measure, m_step],
             ) + [dec_app, pres_app]
+            budget = _grind_budget(spec_trees)
             lines.append(
                 f"{spec_name} zero {binders} = "
-                f"first_of (omega ({', '.join(sets)}), grind ({', '.join(sets)}))".rstrip()
+                f"first_of (omega ({', '.join(sets)}), "
+                f"grind ({', '.join(sets)}){budget})".rstrip()
             )
             step_sets = [*sets, ih]
             lines.append(
                 f"{spec_name} (suc {fuel_name}) {binders} = "
-                f"first_of (omega ({', '.join(step_sets)}), grind ({', '.join(step_sets)}))".rstrip()
+                f"first_of (omega ({', '.join(step_sets)}), "
+                f"grind ({', '.join(step_sets)}){budget})".rstrip()
             )
         lines.append("")
         return "\n".join(lines)
@@ -2077,7 +2103,8 @@ class _Renderer:
             lst = f"({', '.join(sets)})"
             lines.append(
                 f"{spec_name} {' '.join(clause_args)} = "
-                f"first_of (omega {lst}, grind {lst})".rstrip()
+                f"first_of (omega {lst}, "
+                f"grind {lst}{_grind_budget(trees)})".rstrip()
             )
         lines.append("")
         return lines
@@ -2307,11 +2334,13 @@ class _Renderer:
             lines.append(f"{size_name} {' '.join(clause_args)} = ?{size_name}".rstrip())
         else:
             def _size_cascade() -> str:
-                sets = self._arith_args(
-                    [m_inst, m, *props, *fn.requires], [], [m_inst, m]
-                )
+                trees = [m_inst, m, *props, *fn.requires]
+                sets = self._arith_args(trees, [], [m_inst, m])
                 lst = f"({', '.join(sets)})"
-                return f"first_of (omega {lst}, grind {lst})"
+                return (
+                    f"first_of (omega {lst}, "
+                    f"grind {lst}{_grind_budget(trees)})"
+                )
 
             proof = self._solver_spec_proof(
                 [goal],
@@ -2403,7 +2432,10 @@ class _Renderer:
                     self._arith_args(trees, [], [goal, *props]) + entries
                 )
                 lst = f"({', '.join(sets)})"
-                return f"first_of (omega {lst}, grind {lst})"
+                return (
+                    f"first_of (omega {lst}, "
+                    f"grind {lst}{_grind_budget(trees)})"
+                )
 
             if instantiated or loop_lets:
                 # let-bound `en` facts are out of reach for `reify`.
@@ -2477,7 +2509,7 @@ class _Renderer:
         if self.ctx.holes:
             return f"?{hole}"
         lst = f"({', '.join(sets)})"
-        final = f"first_of (omega {lst}, grind {lst})"
+        final = f"first_of (omega {lst}, grind {lst}{_grind_budget(trees)})"
         return " ".join([*loop_lets, final])
 
     def _arith_args(
@@ -2766,7 +2798,10 @@ class _Renderer:
                     self.ctx.use("one_part")  # type: ignore[union-attr]
                     sets.append(f"one_part ({self.render(q)})")
                 lst = f"({', '.join(sets)})"
-                return f"first_of (omega {lst}, grind {lst})"
+                return (
+                    f"first_of (omega {lst}, "
+                    f"grind {lst}{_grind_budget(trees)})"
+                )
 
             if instantiated or loop_lets:
                 # the proof is a let-script: `en`/`rq` facts and the
@@ -2880,10 +2915,10 @@ class _Renderer:
                 path_props = [_bool_prop(c, pol) for c, pol in site_path]
                 self.ctx.use("up")  # type: ignore[union-attr]
                 self.ctx.use("◌≤ₙ◌")  # type: ignore[union-attr]
-                sets = self._arith_args(
-                    [i0, m0, post, *path_props], [m0]
-                )
+                site_trees = [i0, m0, post, *path_props]
+                sets = self._arith_args(site_trees, [m0])
                 rlst = f"({', '.join(sets)})"
+                budget = _grind_budget(site_trees)
                 rq = _fresh("rq", taken)
                 rq_ty = " → ".join(
                     [*(f"({self.render(p)})" for p in path_props),
@@ -2891,13 +2926,13 @@ class _Renderer:
                 )
                 loop_lets.append(
                     f"let {rq} : {rq_ty} = "
-                    f"first_of (omega {rlst}, grind {rlst}) in"
+                    f"first_of (omega {rlst}, grind {rlst}{budget}) in"
                 )
                 rqm = _fresh("rq", taken)
                 m0s = self.render(m0)
                 loop_lets.append(
                     f"let {rqm} : (up ({m0s}) ≤ₙ up ({m0s})) = "
-                    f"first_of (omega {rlst}, grind {rlst}) in"
+                    f"first_of (omega {rlst}, grind {rlst}{budget}) in"
                 )
                 en = _fresh("en", taken)
                 post_s = self.render(post)
@@ -2917,7 +2952,7 @@ class _Renderer:
                     elst = f"({', '.join([*sets, app, rqm, rq])})"
                     loop_lets.append(
                         f"let {en} : {en_ty} = "
-                        f"first_of (omega {elst}, grind {elst}) in"
+                        f"first_of (omega {elst}, grind {elst}{budget}) in"
                     )
                 loop_goal_exprs += [i0, post]
                 continue
@@ -2981,7 +3016,7 @@ class _Renderer:
                     en = _fresh("en", taken)
                     app = (
                         f"{aux[1]} {self._app_args((src_arg, *cap_args))} "
-                        "(λ _a. grind (linear, lengths))"
+                        f"(λ _a. grind (linear, lengths){_grind_budget([sh])})"
                     )
                 elif aux[2]:
                     goal = Expr(
@@ -3055,7 +3090,8 @@ class _Renderer:
                 rlst = f"({inner})"
                 lets.append(
                     f"let {rq} : ({self.render(r)}) = "
-                    f"first_of (omega {rlst}, grind {rlst}) in"
+                    f"first_of (omega {rlst}, "
+                    f"grind {rlst}{_grind_budget([r])}) in"
                 )
                 rq_names.append(rq)
             if ens:
@@ -3194,6 +3230,32 @@ def _mod_atoms(e: Expr, out: list[Expr]) -> None:
 
 def _expr_has_kind(e: Expr, kind: str) -> bool:
     return e.kind == kind or any(_expr_has_kind(c, kind) for c in e.children)
+
+
+def _ite_count(e: Expr) -> int:
+    """`ite`/`cond` nodes in a tree — the driver of `grind`'s
+    case-splitting cost."""
+    return (1 if e.kind == "ite" else 0) + sum(
+        _ite_count(c) for c in e.children
+    )
+
+
+# `grind (…) steps n` — a call-arg after the ruleset list, which antt
+# caps at 12.8M. The 4M default suffices until the goal carries several
+# nested `cond`s (each split multiplies the remaining work — a two-list
+# `match` nest overflows it), so the budget scales with the goal trees'
+# `ite` count.
+_GRIND_STEPS_PER_ITE = 3_000_000
+_GRIND_STEPS_CAP = 12_800_000
+
+
+def _grind_budget(trees: list[Expr]) -> str:
+    """` steps N` suffix for a `grind (…)` call, or "" when the `ite`
+    count stays inside grind's 4M default."""
+    steps = sum(_ite_count(t) for t in trees) * _GRIND_STEPS_PER_ITE
+    if steps <= 4_000_000:
+        return ""
+    return f" steps {min(steps, _GRIND_STEPS_CAP)}"
 
 
 def _const_int_term(e: Expr) -> bool:

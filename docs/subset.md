@@ -52,6 +52,11 @@ lowers contract-annotated functions to a small verification IR, renders
 - `match` on a `list[T]` subject with `[]` / `[x, …]` /
   `[x, …, *rest]` / `_`/`name` sequence patterns — the structural
   list-destructuring surface (see its own section below).
+- **List slicing** `xs[a:b]` / `xs[:b]` / `xs[a:]` / `xs[:]` on
+  `list[T]`/`str`/`bytes` — the `take`/`drop` split primitives (see the
+  slicing section below). Steps (`xs[a:b:s]`) and negative *literal*
+  bounds (`xs[-1:]`) are rejected; plain indexing `xs[i]` stays a
+  contract-only proposition.
 - `pass`, docstrings.
 - `xs.append(e)` as a statement — sugar for `xs = xs + [e]` (the only
   method-call surface; `extend`/item-assignment/`pop` don't exist).
@@ -186,8 +191,9 @@ lowers contract-annotated functions to a small verification IR, renders
   `s == t`/`s != t` in *contracts* is `≡`; in bodies it's rejected
   like all list equality (no `Bool` decider). Everything else is out
   of scope: `str`/`bytes` methods (`upper`, `split`, …),
-  indexing in bodies, slices, `chr`/`ord`, f-strings, `in` tests, and
-  `str`/`bytes` concat with `list[int]`.
+  indexing in bodies, `chr`/`ord`, f-strings, `in` tests, and
+  `str`/`bytes` concat with `list[int]`. Slicing works — `s[:k]`,
+  `s[k:]` give code-point `take`/`drop`, still `str`-typed.
 
 ### Floats: semantic deltas
 
@@ -255,7 +261,10 @@ v = pa.var  # optional alias, module level, before the def
   `int` index expression) is `get_elem? xs (up i)` — an `Option`, so
   `v.xs[0] == 5` compares `Option`-wise: the plain side is implicitly
   `some`-wrapped, matching `pa.some(5)`. List literals in contracts
-  (`v.result == [1, 2]`) work element-type-checked. Ordering ops on
+  (`v.result == [1, 2]`) work element-type-checked. Slicing works too:
+  `v.xs[:b]`/`v.xs[a:]`/`v.xs[a:b]` lower to `take`/`drop` like the
+  body form, `v.xs[:b] == v.ys[:b]` states prefix equality. Ordering
+  ops on
   lists stay rejected; bounded element quantification is `all(...)`
   with a generator expression (next bullet).
 - **Bounded quantification — `all(<prop> for <i> in <domain>)`**: a
@@ -506,6 +515,8 @@ Semantic deltas vs Python:
   `xs[i]` in a *body* is rejected — "indexing a list is a proposition"
   (out-of-bounds indexing has no answer); use `for x in xs` instead.
   `xs[i]` in *contracts* is `get_elem?`, an `Option` (see above).
+  Slicing `xs[a:b]` is the exception — every bound has a total answer,
+  so it works in bodies and contracts alike (see the next section).
 - `len(xs)` is allowed on `list` arguments (and tuples); `+` on lists
   is concatenation, on `int`s addition — the sort is fixed by operand
   types, never mixed.
@@ -578,6 +589,39 @@ def insert(x: int, xs: list[int]) -> list[int]:
         case _:
             return [x]
 ```
+
+Nesting `match` on a *second* list gives **two-list traversal** — the
+merge pattern: `match a: case [x, *as_]: match b: case [y, *bs]: …`
+recurs on `as_`/`bs` (i.e. `drop` tails) under
+`decreases=pa.len(v.a) + pa.len(v.b)`. `merge`'s length spec
+`len result ≡ len a + len b` verifies; the three nested `cond`s its
+step clause carries make the generated spec proof scale `grind`'s
+`steps` budget past the 4M default. See `examples/merge_sort.py`.
+
+### Slicing — `take`/`drop` splits
+
+`xs[a:b]`, `xs[:b]`, `xs[a:]`, `xs[:]` work on `list[T]`/`str`/`bytes`
+in bodies *and* in contract clauses (`v.xs[:b] == v.ys[:b]`). They are
+the halving-split primitive: `xs[:k]` lowers to `take (up k) xs`,
+`xs[a:]` to `drop (up a) xs`, `xs[a:b]` to
+`take (up (b - a)) (drop (up a) xs)` — the same `take`/`drop` IR the
+`match` machinery already emits, so `length-take`/`length-drop`/
+`take-append-drop` (`lengths`/`elements` rulesets) give the spec
+facts: `len (xs[:k] + xs[k:]) ≡ len xs` verifies, and a
+`decreases=pa.len(v.xs)` recursion on `xs[:len(xs)//2]` discharges its
+`…_size` goals under a `len xs ≥ 2` guard (`examples/merge_sort.py`).
+
+Deltas and rejections:
+
+- Bounds clamp at 0 via `up` (ℕ-sorted `take`/`drop` arguments): a
+  possibly-negative *non-literal* bound is the §3.3 `up`-clamp delta
+  and warns (`slice-clamp`) unless provably `≥ 0` — `len(xs) // 2`,
+  a `requires`d `k >= 0`, or a `pa.range` binder all suppress it.
+- Negative *literal* bounds are rejected at parse — Python's
+  negative-index wrap (`xs[-1]` = last element) has no counterpart;
+  write `xs[len(xs) - k:]`.
+- Steps (`xs[a:b:s]`) are rejected.
+- `xs[:]` is a no-op returning `xs` itself.
 
 ### `while cond:` — user invariants + a termination measure
 
@@ -745,7 +789,8 @@ only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
 ints and in contract expressions (use `or`/`and`/`not` there), shifts, float `**`/`//`/`%`, `Fraction` `//`/`%` (rational
 floor/mod have no surface), `Fraction`/`float` mixing, non-literal
 `**` exponents on `Fraction`, `chr`/`ord`/`str(...)`/`bytes(...)`,
-slices, `math.*`, bare `x = None` (no
+slice steps (`xs[a:b:s]`) and
+negative-literal slice bounds, `math.*`, bare `x = None` (no
 inferable `Option` type), and body-level `==`/`!=` between two
 list values — no Bool decider exists for lists (element-wise
 equality is a proposition), so value equality on lists stays a
@@ -882,8 +927,12 @@ Concrete failures this produces:
 - **`Bool` equalities.** `(b₁ ≡ b₂)` goals reduce to `beq`/`eqb` lemmas;
   `grind` finds the simple ones (e.g. `is_positive x ≡ true` from
   `x > 0`) but not compositions.
-- **Deep `cond` nesting.** Each `if` doubles the cases `grind` must
-  split; beyond a handful of branches the step budget runs out.
+- **Deep `cond` nesting.** Each `if`/`match` doubles the cases `grind`
+  must split; beyond a handful of branches the step budget runs out.
+  The generated proofs scale `grind`'s `steps` call-arg with the goal's
+  `ite` count past the 4M default (up to antt's 12.8M cap), which is
+  what carries the 3-`cond` clauses of a nested-`match` `merge` — truly
+  deep nests still hit the cap.
 
 ### 3.3 Semantic mismatches — proved, but not quite Python
 
@@ -892,7 +941,8 @@ Concrete failures this produces:
 verified semantics diverge from Python's *and whose divergent corner is
 exercised* — a `//` with a possibly non-positive divisor, a total `x/0`,
 a `raise` lowered to `none`, a `bytes`/`str`/bounded-int annotation, a
-possibly-negative contract index. Warnings never fail the check (the
+possibly-negative contract index or slice bound. Warnings never fail
+the check (the
 exit code is unchanged); `--warnings-as-errors` turns them into exit 1.
 The suppression rule is uniform: a warning disappears when the dangerous
 operand is *provably* safe — a literal, a `bint` lower bound ≥ 1, or a
@@ -935,6 +985,14 @@ warn either.
   `xs[0]` via `up` (literal negatives are rejected at parse). Python's
   `xs[-1]` = last element does **not** translate — there is no
   negative-indexing surface.
+- Slices `xs[a:b]`/`xs[:b]`/`xs[a:]` clamp their bounds at 0 via `up`
+  the same way: a bound that can go negative gets `xs[k:] ≡ drop 0 xs
+  ≡ xs` (resp. `xs[:k] ≡ []`) where Python wraps around from the end
+  (`xs[-2:]` is the last two elements). Guarded bounds —
+  `requires=…k >= 0`, `len(xs) // 2`, `pa.range` binders — are
+  faithful; negative *literal* bounds are rejected at parse, so the
+  clamp only silently differs on provably-unreachable paths or
+  genuinely negative inputs the contract didn't rule out.
 - `Fraction`'s `/` is `native.Rat`'s **total** division: `x / 0`
   computes a junk `𝟘` (`inv-zero : inv 𝟘 ≡ 𝟘`) where Python raises
   `ZeroDivisionError` — put `pa.var.d != 0` in `requires` when it

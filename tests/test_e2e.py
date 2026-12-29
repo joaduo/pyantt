@@ -2911,3 +2911,129 @@ def test_cli_warnings_as_errors(tmp_path):
     result = CliRunner().invoke(app, ["check", str(src), "--warnings-as-errors"])
     assert result.exit_code == 1
     assert "semantic-delta" in result.stderr
+
+
+def test_list_slices_verify(tmp_path):
+    """`xs[:k]`/`xs[k:]`/`xs[a:b]` lower onto take/drop and verify —
+    including the `take ++ drop ≡ xs` round trip."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=pa.len(v.result) == pa.len(v.xs))
+def halves_copy(xs: list[int]) -> list[int]:
+    left = xs[: len(xs) // 2]
+    right = xs[len(xs) // 2 :]
+    return left + right
+
+@pa.contract(ensures=v.result[:2] == v.xs[:2])
+def keep_head(xs: list[int]) -> list[int]:
+    return xs
+
+@pa.contract(ensures=pa.len(v.result) <= pa.len(v.xs))
+def tail(xs: list[int]) -> list[int]:
+    return xs[1 : len(xs)]
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_slice_clamp_warning_e2e(tmp_path):
+    """An unguarded slice bound warns about the `up`-clamp delta."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int], k: int) -> list[int]:
+    return xs[k:]
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [w.delta for w in result.warnings] == ["slice-clamp"]
+
+
+def test_merge_and_merge_sort_verify(tmp_path):
+    """Stage D's goal program: nested-`match` two-list traversal plus
+    slicing halves — termination and length preservation verify."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.spec
+def sorted(xs: list[int]):
+    return all(
+        all(v.xs[i] <= v.xs[j] for j in pa.range(i, pa.len(v.xs)))
+        for i in pa.range(pa.len(v.xs))
+    )
+
+@pa.contract(
+    ensures=pa.len(v.result) == pa.len(v.a) + pa.len(v.b),
+    decreases=pa.len(v.a) + pa.len(v.b),
+)
+def merge(a: list[int], b: list[int]) -> list[int]:
+    match a:
+        case [x, *arest]:
+            match b:
+                case [y, *brest]:
+                    if x <= y:
+                        return [x] + merge(arest, b)
+                    return [y] + merge(a, brest)
+                case _:
+                    return a
+        case _:
+            return b
+
+@pa.contract(
+    ensures=pa.len(v.result) == pa.len(v.xs),
+    decreases=pa.len(v.xs),
+)
+def merge_sort(xs: list[int]) -> list[int]:
+    if len(xs) <= 1:
+        return xs
+    left = xs[: len(xs) // 2]
+    right = xs[len(xs) // 2 :]
+    return merge(merge_sort(left), merge_sort(right))
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_merge_sortedness_goal_is_the_stage_b_blocker(tmp_path):
+    """The honest sorted spec on `merge` fails at exactly
+    `merge_rec_spec`'s `suc` clause — the IH needs `sorted` of a
+    `drop` tail (a Stage-B pointwise fact)."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.spec
+def sorted(xs: list[int]):
+    return all(
+        all(v.xs[i] <= v.xs[j] for j in pa.range(i, pa.len(v.xs)))
+        for i in pa.range(pa.len(v.xs))
+    )
+
+@pa.contract(
+    requires=sorted(v.a) and sorted(v.b),
+    ensures=sorted(v.result) and pa.len(v.result) == pa.len(v.a) + pa.len(v.b),
+    decreases=pa.len(v.a) + pa.len(v.b),
+)
+def merge(a: list[int], b: list[int]) -> list[int]:
+    match a:
+        case [x, *arest]:
+            match b:
+                case [y, *brest]:
+                    if x <= y:
+                        return [x] + merge(arest, b)
+                    return [y] + merge(a, brest)
+                case _:
+                    return a
+        case _:
+            return b
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+    assert "merge_rec_spec" in result.stdout + result.stderr

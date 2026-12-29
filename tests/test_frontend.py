@@ -3161,6 +3161,268 @@ def f(xs: list[int]) -> int:
 """))
 
 
+# -- list slicing ----------------------------------------------------
+
+
+def test_body_slice_lowers_to_take_drop(tmp_path):
+    """`xs[:k]` -> `take`, `xs[k:]` -> `drop`, `xs[a:b]` -> `take (b-a)
+    (drop a)` — each node marked `("slice", lo, hi)` for the up-clamp
+    delta warning."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int], a: int, b: int) -> list[int]:
+    left = xs[:b]
+    right = xs[a:]
+    mid = xs[a:b]
+    return left + right + mid
+"""))
+    takes_drops = []
+
+    def collect(e):
+        if e.kind in ("take", "drop"):
+            takes_drops.append(e)
+        for c in e.children:
+            collect(c)
+
+    collect(fns[0].body)
+    kinds = sorted(e.kind for e in takes_drops)
+    # take(xs[:b]), drop(xs[a:]), take+drop(xs[a:b] — the inner `drop`
+    # carries no marker, only the user-written outer node does)
+    assert kinds == ["drop", "drop", "take", "take"]
+    marked = [e for e in takes_drops if isinstance(e.value, tuple)]
+    assert len(marked) == 3 and all(e.value[0] == "slice" for e in marked)
+    # the `xs[a:b]` take's count is `b - a` over `drop a xs`
+    mid_take = next(
+        e for e in takes_drops
+        if e.kind == "take" and e.children[0].kind == "drop"
+    )
+    assert mid_take.children[1].kind == "binop"
+    assert mid_take.children[1].value == "-"
+
+
+def test_body_slice_full_copy(tmp_path):
+    """`xs[:]` lowers to `xs` itself — no take/drop node."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return xs[:]
+"""))
+    assert fns[0].body.kind == "var"
+
+
+def test_body_slice_on_str(tmp_path):
+    """`str`/`bytes` slice like lists (they are `list`-sorted)."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(s: str, b: bytes) -> str:
+    t = b[:2]
+    return s[1:]
+"""))
+    drops = []
+
+    def collect(e):
+        if e.kind == "drop":
+            drops.append(e)
+        for c in e.children:
+            collect(c)
+
+    collect(fns[0].body)
+    assert drops and drops[0].children[0].value == "s"
+
+
+def test_body_slice_rejects_step(tmp_path):
+    with pytest.raises(PyanttError, match="steps"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return xs[::2]
+"""))
+
+
+def test_body_slice_rejects_negative_literal(tmp_path):
+    for bad in ("xs[-1:]", "xs[:-1]", "xs[-3:-1]"):
+        with pytest.raises(PyanttError, match="negative slice"):
+            parse_file(write(tmp_path, f"""
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int]) -> list[int]:
+    return {bad}
+"""))
+
+
+def test_body_index_still_rejected(tmp_path):
+    """Plain `xs[i]` (non-slice) stays a contract-only proposition."""
+    with pytest.raises(PyanttError):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int], i: int) -> int:
+    return xs[i]
+"""))
+
+
+def test_body_slice_nonlistish_rejected(tmp_path):
+    with pytest.raises(PyanttError):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(x: int) -> int:
+    return x[1:]
+"""))
+
+
+def test_body_slice_bound_must_be_int(tmp_path):
+    with pytest.raises(PyanttError, match="int"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True)
+def f(xs: list[int], s: str) -> list[int]:
+    return xs[:s]
+"""))
+
+
+def test_contract_slice(tmp_path):
+    """`v.xs[a:b]`/`v.xs[:b]`/`v.xs[a:]` in contract clauses lower to the
+    same take/drop nodes."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    pa.ensures(
+        v.result[:2] == v.xs[:2],
+        v.result[1:] == v.xs[1:],
+        v.result[1:3] == v.xs[1:3],
+    ),
+)
+def f(xs: list[int]) -> list[int]:
+    return xs
+"""))
+    kinds = []
+
+    def collect(e):
+        if e.kind in ("take", "drop"):
+            kinds.append(e.kind)
+        for c in e.children:
+            collect(c)
+
+    for ens in fns[0].ensures:
+        collect(ens)
+    # [:2] -> take; [1:] -> drop; [1:3] -> take + drop, each side
+    assert sorted(kinds) == ["drop"] * 4 + ["take"] * 4
+
+
+def test_contract_slice_rejects_negative(tmp_path):
+    with pytest.raises(PyanttError, match="negative slice"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=v.xs[-1:] == v.xs)
+def f(xs: list[int]) -> bool:
+    return True
+"""))
+
+
+def test_nested_match_two_lists(tmp_path):
+    """Two-list traversal: `match a` / `match b` nesting — the merge
+    pattern — compiles to nested `ite`s."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=pa.len(v.result) == pa.len(v.a) + pa.len(v.b),
+    decreases=pa.len(v.a) + pa.len(v.b),
+)
+def merge(a: list[int], b: list[int]) -> list[int]:
+    match a:
+        case [x, *arest]:
+            match b:
+                case [y, *brest]:
+                    if x <= y:
+                        return [x] + merge(arest, b)
+                    return [y] + merge(a, brest)
+                case _:
+                    return a
+        case _:
+            return b
+"""))
+    fn = fns[0]
+    assert fn.body.kind == "ite"
+    sites = []
+
+    def calls(e):
+        if e.kind == "call":
+            sites.append(e)
+        for c in e.children:
+            calls(c)
+
+    calls(fn.body)
+    assert len(sites) == 2
+
+
+def test_grind_steps_scaled_by_ite_count(tmp_path):
+    """`grind (…)` gets a ` steps N` suffix when the goal trees carry
+    ≥2 `ite`s — nested `match` overflows grind's 4M default."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=pa.len(v.result) == pa.len(v.a) + pa.len(v.b),
+    decreases=pa.len(v.a) + pa.len(v.b),
+)
+def merge(a: list[int], b: list[int]) -> list[int]:
+    match a:
+        case [x, *arest]:
+            match b:
+                case [y, *brest]:
+                    if x <= y:
+                        return [x] + merge(arest, b)
+                    return [y] + merge(a, brest)
+                case _:
+                    return a
+        case _:
+            return b
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert "merge_rec_spec (suc k) a b = first_of" in antt
+    suc = next(l for l in antt.splitlines() if l.startswith("merge_rec_spec (suc k)"))
+    assert " steps 9000000" in suc
+
+
+def test_grind_steps_unscaled_below_two_ites(tmp_path):
+    """Bodies under 2 `ite`s keep the default 4M budget — no suffix."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.var.x)
+def f(x: int) -> int:
+    return x
+"""))
+    files = backend.render_project(fns, antt_home="/tmp/antt")
+    antt = files["src/example.antt"]
+    assert " steps " not in antt
+
+
 # -- append / comprehensions / raise ----------------------------
 
 
@@ -7247,6 +7509,52 @@ def h(xs: list[int]) -> bool:
     # `xs[0]` is a safe literal, `i >= 0` guards g, the pa.range binder
     # guards h.
     assert _deltas(items) == ["index"]
+
+
+def test_warn_slice_clamp(tmp_path):
+    """A slice bound not provably ≥ 0 exercises the `up`-clamp delta —
+    it warns once per slice, suppressed by sign facts and provably
+    nonneg bounds like `len(xs) // 2`."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=True)
+def f(xs: list[int], k: int) -> list[int]:
+    return xs[k:]
+
+@pa.contract(ensures=True)
+def g(xs: list[int]) -> list[int]:
+    return xs[:len(xs) // 2]
+
+@pa.contract(requires=pa.var.k >= 0, ensures=True)
+def h(xs: list[int], k: int) -> list[int]:
+    return xs[:k]
+""")
+    assert _deltas(items) == ["slice-clamp"]
+    assert "clamps" in items[0].message and "§3.3" in items[0].message
+
+
+def test_warn_slice_clamp_in_contract(tmp_path):
+    """Contract slices warn the same; `pa.range` binders suppress."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=v.result[:v.i] == v.xs[:v.i])
+def f(xs: list[int], i: int) -> list[int]:
+    return xs
+
+@pa.contract(ensures=pa.all(
+    v.xs[i] == v.xs[:i + 1][i] for i in pa.range(0, pa.len(v.xs))))
+def g(xs: list[int]) -> bool:
+    return True
+""")
+    # two unguarded `i` bounds in f; g's `i + 1` bound and `[i]` reads
+    # are suppressed by the `pa.range(0, …)` binder
+    assert _deltas(items) == ["slice-clamp", "slice-clamp"]
 
 
 def test_no_warnings_clean_file(tmp_path):

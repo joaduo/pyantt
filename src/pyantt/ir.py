@@ -248,8 +248,14 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   len      children: (e,) — `of_nat (length e)` (list length as ℤ)
 #   getelem  children: (list e, int i) — `get_elem? e (up i)`; sort
 #            OPTION(elem) — indexing is a proposition in PyAnTT
+#   take     children: (list e, int k) — `take (up k) e` — a `xs[:b]`/
+#            `xs[a:b]` slice (or the penultimate prefix of a `for x in
+#            xs` recomputed var); `xs[a:b]` is `take (up (b - a)) (drop
+#            (up a) e)` — nested take(drop). User slices carry
+#            value=("slice", lo, hi) for the `up`-clamp delta warning.
 #   drop     children: (list e, int k) — `drop (up k) e` — the tail of a
 #            `match` cons pattern (`[x, …, *rest]` binds rest ↦ `drop k`)
+#            or a `xs[a:]` slice (value=("slice", lo, hi), as `take`)
 #   some     children: (e,) — `Option.some`; ty OPTION(inner)
 #   none     bare `None` — `Option.none`; ty OPTION(inner) or OPTION()
 #            when the element type is unknown

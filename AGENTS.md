@@ -28,7 +28,9 @@ src/pyantt/
                 `call` nodes for contract functions in the package,
                 `xs.append(e)` statement sugar, list-comprehension
                 desugar to `for`+`append`, `match` on `list[T]` ->
-                `ite`/`getor`/`drop` destructuring, `raise` -> `none` in
+                `ite`/`getor`/`drop` destructuring, `xs[a:b]` slicing
+                -> `take`/`drop` (`contracts.list_slice`, shared with
+                contract clauses), `raise` -> `none` in
                 `T | None` returns)
   loops.py      `for i in range(…)` + `for x in xs` recognition —
                 affine-form engine (range) / spine-analysis (lists);
@@ -40,7 +42,9 @@ src/pyantt/
   warnings.py   semantic-delta warnings (docs/subset.md §3.3):
                 `Warnings` sink + `warn_deltas` IR post-pass flagging
                 exercised `//`/`%`, total `/`, `raise → none`,
-                `str`/`bytes`/`bint` annotations, clamped `xs[i]` —
+                `str`/`bytes`/`bint` annotations, clamped `xs[i]`,
+                `up`-clamped slice bounds (`("slice", lo, hi)`-marked
+                `take`/`drop` nodes) —
                 suppressed by literals, `bint` bounds, `requires` sign
                 facts (`param_facts`)
   backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)
@@ -256,7 +260,11 @@ user decision.
   `≡` and works on every ty. Contracts get `v.t[j]`, tuple literals,
   `x is None`, and `pa.is_some`/`pa.is_none`/`pa.some`/`pa.none`.
 - Proofs default to the cascade `first_of (omega (linear[, division],
-  …), grind (linear[, division], …))` — hand-fillable via `?` holes.
+  …), grind (linear[, division], …) [steps N])` — hand-fillable via `?`
+  holes. `grind`'s `steps N` call-arg (cap 12.8M, default 4M) is emitted
+  when the goal trees' `ite` count exceeds the default budget —
+  `_grind_budget(trees)` at every `grind` emission site; nested `match`
+  (two-list traversal like `merge`) is the driver.
   The rule-set is extensible: `@pa.spec` emits `abbrev pub` propositions callable
   from contracts (`specref` IR node); `@pa.lemma` additionally proves
   its statement (`<name>_proof` decl, or `proof="file.antt#decl"` for an

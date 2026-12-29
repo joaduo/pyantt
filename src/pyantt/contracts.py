@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import itertools
+from collections.abc import Callable
 from pathlib import Path
 
 from .errors import Loc, PyanttError
@@ -502,6 +503,71 @@ def _union_parts(node: ast.expr) -> list[ast.expr]:
     return [node]
 
 
+def list_slice(
+    inner: Expr,
+    node: ast.Slice,
+    arg: "Callable[[ast.expr], Expr]",
+    loc: Loc,
+) -> Expr:
+    """`xs[a:b]` / `xs[:b]` / `xs[a:]` / `xs[:]` — the `take`/`drop`
+    split primitives, shared between bodies and contracts.
+
+    `xs[:b]` lowers to `take (up b) xs`, `xs[a:]` to `drop (up a) xs`,
+    `xs[a:b]` to `take (up (b - a)) (drop (up a) xs)` — Python-faithful
+    for nonnegative bounds, which is why literal negative bounds are
+    rejected (Python's negative-index wrap has no counterpart — write
+    `xs[len(xs) - k]`). `arg` translates a bound AST to an int Expr.
+    The emitted `take`/`drop` nodes carry `("slice", lo, hi)` as their
+    `value` so `warn_deltas` can flag the `up`-clamp delta when a bound
+    is not provably ≥ 0 (docs/subset.md §3.3)."""
+    if node.step is not None:
+        raise PyanttError(
+            "slice steps (`xs[a:b:s]`) are not supported",
+            Loc.from_node(node.step),
+        )
+    lo = arg(node.lower) if node.lower is not None else None
+    hi = arg(node.upper) if node.upper is not None else None
+    for bound, bound_node in ((lo, node.lower), (hi, node.upper)):
+        if bound is None:
+            continue
+        bloc = Loc.from_node(bound_node)
+        if bound.sort is not Sort.INT:
+            raise PyanttError("slice bounds must be int", bloc)
+        if (
+            bound.kind == "const"
+            and isinstance(bound.value, int)
+            and not isinstance(bound.value, bool)
+            and bound.value < 0
+        ):
+            raise PyanttError(
+                "negative slice indices are not supported — `xs[k:]` is "
+                "`drop (up k) xs` and `up` clamps at 0 rather than "
+                "wrapping; write `xs[len(xs) - k:]` (resp. `xs[:len(xs) - k]`)",
+                bloc,
+            )
+    if lo is None and hi is None:
+        return inner
+    if lo is None:
+        assert hi is not None
+        return Expr(
+            "take", Sort.LIST, children=(inner, hi),
+            value=("slice", None, hi), loc=loc, ty=inner.ty,
+        )
+    if hi is None:
+        return Expr(
+            "drop", Sort.LIST, children=(inner, lo),
+            value=("slice", lo, None), loc=loc, ty=inner.ty,
+        )
+    dropped = Expr("drop", Sort.LIST, children=(inner, lo), loc=loc, ty=inner.ty)
+    span = Expr(
+        "binop", Sort.INT, value="-", children=(hi, lo), loc=loc, ty=Ty.INT
+    )
+    return Expr(
+        "take", Sort.LIST, children=(dropped, span),
+        value=("slice", lo, hi), loc=loc, ty=inner.ty,
+    )
+
+
 def tuple_index(node: ast.expr, ty: Ty, loc: Loc) -> int:
     """`t[<int literal>]` -> a projection index into a TUPLE `ty`."""
     if (
@@ -674,7 +740,9 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         inner = _translate(node.value, ctx)
         if inner.ty is not None and inner.ty.listish:
             if isinstance(node.slice, ast.Slice):
-                raise PyanttError("list slicing is not supported", loc)
+                return list_slice(
+                    inner, node.slice, lambda n: _translate(n, ctx), loc
+                )
             idx = _translate(node.slice, ctx)
             if idx.sort is not Sort.INT:
                 raise PyanttError(

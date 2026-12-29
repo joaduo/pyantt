@@ -49,6 +49,7 @@ from .contracts import (
     float_arith,
     fraction_literal,
     is_none_literal,
+    list_slice,
     num_builtin,
     power_expr,
     promote_pair,
@@ -1191,10 +1192,16 @@ class BodyCompiler:
         if isinstance(node, ast.Subscript):
             inner = self._value(node.value, env)
             if inner.ty is not None and inner.ty.listish:
+                if isinstance(node.slice, ast.Slice):
+                    return list_slice(
+                        inner, node.slice,
+                        lambda n: self._value(n, env), loc,
+                    )
                 raise PyanttError(
                     "indexing a list/str/bytes value is a proposition in "
                     "PyAnTT — `xs[i]` exists only in contracts; use "
-                    "`for x in xs` to iterate",
+                    "`xs[a:b]`/`xs[:b]`/`xs[a:]` slices, `match` "
+                    "destructuring or `for x in xs`",
                     Loc.from_node(node.value),
                 )
             if inner.ty is None or inner.ty.kind != "tuple":

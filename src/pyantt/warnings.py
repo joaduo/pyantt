@@ -47,6 +47,12 @@ _INDEX_MSG = (
     "/a dead value and a possibly-negative index clamps to `xs[0]` via "
     f"`up` ({_DOCS})"
 )
+_SLICE_MSG = (
+    "slicing clamps its bounds at 0 via `up` (`xs[k:]` is `drop (up k)`, "
+    "`xs[:k]` is `take (up k)`) — a negative bound returns `xs`/`[]` "
+    "where Python wraps around from the end "
+    f"({_DOCS})"
+)
 _STR_MSG = (
     "`str` is modeled as a list of code-point `ℤ`s — no Unicode "
     f"normalization, encoding or code-point range is enforced ({_DOCS})"
@@ -272,6 +278,22 @@ def provably_nonneg(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
         return bool({"pos", "nonneg"} & facts.get(str(e.value), set()))
     if e.kind in ("ofnat", "len", "nconst"):
         return True
+    if e.kind == "binop" and e.sort is Sort.INT:
+        l, r = e.children
+        if e.value in ("+", "*"):
+            return provably_nonneg(l, facts) and provably_nonneg(r, facts)
+        if e.value == "//":
+            # Euclidean `//` by a positive divisor is floor
+            return provably_nonneg(l, facts) and provably_positive(r, facts)
+        if e.value == "%":
+            # Euclidean `%` takes the divisor's sign
+            return provably_positive(r, facts)
+        if e.value == "**":
+            return provably_nonneg(l, facts)
+    if e.kind == "ite":
+        return provably_nonneg(e.children[1], facts) and provably_nonneg(
+            e.children[2], facts
+        )
     ty = e.ty
     return (
         ty is not None
@@ -320,12 +342,31 @@ def warn_deltas(
             or (idx.kind == "var" and str(idx.value) in bound_nonneg)
         ):
             warn(e.loc, "index", _INDEX_MSG)
+    elif (
+        e.kind in ("take", "drop")
+        and isinstance(e.value, tuple)
+        and len(e.value) >= 1
+        and e.value[0] == "slice"
+    ):
+        # a user-written `xs[a:b]`/`xs[:b]`/`xs[a:]` — the bounds sit in
+        # `value` (generated take/drop machinery carries `value=None`):
+        # each bound not provably ≥ 0 is an exercised `up`-clamp delta.
+        for bound in e.value[1:]:
+            if bound is None or provably_nonneg(bound, facts):
+                continue
+            if bound.kind == "var" and str(bound.value) in bound_nonneg:
+                continue
+            warn(e.loc, "slice-clamp", _SLICE_MSG)
+            break
     elif e.kind == "forall":
         lo, hi, body = e.children
         warn_deltas(lo, facts, warn, bound_nonneg, index)
         warn_deltas(hi, facts, warn, bound_nonneg, index)
         if provably_nonneg(lo, facts):
             bound_nonneg = bound_nonneg | {str(e.value)}
+            # let `provably_nonneg` see the binder's sign too, so bound
+            # compositions (`xs[:i + 1]`) don't warn either
+            facts = {**facts, str(e.value): frozenset({"nonneg"})}
         warn_deltas(body, facts, warn, bound_nonneg, index)
         return
     for c in e.children:
