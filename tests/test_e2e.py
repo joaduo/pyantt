@@ -1969,16 +1969,16 @@ def f(xs: list[int]) -> int:
 # -- pa.antt: external .antt declaration references ---------------------------
 
 
-def _spec_lib(tmp_path: Path, decls: str, mod: str = "root") -> Path:
+def _spec_lib(tmp_path: Path, decls: str, mod: str = "root", name: str = "specs") -> Path:
     """A hand-written spec library: antt-project.json + Lib.antt + one
     module. The decls must be `unfoldable pub` for the generated specs'
     `unfolding` lines to open them."""
     import json
     home = resolve_antt_home()
-    lib = tmp_path / "specs"
+    lib = tmp_path / name
     (lib / "src").mkdir(parents=True)
     (lib / "antt-project.json").write_text(json.dumps({
-        "name": "specs",
+        "name": name,
         "mounts": {
             "std": str(home / "lib"),
             "native": str(home / "lib" / "native"),
@@ -2071,6 +2071,85 @@ def inc(x: int) -> int:
 """)
     with pytest.raises(PyanttError, match="does not exist"):
         verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+
+
+def test_pa_antt_as_rename_verifies(tmp_path):
+    """`as_=` renames the imported decl (`from <mod> use decl as alias`)
+    — how two libraries exporting the same decl name coexist."""
+    for name, mod in (("specs", "x"), ("specs2", "y")):
+        _spec_lib(tmp_path, """
+from native.Int use ℤ, ◌≤◌
+
+unfoldable pub bounds : ℤ → ℤ → Type 0
+bounds a r = (a ≤ r)
+""", mod=mod, name=name)
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.antt("specs/src/x.antt", "bounds")(pa.var.x, pa.var.result),
+)
+def inc(x: int) -> int:
+    return x + 1
+
+@pa.contract(
+    ensures=pa.antt("specs2/src/y.antt", "bounds", as_="y_bounds")(pa.var.x, pa.var.result),
+)
+def inc2(x: int) -> int:
+    return x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pa_antt_unfolds_qualified_dedup_verifies(tmp_path):
+    """`unfolds=` naming an already-referenced `pa.antt` decl — here the
+    mount-qualified spelling — is deduped off the `unfolding` line (a
+    second entry is a `Scope` "named twice" error)."""
+    _spec_lib(tmp_path, """
+from native.Int use ℤ, ◌≤◌
+
+unfoldable pub root_spec : ℤ → ℤ → ℤ → Type 0
+root_spec a b r = (b ≤ r)
+""")
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.antt("specs/src/root.antt", "root_spec")(pa.var.x, pa.var.x + 1, pa.var.result),
+    unfolds=pa.unfolds("specs.root.root_spec"),
+)
+def inc(x: int) -> int:
+    return x + 1
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pa_antt_native_list_length_verifies(tmp_path):
+    """Hand libs interoperating with generated code count lengths with
+    `native.List.length` (`Prim.Native.Nat.ℕ`) — `std.List.length`
+    returns `std.Nat.ℕ`, which `of_nat` rejects. This is the canonical
+    vocabulary."""
+    _spec_lib(tmp_path, """
+from native.Int use ℤ, of_nat, ◌≤◌
+from native.List use length
+from std.List use List
+
+unfoldable pub len_at_least : List ℤ → ℤ → Type 0
+len_at_least xs n = (n ≤ of_nat (length xs))
+""")
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.antt("specs/src/root.antt", "len_at_least")(pa.var.xs, pa.var.result),
+)
+def count(xs: list[int]) -> int:
+    return len(xs)
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_builtins_abs_min_max_verify(tmp_path):

@@ -474,17 +474,28 @@ mirror — the canonical remote stays the local gitserver);
 - `pa.antt(path, decl)(args…)` in requires/ensures is the escape hatch
   for hand-written AnTT: `contracts.py` validates the call shape (both
   args literal strings, path relative to the checked file, `.antt`
-  suffix) into a PROP-sorted `anttref` IR node (`AnttRef`), rendered
-  verbatim as `decl args…`. `render_project` resolves each referenced
+  suffix, optional `as_="name"` rename) into a PROP-sorted `anttref` IR
+  node (`AnttRef`), rendered verbatim as `decl args…`. `render_project`
+  resolves each referenced
   file to its governing library — nearest ancestor `antt-project.json`,
   file must sit under its `"src"` dir → module `<name>.<dirs>.<stem>`
   (`src/root.antt` → `<name>.root`) — mounts the lib root under its
   declared `"name"` (rejecting name clashes with std/native/RattleIeee
   and duplicate names at different roots), and emits
-  `from <module> use <decl>`. Every referenced decl goes on the spec's
+  `from <module> use <decl>` (or `use <decl> as <name>` under `as_=` —
+  the alias is what terms and `unfolding` lines see; it is how a
+  colliding decl name gets a distinct scope name). Every referenced
+  decl goes on the spec's
   `unfolding` line (`_spec_unfolds`) — including decls inside callee
   contracts, which instantiate into the caller's `let` script — so
-  referenced decls must be `unfoldable pub`. Mounted libraries declare
+  referenced decls must be `unfoldable pub`; an `unfolds=` name
+  spelling an already-referenced decl (bare or `lib.mod.decl`) is
+  deduped off the line, since a second entry is a `Scope` "named
+  twice" error. Interop rule for hand libs: list counting/indexing
+  vocabulary (`length`, `get_elem?`, `take`, `drop`, `set`, `lengths`,
+  `elements`, `get_or`) comes from `native.List` — `std.List`'s
+  same-named functions count in `std.Nat.ℕ`, which `of_nat`/`up`
+  reject; `native.Bridge`'s `to_ℕ`/`from_ℕ` convert. Mounted libraries declare
   their own mounts (antt has no mount inheritance from the consumer).
   `examples/specs/` mounts the bundled lib through the gitignored
   `examples/specs/lib` symlink (`ln -s ~/.local/share/pyantt/lib

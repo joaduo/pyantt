@@ -332,12 +332,29 @@ v = pa.var  # optional alias, module level, before the def
   exists). The library is mounted into the generated project under its
   declared `"name"`; the file maps to the module `<name>.<dirs>.<stem>`
   (`src/root.antt` → `<name>.root`) and the backend emits the matching
-  `from <module> use <decl>` import. Requirements on the referenced
+  `from <module> use <decl>` import. `pa.antt(path, decl, as_="name")`
+  renames that import (`from <module> use decl as name`): the
+  application, the `use` line and the `unfolding` entry all see the
+  alias — how a decl name that would collide (another mounted
+  library's decl, or a generated `<fn>`/`<fn>_spec`) gets a distinct
+  scope name. Requirements on the referenced
   file: its library needs a `Lib.antt` `pub mod` chain reaching the
   module, its own `mounts` for anything it imports (mounts are *not*
   inherited from the consumer), and referenced decls must be
   `unfoldable pub` — the generated spec names them on its `unfolding`
-  line so the tactics can open them. When the library mounts the
+  line so the tactics can open them (naming one again through
+  `unfolds=`, bare or mount-qualified, is a no-op — not a second
+  `unfolding` entry, which `antt` rejects as "named twice"). List
+  *shape* vocabulary (`List`, `[]`, `◌∷◌`, `◌++◌`, `foldr`, `foldl`)
+  comes from `std.List`, but list *counting/indexing* vocabulary —
+  `length`, `get_elem?`, `take`, `drop`, `set`, `lengths`, `elements`,
+  `get_or` — must come from `native.List`: those count in
+  `Prim.Native.Nat.ℕ`, the sort the generated `of_nat`/`up` bridges
+  produce and consume, where `std.List`'s same-named functions return
+  `std.Nat.ℕ` and `of_nat` rejects them (`TypeMismatch: expected type
+  ℕ, but this has type std.Nat.ℕ` inside the library — both sorts
+  print as `ℕ`); `native.Bridge`'s `to_ℕ`/`from_ℕ` convert when a
+  `std` lemma is needed anyway. When the library mounts the
   bundled library by a relative path that doesn't exist in its
   directory (`"std": "lib"`, `"native": "lib/native"`), the backend
   creates the mount as a symlink into the resolved AnTT home — no
@@ -767,7 +784,9 @@ The pieces that make it work:
   characterization connects to them by computation.
 - **Decl names must not collide** with generated `<fn>_spec` theorem
   names (`read_ok`, not `read_file_spec`) — the `use` import and the
-  generated spec share one module scope.
+  generated spec share one module scope. When a collision can't be
+  renamed away in the library, `pa.antt(path, decl, as_="alias")`
+  renames the import at the reference site instead.
 - **Hypothesis shapes `grind` can read**: a callee's instantiated
   `ensures` arrives as one `let en : <the prop> = f_spec …` fact. A
   `⊎` of `×`s of `≡`s is case-split and rewritten by the tactic; a

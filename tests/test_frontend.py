@@ -4722,6 +4722,99 @@ def f(x: int) -> int:
         backend.render_project(fns, antt_home="/tmp/antt")
 
 
+def test_antt_ref_as_renames_import(tmp_path):
+    """`pa.antt(path, decl, as_="name")` imports the decl `as` the alias:
+    the term, the `use` line and the `unfolding` entry all see the
+    rename — how a colliding lib decl gets a distinct scope name."""
+    _spec_lib(tmp_path)
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.antt("specs/src/root.antt", "root_spec", as_="spec_ok")(pa.var.x, pa.var.result),
+)
+def f(x: int) -> int:
+    return x + 1
+"""))
+    ref = fns[0].ensures[0].value
+    assert ref.asname == "spec_ok"
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "from specs.root use root_spec as spec_ok" in antt
+    assert "(spec_ok x (f x))" in antt
+    assert "unfolding f spec_ok" in antt
+
+
+def test_antt_ref_as_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="two positional arguments"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("s/x.antt", "p", "q")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="two positional arguments"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("s/x.antt", "p", rename="q")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="string literal"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+ALIAS = "q"
+
+@pa.contract(ensures=pa.antt("s/x.antt", "p", as_=ALIAS)(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="plain identifier"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("s/x.antt", "p", as_="a.b")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_ref_as_matching_decl_is_noop(tmp_path):
+    """`as_` equal to the decl name is a no-op, not `use p as p`."""
+    _spec_lib(tmp_path)
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.antt("specs/src/root.antt", "p", as_="p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    assert fns[0].ensures[0].value.asname is None
+
+
+def test_unfolds_naming_ext_decl_deduped(tmp_path):
+    """`unfolds=` naming an already-referenced `pa.antt` decl — bare or
+    mount-qualified — is a no-op, not a second `unfolding` entry
+    (which `antt` rejects: "named twice")."""
+    _spec_lib(tmp_path)
+    for u in ("root_spec", "specs.root.root_spec"):
+        fns = parse_file(write(tmp_path, f"""
+import pyantt as pa
+
+@pa.contract(
+    ensures=pa.antt("specs/src/root.antt", "root_spec")(pa.var.x, pa.var.result),
+    unfolds=pa.unfolds("{u}"),
+)
+def f(x: int) -> int:
+    return x + 1
+"""))
+        antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+        line = next(l for l in antt.splitlines() if l.startswith("unfolding"))
+        assert line == "unfolding f root_spec"
+
+
 def test_builtin_abs_ir(tmp_path):
     """`abs(x)` lowers to `0 <= x ? x : -x` (a `cond`)."""
     fns = parse_file(write(tmp_path, """

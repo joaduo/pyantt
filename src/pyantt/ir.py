@@ -295,9 +295,10 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #            parameter). The element form `all(P for x in xs)` desugars
 #            to the same node over `pa.range(0, len xs)` with `x` bound
 #            to the `getor` payload `lget_or xs (up i) <dead>`.
-#   anttref  value: AnttRef(path, decl), children: arg Exprs —
+#   anttref  value: AnttRef(path, decl, asname), children: arg Exprs —
 #            `pa.antt(path, decl)(args)`: a declaration in an external
-#            `.antt` file, emitted verbatim (`decl args…`); sort PROP
+#            `.antt` file, emitted verbatim (`decl args…`, or the `as_`
+#            rename when given); sort PROP
 #   lfold    value: "r" | "l", children: (src, init, step) — a
 #            `foldr`/`foldl` application over a list; `step`'s free
 #            `var`s are the LFOLD_ELEM/LFOLD_ACC sentinels, rendered as
@@ -331,11 +332,15 @@ class AnttRef:
 
     `path` is the referenced file, resolved against the checked file's
     directory (it must live in an AnTT library, which the backend mounts);
-    `decl` is the declaration name emitted verbatim.
+    `decl` is the declaration name emitted verbatim. `asname` is the
+    optional `pa.antt(path, decl, as_="name")` rename — the `use` import
+    brings the decl in `as` it, and it is what terms and `unfolding`
+    lines see instead.
     """
 
     path: str
     decl: str
+    asname: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)

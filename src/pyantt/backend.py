@@ -335,9 +335,12 @@ class _RenderCtx:
             return  # prelude names need no import
         self.imports.setdefault(module, set()).add(antt_name)
 
-    def use_ext(self, module: str, name: str) -> None:
-        """`from <module> use <name>` for a `pa.antt`-mounted library."""
-        self.imports.setdefault(module, set()).add(name)
+    def use_ext(self, module: str, name: str, alias: str | None = None) -> None:
+        """`from <module> use <name>` (or `<name> as <alias>`) for a
+        `pa.antt`-mounted library."""
+        self.imports.setdefault(module, set()).add(
+            f"{name} as {alias}" if alias else name
+        )
 
     def qual(self, mod: str, name: str) -> str:
         """`name` of python module `mod` — bare in this module, else
@@ -387,15 +390,19 @@ class _Renderer:
         if kind == "var":
             return self.ctx.param_names[str(e.value)]
         if kind == "anttref":
-            # `pa.antt(path, decl)(args)` — emit `decl args…` verbatim; the
-            # decl's module (resolved and mounted by render_project) is
-            # imported and the decl named on the spec's `unfolding` line.
+            # `pa.antt(path, decl)(args)` — emit `decl args…` verbatim (or
+            # the `as_` rename); the decl's module (resolved and mounted
+            # by render_project) is imported and the decl named on the
+            # spec's `unfolding` line.
             ref = e.value
             assert isinstance(ref, AnttRef)
-            self.ctx.use_ext(self.ctx.antt_ref_mods[ref.path], ref.decl)
+            self.ctx.use_ext(
+                self.ctx.antt_ref_mods[ref.path], ref.decl, ref.asname
+            )
+            name = ref.asname or ref.decl
             if not e.children:
-                return ref.decl
-            return f"{ref.decl} {self._app_args(e.children)}"
+                return name
+            return f"{name} {self._app_args(e.children)}"
         if kind == "specref":
             # `name(args)` — an applied @pa.spec/@pa.lemma abbrev.
             ref = e.value
@@ -794,17 +801,27 @@ class _Renderer:
         spec's `let` bindings) and inside applied @pa.spec bodies —
         plus the function's own `unfolds=` names (emitted verbatim:
         `lib.mod.decl` resolves through the mounts; a bare name already
-        known to the name tables gets its `use` import)."""
+        known to the name tables gets its `use` import — and a name
+        spelling an already-referenced `pa.antt` decl, bare or
+        mount-qualified, is dropped rather than doubled)."""
         trees = [*fn.requires, *fn.ensures]
         for callee in fn.calls:
             cf = self.ctx.module_fns.get(callee)
             if cf is not None:
                 trees += [*cf.requires, *cf.ensures]
         trees += self._spec_bodies(trees)
-        out = _ext_decls(*trees)
+        refs = _ext_refs(*trees)
+        out = sorted({(r.asname or r.decl) for r in refs})
+        # An `unfolds=` name that spells an already-referenced `pa.antt`
+        # decl — bare or mount-qualified (`specs.root.root_spec`) — is a
+        # no-op, not a second `unfolding` entry (antt: "named twice").
+        covered = set(out)
+        for r in refs:
+            covered.add(r.decl)
+            covered.add(f"{self.ctx.antt_ref_mods[r.path]}.{r.decl}")
         for name in fn.unfolds:
             self.ctx.use(name)  # type: ignore[union-attr]
-            if name not in out:
+            if name not in covered:
                 out.append(name)
         return out
 
@@ -4454,23 +4471,32 @@ def _project_uses_float(decls: list["Function | SpecDecl"]) -> bool:
     return False
 
 
-def _ext_decls(*trees: Expr) -> list[str]:
-    """Sorted unique `pa.antt` decl names in the trees — the `unfolding`
-    entries a spec needs for tactics to see through the external
-    declarations it mentions (they must be `unfoldable pub`)."""
-    names: set[str] = set()
+def _ext_refs(*trees: Expr) -> list[AnttRef]:
+    """Unique `pa.antt` refs in the trees."""
+    refs: list[AnttRef] = []
+    seen: set[AnttRef] = set()
 
     def walk(e: Expr) -> None:
         if e.kind == "anttref":
             ref = e.value
             assert isinstance(ref, AnttRef)
-            names.add(ref.decl)
+            if ref not in seen:
+                seen.add(ref)
+                refs.append(ref)
         for c in e.children:
             walk(c)
 
     for t in trees:
         walk(t)
-    return sorted(names)
+    return refs
+
+
+def _ext_decls(*trees: Expr) -> list[str]:
+    """Sorted unique scope names the trees' `pa.antt` refs import under
+    (the `as_` rename when given, else the decl name) — the `unfolding`
+    entries a spec needs for tactics to see through the external
+    declarations it mentions (they must be `unfoldable pub`)."""
+    return sorted({(r.asname or r.decl) for r in _ext_refs(*trees)})
 
 
 def _fn_antt_refs(fn: Function) -> list[AnttRef]:

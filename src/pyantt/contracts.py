@@ -1396,16 +1396,23 @@ _CALLABLE = (
 
 
 def _antt_ref(node: ast.Call, ctx: ContractContext) -> AnttRef:
-    """`pa.antt(path, decl)` -> the external declaration reference.
+    """`pa.antt(path, decl, as_=…)` -> the external declaration reference.
 
     `path` must be a string literal naming an `.antt` file, resolved
     against the checked file's directory; `decl` a string literal — the
-    reference is read statically, never evaluated.
+    reference is read statically, never evaluated. The optional `as_`
+    keyword renames the decl where it is imported (`from <mod> use decl
+    as <as_>`) — how a lib decl gets a non-colliding scope name.
     """
     loc = Loc.from_node(node)
-    if node.keywords or len(node.args) != 2:
+    if (
+        len(node.args) != 2
+        or len(node.keywords) > 1
+        or (node.keywords and node.keywords[0].arg != "as_")
+    ):
         raise PyanttError(
-            "`pa.antt` takes exactly two positional arguments: `pa.antt(path, decl)`",
+            "`pa.antt` takes two positional arguments and an optional "
+            '`as_` rename: `pa.antt(path, decl, as_="alias")`',
             loc,
         )
     path_node, decl_node = node.args
@@ -1429,7 +1436,24 @@ def _antt_ref(node: ast.Call, ctx: ContractContext) -> AnttRef:
             "the `pa.antt` declaration is an empty string",
             Loc.from_node(decl_node),
         )
-    return AnttRef(str((ctx.base_dir / path).resolve()), decl)
+    asname: str | None = None
+    if node.keywords:
+        kw = node.keywords[0]
+        if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)):
+            raise PyanttError(
+                "the `pa.antt` `as_` rename must be a string literal",
+                Loc.from_node(kw.value),
+            )
+        asname = kw.value.value
+        if not asname.isidentifier():
+            raise PyanttError(
+                f"the `pa.antt` `as_` rename must be a plain identifier "
+                f"(got {asname!r})",
+                Loc.from_node(kw.value),
+            )
+        if asname == decl:
+            asname = None
+    return AnttRef(str((ctx.base_dir / path).resolve()), decl, asname)
 
 
 def _translate_antt_ref(node: ast.Call, ctx: ContractContext) -> Expr:

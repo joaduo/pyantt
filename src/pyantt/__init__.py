@@ -139,6 +139,7 @@ var = _Symbol("pa.var")
 requires = _Symbol("pa.requires")
 ensures = _Symbol("pa.ensures")
 # `pa.antt(path, decl)` returns a callable placeholder so that
-# `pa.antt(path, decl)(contract args...)` evaluates without crashing at
-# import; the checker reads the reference from the AST.
+# `pa.antt(path, decl)(contract args...)` (also with `as_="alias"`)
+# evaluates without crashing at import; the checker reads the reference
+# from the AST.
 antt = _Symbol("pa.antt")
