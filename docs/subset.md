@@ -279,7 +279,14 @@ v = pa.var  # optional alias, module level, before the def
   `v.x` (and `v` alias) interchangeably. Under a bound index `i`,
   `v.xs[i]` reads the element payload too (`get_or`, INT-sorted) —
   *not* `get_elem?` — so `v.xs[i] == 5` is a plain `int` comparison,
-  unlike the un-bound `v.xs[i]` which stays `Option`-sorted. The
+  unlike the un-bound `v.xs[i]` which stays `Option`-sorted.
+  Bound-index subscripts extend to literal offsets — `v.xs[i + 1]`,
+  `v.xs[i - 1]`, `v.xs[1 + i]` — which read the `get_or` payload at the
+  offset index, so `all(v.xs[i] <= v.xs[i + 1] for i in
+  pa.range(pa.len(v.xs) - 1))` states adjacent-pair sortedness.
+  Offsets are literal `int` constants only: any other index shape
+  mentioning a bound name (`v.xs[i * 2]`, `v.xs[i + v.j]`) is rejected.
+  The
   binder must be a fresh name (no shadowing params or `result`), and
   `for` clauses are single (`for i in … for j in …` is rejected);
   nested `all` genexps work. Restrictions: no `if` clauses, no
@@ -314,7 +321,13 @@ v = pa.var  # optional alias, module level, before the def
   module, its own `mounts` for anything it imports (mounts are *not*
   inherited from the consumer), and referenced decls must be
   `unfoldable pub` — the generated spec names them on its `unfolding`
-  line so the tactics can open them. A decl the file doesn't export is
+  line so the tactics can open them. When the library mounts the
+  bundled library by a relative path that doesn't exist in its
+  directory (`"std": "lib"`, `"native": "lib/native"`), the backend
+  creates the mount as a symlink into the resolved AnTT home — no
+  committed symlinks or user paths needed; a mount that resolves
+  nowhere is a `PyanttError` naming the convention. A decl the file
+  doesn't export is
   only caught by `antt check` (the generated `use` import fails to
   resolve). See `examples/external_antt.py` + `examples/specs/` for a
   working library skeleton.
@@ -354,7 +367,24 @@ v = pa.var  # optional alias, module level, before the def
   imported automatically; module lemmas can be named directly
   (`<name>_proof`). Not supported on recursive functions (generated IH
   entries must stay in the tactic list).
+  `tactics=pa.tactics(term="<proof>")` instead emits the text as the
+  whole proof expression — `first_of` admits tactic calls only, so a
+  raw proof term (a `subst`-chain over `≡`, a `let`-script) needs this
+  form. Names inside it are scanned and imported the same way
+  (including infix operators like `∙`).
   See `examples/spec_library.py` for all three in one file.
+- **Unfolding extension — `unfolds=`**: `@pa.contract(unfolds=
+  pa.unfolds("native.Rat.computes", "my_lemma"))` (or a plain
+  whitespace/comma-separated string) appends declaration names to the
+  function's spec `unfolding` lines — how Python names an unfoldable
+  the generator doesn't collect (the bundled libs' `computes` marker
+  decls open their whole unfold set). Names are emitted verbatim: a
+  dotted `lib.mod.decl` resolves through the mounts; a bare name known
+  to the backend's name tables (`radd_mono` & co.) gets its `use`
+  import automatically, anything else must already be in scope in the
+  generated module. Pairs with `tactics=` — a hand-written term proof
+  that needs `≡`-congruence under `computes`-level unfolding can name
+  it here.
 
 ### `for i in range(…)` loops
 

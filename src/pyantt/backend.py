@@ -15,7 +15,7 @@ import json
 import re
 import struct
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .errors import Loc, PyanttError
 from .ir import (
@@ -82,7 +82,7 @@ _MODULE_OF = {
     "take": "native.List", "drop": "native.List", "set": "native.List",
     "lengths": "native.List", "elements": "native.List",
     "◌≡◌": "std.Path", "sym": "std.Path", "refl": "std.Path",
-    "ap": "std.Path",
+    "ap": "std.Path", "subst": "std.Path", "◌∙◌": "std.Path",
     # native.Rat (ℚ — `fractions.Fraction`); operator/lemma names that
     # collide with native.Int's come in under `_IMPORT_ALIAS` `r*`.
     "ℚ": "native.Rat", "of_int": "native.Rat", "fraction": "native.Rat",
@@ -148,6 +148,17 @@ _IMPORT_ALIAS = {
     "rinv_zero": ("native.Rat", "inv-zero"),
     "rof_int_hom": ("native.Rat", "of_int_hom"),
 }
+
+# Infix spelling -> antt name, for `tactics=`/`unfolds=` import scanning:
+# `a ∙ b` in tactic text uses `◌∙◌`, `x ≤ y` uses `◌≤◌`, etc. The word
+# tokenizer drops non-word characters, so operator names would never
+# get their `use` line otherwise. First `◌…◌` entry per inner wins —
+# the ℤ `◌≤◌` beats the native-ℕ alias, which comes in `r`-/`ₙ`-spelled.
+_OPERATOR_INNERS: dict[str, str] = {}
+for _n in (*_MODULE_OF, *_IMPORT_ALIAS):
+    if _n.startswith("◌") and _n.endswith("◌") and len(_n) > 2:
+        _OPERATOR_INNERS.setdefault(_n[1:-1], _n)
+del _n
 
 _FLOAT_BINOP_FN = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
 _FLOAT_CMP_FN = {"<": "lt", "<=": "le", ">": "lt", ">=": "le", "==": "eq", "!=": "ne"}
@@ -749,14 +760,22 @@ class _Renderer:
         """`pa.antt` decls to name on this spec's `unfolding` line:
         direct references plus references inside called functions'
         contracts (callee requires/ensures are instantiated into this
-        spec's `let` bindings) and inside applied @pa.spec bodies."""
+        spec's `let` bindings) and inside applied @pa.spec bodies —
+        plus the function's own `unfolds=` names (emitted verbatim:
+        `lib.mod.decl` resolves through the mounts; a bare name already
+        known to the name tables gets its `use` import)."""
         trees = [*fn.requires, *fn.ensures]
         for callee in fn.calls:
             cf = self.ctx.module_fns.get(callee)
             if cf is not None:
                 trees += [*cf.requires, *cf.ensures]
         trees += self._spec_bodies(trees)
-        return _ext_decls(*trees)
+        out = _ext_decls(*trees)
+        for name in fn.unfolds:
+            self.ctx.use(name)  # type: ignore[union-attr]
+            if name not in out:
+                out.append(name)
+        return out
 
     def _spec_bodies(self, trees: list[Expr]) -> list[Expr]:
         """Bodies of the @pa.spec/@pa.lemma abbrevs applied in `trees`
@@ -809,6 +828,14 @@ class _Renderer:
             mod = lemma_mods.get(tok)
             if mod is not None:
                 self.ctx.use_ext(mod, tok)
+        # Operator infix spellings (`a ∙ b`, `x ≤ y`): the token loop
+        # above drops non-word characters, so scan for the inner parts
+        # of `◌…◌` names separately.
+        for inner, name in _OPERATOR_INNERS.items():
+            if re.search(
+                rf"(?<![\w'\-]){re.escape(inner)}(?![\w'\-])", text
+            ):
+                self.ctx.use(name)
 
     def render_spec_decl(
         self,
@@ -2771,9 +2798,14 @@ class _Renderer:
             final = "tt"
         elif fn.tactics is not None:
             # `tactics=` on @pa.contract: the verbatim `first_of` argument
-            # list replaces the default cascade.
+            # list replaces the default cascade — or, with `term=`, the
+            # whole verbatim proof term (`first_of` holds no raw terms).
             self._register_tactic_imports(fn.tactics)
-            final = f"first_of ({fn.tactics})"
+            final = (
+                fn.tactics
+                if fn.tactics_term
+                else f"first_of ({fn.tactics})"
+            )
         else:
             def _cascade() -> str:
                 sets = ["linear"]
@@ -3888,6 +3920,53 @@ def _resolve_antt_ref(path: Path) -> tuple[str, str, str]:
     return str(proj), name, module
 
 
+def _ensure_lib_mounts(proj: Path, antt_home: str) -> None:
+    """Satisfy a `pa.antt` library's mounts against the AnTT home.
+
+    Spec libraries typically declare `"std": "lib"` / `"native":
+    "lib/native"` — the bundled lib lives under the AnTT home, not in
+    the user's project, so the `lib` dir only exists if someone linked
+    it by hand. For each mount whose relative path doesn't resolve under
+    the project but does under `antt_home`, create a symlink there
+    (absolute target — nothing user-specific enters the project tree).
+    A mount that resolves nowhere raises with the convention spelled
+    out, instead of failing deep inside `antt` with a mount error.
+    """
+    cfg_path = proj / "antt-project.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    mounts = cfg.get("mounts")
+    if not isinstance(mounts, dict):
+        return
+    # Shortest paths first: a `lib/native` mount is covered once `lib`
+    # is linked.
+    items = sorted(
+        mounts.items(),
+        key=lambda kv: len(PurePosixPath(str(kv[1])).parts),
+    )
+    for mname, mpath in items:
+        if not isinstance(mpath, str) or Path(mpath).is_absolute():
+            continue
+        target = proj / mpath
+        if target.exists():
+            continue
+        home_dir = Path(antt_home) / mpath
+        if not home_dir.exists():
+            raise PyanttError(
+                f"`pa.antt` library {cfg_path} mounts `{mname}` at "
+                f"`{mpath}`, which exists neither in the project nor "
+                f"under the AnTT home ({antt_home}) — create the mount "
+                "(e.g. a `lib` symlink to the AnTT home's `lib/`) or "
+                "fix the library's antt-project.json"
+            )
+        if target.is_symlink():
+            target.unlink()  # stale link from an earlier AnTT home
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(home_dir.resolve())
+
+
 def _find_ieee(antt_home: str) -> Path:
     """Locate the vendored `RattleIeee` project.
 
@@ -3954,6 +4033,7 @@ def render_project(
             if ref.path in ref_mods:
                 continue
             root, lib, module = _resolve_antt_ref(Path(ref.path))
+            _ensure_lib_mounts(Path(root), antt_home)
             ref_mods[ref.path] = module
             prev = ext_mounts.get(lib)
             if prev is None:

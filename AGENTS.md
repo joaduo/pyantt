@@ -271,8 +271,17 @@ user decision.
   external decl) and registers it as an always-on tactic entry in every
   generated proof of the module; `@pa.contract(tactics=pa.tactics("…"))`
   replaces a spec proof's `first_of` argument list verbatim (not
-  supported on recursive functions). See `docs/subset.md` §1 and
-  `examples/spec_library.py`.
+  supported on recursive functions); `pa.tactics(term="…")` instead
+  emits the text as the whole proof expression — `first_of` admits
+  tactic calls only, so raw proof terms (`subst`-chains over `≡`)
+  need `term=`; `@pa.contract(unfolds=
+  pa.unfolds("a", "b.c"))` appends decl names to the spec's `unfolding`
+  lines (dotted names resolve through mounts; bare names in the name
+  tables get their `use` import). `pa.antt`-mounted libraries whose
+  relative mounts don't resolve (`"std": "lib"`) get a `lib` symlink
+  into the AnTT home (`_ensure_lib_mounts`) — an unresolvable mount is
+  a `PyanttError`, not a cryptic `antt` failure. See `docs/subset.md`
+  §1 and `examples/spec_library.py`.
 - A nonlinear channel sits next to the cascade: a
   `×`-conjunct whose int terms multiply or power two non-constant
   subterms (`_has_nonlinear_int` — `x*2` stays linear, descent stops
@@ -425,7 +434,9 @@ user decision.
   no `if`) → `forall` IR node, rendered `(i : ℤ) → lo ≤ i → i < hi → P`.
   Element form desugars to the index domain `0 ≤ i < len xs` with `x`
   bound to the `get_or` payload; under a bound index `i`, `v.xs[i]` is
-  also `get_or` (INT), not `get_elem?`. Bound vars live in
+  also `get_or` (INT), not `get_elem?` — and so are literal-offset
+  reads `v.xs[i ± k]` / `v.xs[k + i]` (`_bounded_index`; any other
+  bound-name index shape is a loud error). Bound vars live in
   `ctx.bound`; `result` renders via `ctx.result_args` (separate from
   `param_names`, which forall binders temporarily join). `any` genexps
   and bare genexps are rejected. Cascade closes linear/same-list goals

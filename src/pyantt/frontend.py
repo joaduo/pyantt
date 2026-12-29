@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import re
 from pathlib import Path
 from typing import Iterable
 
@@ -205,7 +206,10 @@ def _build_unit(
     """The old `parse_file` body: signatures first, decls in source
     order — against `bindings`/`pkg` instead of a bare file."""
     warn = pkg.warnings.warner(path)
-    module_aliases, contract_names, spec_names, lemma_names, tactics_names = _pyantt_names(tree)
+    (
+        module_aliases, contract_names, spec_names, lemma_names,
+        tactics_names, unfolds_names,
+    ) = _pyantt_names(tree)
     # Record classes (`NamedTuple` / `@dataclass(frozen=True)`): usable
     # names map to `Ty`s, unusable ones to rejection messages.
     records = _record_types(tree, name, bindings, pkg, warn)
@@ -306,7 +310,7 @@ def _build_unit(
             unit.decls.append(
                 _extract_function(
                     node, deco, module_aliases, frozenset(var_aliases),
-                    tactics_names, unit, pkg, warn,
+                    tactics_names, unfolds_names, unit, pkg, warn,
                 )
             )
             continue
@@ -506,15 +510,17 @@ def _var_alias(node: ast.stmt, module_aliases: frozenset[str]) -> str | None:
 
 
 def _pyantt_names(tree: ast.Module) -> tuple[
-    frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str]
+    frozenset[str], frozenset[str], frozenset[str], frozenset[str],
+    frozenset[str], frozenset[str],
 ]:
     """Names that refer to the pyantt module / its `contract`, `spec`,
-    `lemma` and `tactics` attributes."""
+    `lemma`, `tactics` and `unfolds` attributes."""
     module_aliases: set[str] = set()
     contract_names: set[str] = set()
     spec_names: set[str] = set()
     lemma_names: set[str] = set()
     tactics_names: set[str] = set()
+    unfolds_names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -530,9 +536,12 @@ def _pyantt_names(tree: ast.Module) -> tuple[
                     lemma_names.add(alias.asname or "lemma")
                 elif alias.name == "tactics":
                     tactics_names.add(alias.asname or "tactics")
+                elif alias.name == "unfolds":
+                    unfolds_names.add(alias.asname or "unfolds")
     return (
         frozenset(module_aliases), frozenset(contract_names),
         frozenset(spec_names), frozenset(lemma_names), frozenset(tactics_names),
+        frozenset(unfolds_names),
     )
 
 
@@ -1087,6 +1096,7 @@ def _extract_function(
     module_aliases: frozenset[str],
     var_aliases: frozenset[str],
     tactics_names: frozenset[str],
+    unfolds_names: frozenset[str],
     unit: _Unit,
     pkg: _Package,
     warn: Warn | None = None,
@@ -1129,9 +1139,12 @@ def _extract_function(
         loc, unit.records, unit.bindings, pkg, warn,
     )
 
-    requires_asts, ensures_asts, decreases_ast, tactics, invariant_items, measure_ast = (
-        _contract_args(deco, module_aliases, tactics_names, loc)
-    )
+    (
+        requires_asts, ensures_asts, decreases_ast, tactics_arg, unfolds,
+        invariant_items, measure_ast,
+    ) = _contract_args(deco, module_aliases, tactics_names, unfolds_names, loc)
+    tactics = tactics_arg[0] if tactics_arg is not None else None
+    tactics_term = tactics_arg[1] if tactics_arg is not None else False
 
     decreases_ir: Expr | None = None
     if decreases_ast is not None:
@@ -1309,6 +1322,8 @@ def _extract_function(
         decreases=decreases_ir,
         asserts=tuple(body_compiler.asserts),
         tactics=tactics,
+        tactics_term=tactics_term,
+        unfolds=tuple(unfolds),
         loc=loc,
         module=unit.name,
         records={n: t for n, t in unit.records.items() if isinstance(t, Ty)},
@@ -1346,12 +1361,14 @@ def _contract_args(
     deco: ast.Call,
     module_aliases: frozenset[str],
     tactics_names: frozenset[str],
+    unfolds_names: frozenset[str],
     loc: Loc,
 ) -> tuple[
     list[ast.expr],
     list[ast.expr],
     ast.expr | None,
-    str | None,
+    tuple[str, bool] | None,
+    list[str],
     list[tuple[str, ast.expr]],
     ast.expr | None,
 ]:
@@ -1363,7 +1380,9 @@ def _contract_args(
     int-sorted measure expression (not a clause) for recursive functions.
     `tactics=` is a verbatim `first_of` argument list — a string literal
     or `pa.tactics("...", "...")` — replacing the default cascade in the
-    function's spec proof. `invariants={label: prop}` names `while` loop
+    function's spec proof. `unfolds=` names extra decls for the spec's
+    `unfolding` line — a string literal or `pa.unfolds("a", "b.c", ...)`.
+    `invariants={label: prop}` names `while` loop
     invariants (matched to statements in source order); `measure=` is a
     single int-sorted expression (one `while`) or a `{label: expr}` dict
     keyed by the same labels — each is a contract expression, read from
@@ -1372,7 +1391,8 @@ def _contract_args(
     requires_clauses: list[ast.expr] = []
     ensures_clauses: list[ast.expr] = []
     decreases: ast.expr | None = None
-    tactics: str | None = None
+    tactics: tuple[str, bool] | None = None
+    unfolds: list[str] | None = None
     invariants: list[tuple[str, ast.expr]] | None = None
     measure: ast.expr | None = None
     for arg in deco.args:
@@ -1380,12 +1400,13 @@ def _contract_args(
         (requires_clauses if kind == "requires" else ensures_clauses).extend(exprs)
     for kw in deco.keywords:
         if kw.arg not in (
-            "requires", "ensures", "decreases", "tactics",
+            "requires", "ensures", "decreases", "tactics", "unfolds",
             "invariants", "measure",
         ):
             raise PyanttError(
                 f"unknown @pyantt.contract argument `{kw.arg}` (expected "
-                "requires=/ensures=/decreases=/tactics=/invariants=/measure=)",
+                "requires=/ensures=/decreases=/tactics=/unfolds="
+                "invariants=/measure=)",
                 Loc.from_node(kw),
             )
         if kw.arg == "decreases":
@@ -1406,6 +1427,13 @@ def _contract_args(
                 kw.value, module_aliases, tactics_names, Loc.from_node(kw)
             )
             continue
+        if kw.arg == "unfolds":
+            if unfolds is not None:
+                raise PyanttError("duplicate `unfolds=` argument", Loc.from_node(kw))
+            unfolds = _parse_unfolds(
+                kw.value, module_aliases, unfolds_names, Loc.from_node(kw)
+            )
+            continue
         if kw.arg == "invariants":
             if invariants is not None:
                 raise PyanttError("duplicate `invariants=` argument", Loc.from_node(kw))
@@ -1419,8 +1447,8 @@ def _contract_args(
         target = requires_clauses if kw.arg == "requires" else ensures_clauses
         target.extend(_clause_exprs(kw.value, Loc.from_node(kw)))
     return requires_clauses, ensures_clauses, decreases, tactics, (
-        invariants or []
-    ), measure
+        unfolds or []
+    ), (invariants or []), measure
 
 
 def _label_keys(node: ast.Dict, what: str, loc: Loc) -> list[tuple[str, ast.expr]]:
@@ -1469,6 +1497,11 @@ def _measure_map(node: ast.Dict) -> dict[str, ast.expr]:
 
 
 _TACTICS_BANNED = set("\n\r\t;\"'`{}[]\\=")
+# A `term=` proof is emitted as the whole proof expression, not wrapped
+# in `first_of (…)` — `=`/`(`/`)` are legitimate term syntax (`let`,
+# applications), so the ban list only bars text that could escape the
+# expression position.
+_TERM_BANNED = set("\n\r\t;\"'`{}[]\\")
 
 
 def _parse_tactics(
@@ -1476,9 +1509,13 @@ def _parse_tactics(
     module_aliases: frozenset[str],
     tactics_names: frozenset[str],
     loc: Loc,
-) -> str:
+) -> tuple[str, bool]:
     """`tactics="omega (…), grind (…)"` or `tactics=pa.tactics("...", ...)`
-    -> the verbatim `first_of` argument list text."""
+    -> (the verbatim `first_of` argument list text, False);
+    `pa.tactics(term="<proof>")` -> (the verbatim proof *term*, True) —
+    emitted as the whole proof expression, for proofs that aren't tactic
+    calls at all (`subst`-chains over `≡`, which `first_of` can't hold)."""
+    term = False
     if isinstance(value, ast.Constant) and isinstance(value.value, str):
         text = value.value
     elif isinstance(value, ast.Call):
@@ -1496,11 +1533,6 @@ def _parse_tactics(
                 "`tactics=` must be a string literal or `pa.tactics(\"...\")`",
                 Loc.from_node(value),
             )
-        if value.keywords:
-            raise PyanttError(
-                "`pa.tactics` takes positional string arguments only",
-                Loc.from_node(value),
-            )
         parts: list[str] = []
         for a in value.args:
             if not (isinstance(a, ast.Constant) and isinstance(a.value, str)):
@@ -1509,7 +1541,36 @@ def _parse_tactics(
                     Loc.from_node(a),
                 )
             parts.append(a.value)
-        text = ", ".join(parts)
+        for kw in value.keywords:
+            if kw.arg != "term":
+                raise PyanttError(
+                    f"unknown `pa.tactics` argument `{kw.arg}` "
+                    "(expected `term=`)",
+                    Loc.from_node(kw),
+                )
+            if term:
+                raise PyanttError(
+                    "duplicate `term=` argument", Loc.from_node(kw)
+                )
+            if not (
+                isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                raise PyanttError(
+                    "`pa.tactics(term=…)` must be a string literal",
+                    Loc.from_node(kw.value),
+                )
+            text = kw.value.value
+            term = True
+        if term:
+            if parts:
+                raise PyanttError(
+                    "`pa.tactics` takes positional entries or `term=`, "
+                    "not both",
+                    Loc.from_node(value),
+                )
+        else:
+            text = ", ".join(parts)
     else:
         raise PyanttError(
             "`tactics=` must be a string literal or `pa.tactics(\"...\")`",
@@ -1517,7 +1578,23 @@ def _parse_tactics(
         )
     text = text.strip()
     if not text:
-        raise PyanttError("`tactics=` is an empty tactic list", loc)
+        raise PyanttError(
+            "`tactics=` is an empty tactic list"
+            if not term
+            else "`pa.tactics(term=…)` is an empty proof",
+            loc,
+        )
+    if term:
+        for ch in text:
+            if ch in _TERM_BANNED:
+                raise PyanttError(
+                    f"`pa.tactics(term=…)` contains a forbidden character "
+                    f"{ch!r} — it is emitted verbatim into the .antt file",
+                    loc,
+                )
+        if len(text) > 2000:
+            raise PyanttError("`pa.tactics(term=…)` is too long", loc)
+        return text, True
     depth = 0
     for ch in text:
         if ch == "(":
@@ -1536,7 +1613,73 @@ def _parse_tactics(
         raise PyanttError("`tactics=` has unbalanced parentheses", loc)
     if len(text) > 2000:
         raise PyanttError("`tactics=` is too long", loc)
-    return text
+    return text, False
+
+
+def _parse_unfolds(
+    value: ast.expr,
+    module_aliases: frozenset[str],
+    unfolds_names: frozenset[str],
+    loc: Loc,
+) -> list[str]:
+    """`unfolds="a b.c"` or `unfolds=pa.unfolds("a", "b.c", ...)` ->
+    decl names appended to the spec's `unfolding` line. Names are
+    emitted verbatim: a dotted `lib.mod.decl` resolves through the
+    mounts, a bare name must be imported or declared in the generated
+    module."""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        texts = [value.value]
+    elif isinstance(value, ast.Call):
+        func = value.func
+        is_unfolds = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "unfolds"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in module_aliases
+        ) or (
+            isinstance(func, ast.Name) and func.id in unfolds_names
+        )
+        if not is_unfolds:
+            raise PyanttError(
+                '`unfolds=` must be a string literal or `pa.unfolds("…")`',
+                Loc.from_node(value),
+            )
+        if value.keywords:
+            raise PyanttError(
+                "`pa.unfolds` takes positional string arguments only",
+                Loc.from_node(value),
+            )
+        texts = []
+        for a in value.args:
+            if not (isinstance(a, ast.Constant) and isinstance(a.value, str)):
+                raise PyanttError(
+                    "`pa.unfolds` arguments must be string literals",
+                    Loc.from_node(a),
+                )
+            texts.append(a.value)
+    else:
+        raise PyanttError(
+            '`unfolds=` must be a string literal or `pa.unfolds("…")`',
+            Loc.from_node(value),
+        )
+    names: list[str] = []
+    for text in texts:
+        for tok in re.split(r"[\s,]+", text.strip()):
+            if not tok:
+                continue
+            for ch in tok:
+                if ch in _TACTICS_BANNED or ch in "()":
+                    raise PyanttError(
+                        f"`unfolds=` name {tok!r} contains a forbidden "
+                        f"character {ch!r} — it is emitted verbatim into "
+                        "the .antt file",
+                        loc,
+                    )
+            if tok not in names:
+                names.append(tok)
+    if not names:
+        raise PyanttError("`unfolds=` names no declarations", loc)
+    return names
 
 
 def _clause_exprs(value: ast.expr, loc: Loc) -> list[ast.expr]:

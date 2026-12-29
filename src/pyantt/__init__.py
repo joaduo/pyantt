@@ -8,7 +8,7 @@ interpreted as a logical formula, not evaluated.
 
 from __future__ import annotations
 
-__all__ = ["contract", "pa", "var", "requires", "ensures", "antt", "spec", "lemma", "tactics"]
+__all__ = ["contract", "pa", "var", "requires", "ensures", "antt", "spec", "lemma", "tactics", "unfolds"]
 __version__ = "0.1.0"
 
 
@@ -111,8 +111,18 @@ def lemma(func=None, **_kwargs):
 def tactics(*args: object, **_kwargs) -> _Symbol:
     """`pa.tactics("omega (linear), grind (linear, my_lemma)")` — the
     `first_of` argument list used instead of the default cascade for a
-    `@pa.contract(tactics=…)` spec proof."""
+    `@pa.contract(tactics=…)` spec proof; `pa.tactics(term="…")` emits
+    the whole proof expression verbatim instead (`first_of` admits
+    tactic calls only, so raw proof terms need `term=`)."""
     return _Symbol("pa.tactics(...)")
+
+
+def unfolds(*args: object, **_kwargs) -> _Symbol:
+    """`pa.unfolds("native.Rat.computes", "my_lemma")` — declaration
+    names appended to the `@pa.contract(unfolds=…)` spec's `unfolding`
+    line (dotted `lib.mod.decl` names resolve through the project
+    mounts)."""
+    return _Symbol("pa.unfolds(...)")
 
 
 pa = _PaModule()
@@ -120,6 +130,7 @@ pa.contract = contract  # type: ignore[attr-defined]
 pa.spec = spec  # type: ignore[attr-defined]
 pa.lemma = lemma  # type: ignore[attr-defined]
 pa.tactics = tactics  # type: ignore[attr-defined]
+pa.unfolds = unfolds  # type: ignore[attr-defined]
 
 # `pa.var.<name>` / `v = pa.var` aliases and the `pa.requires(...)` /
 # `pa.ensures(...)` clause constructors must evaluate when the decorated

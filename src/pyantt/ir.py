@@ -669,8 +669,17 @@ class Function:
     asserts: tuple[tuple[Expr, tuple[tuple[Expr, bool], ...]], ...] = ()
     # `tactics=` on @pa.contract: the verbatim `first_of (...)` argument
     # list replacing the default `omega (…), grind (…)` cascade in the
-    # function's public spec proof (None = default cascade).
+    # function's public spec proof (None = default cascade). With
+    # `tactics_term` set (`pa.tactics(term="…")`) it is instead the whole
+    # verbatim proof term — for proofs that aren't tactic calls
+    # (`first_of` admits no raw terms, e.g. a `subst`-chain over `≡`).
     tactics: str | None = None
+    tactics_term: bool = False
+    # `unfolds=` on @pa.contract: extra decl names appended to this
+    # function's spec `unfolding` lines (`pa.unfolds("a", "b.c")`) — how
+    # Python names an unfoldable decl like `native.Rat.computes` that the
+    # generator doesn't collect itself.
+    unfolds: tuple[str, ...] = ()
     loc: Loc | None = None
     module: str = ""
     # The module's usable record types (`NamedTuple`/`@dataclass(frozen=True)`

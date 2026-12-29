@@ -568,6 +568,37 @@ def list_slice(
     )
 
 
+def _int_constant(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    )
+
+
+def _bounded_index(node: ast.expr, bound: dict[str, Expr]) -> bool:
+    """Is `node` a bound name plus a literal offset — `i`, `i + k`,
+    `i - k` or `k + i` where `i` is bound by an enclosing quantifier?"""
+    if isinstance(node, ast.Name):
+        return node.id in bound
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub))):
+        return False
+    left, right = node.left, node.right
+    if isinstance(node.op, ast.Add) and _int_constant(left):
+        return isinstance(right, ast.Name) and right.id in bound
+    return (
+        isinstance(left, ast.Name)
+        and left.id in bound
+        and _int_constant(right)
+    )
+
+
+def _uses_bound(node: ast.expr, bound: dict[str, Expr]) -> bool:
+    return any(
+        isinstance(sub, ast.Name) and sub.id in bound for sub in ast.walk(node)
+    )
+
+
 def tuple_index(node: ast.expr, ty: Ty, loc: Loc) -> int:
     """`t[<int literal>]` -> a projection index into a TUPLE `ty`."""
     if (
@@ -754,22 +785,28 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                     "(`xs[i]` is `get_elem? xs (up i)` — `up` clamps at 0)",
                     Loc.from_node(node.slice),
                 )
-            if (
-                idx.kind == "var"
-                and str(idx.value) in ctx.bound
-                and inner.ty.args
-            ):
-                # `xs[i]` under a bounded quantifier whose `i` is bound:
-                # the domain guard `lo ≤ i < hi` is meant to keep the
-                # index in range, so the element itself is what's being
-                # talked about — read the `get_or` payload (a dead value
-                # where out of range) rather than `get_elem?`'s `Option`.
-                elem_ty = inner.ty.args[0]
-                return Expr(
-                    "getor", elem_ty.sort,
-                    children=(inner, idx, dead_expr(elem_ty)), loc=loc,
-                    ty=elem_ty,
-                )
+            if inner.ty.args:
+                if _bounded_index(node.slice, ctx.bound):
+                    # `xs[i]` / `xs[i + k]` / `xs[i - k]` / `xs[k + i]`
+                    # under a bounded quantifier whose `i` is bound: the
+                    # domain guard `lo ≤ i < hi` is meant to keep the
+                    # index in range, so the element itself is what's
+                    # being talked about — read the `get_or` payload (a
+                    # dead value where out of range) rather than
+                    # `get_elem?`'s `Option`.
+                    elem_ty = inner.ty.args[0]
+                    return Expr(
+                        "getor", elem_ty.sort,
+                        children=(inner, idx, dead_expr(elem_ty)), loc=loc,
+                        ty=elem_ty,
+                    )
+                if _uses_bound(node.slice, ctx.bound):
+                    raise PyanttError(
+                        "a bound index may only occur in a list subscript "
+                        "as `xs[i]`, `xs[i + k]`, `xs[i - k]` or "
+                        "`xs[k + i]` for an integer literal `k`",
+                        Loc.from_node(node.slice),
+                    )
             elem = inner.ty.args[0] if inner.ty.args else None
             return Expr(
                 "getelem", Sort.OPTION, children=(inner, idx), loc=loc,

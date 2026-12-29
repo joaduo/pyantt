@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from pyantt import backend
@@ -4089,6 +4091,106 @@ def f(xs: list[int]) -> int:
     assert elem.children[1].kind == "var" and elem.children[1].value == "i"
 
 
+def test_forall_bounded_index_offset(tmp_path):
+    """`xs[i + k]` / `xs[i - k]` / `xs[k + i]` under a bound `i` read the
+    `get_or` payload with the offset index — the adjacent-pair sortedness
+    shape (`xs[i] <= xs[i + 1]`)."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] <= v.xs[i + 1] for i in pa.range(pa.len(v.xs) - 1)))
+def f(xs: list[int]) -> list[int]:
+    return xs
+"""))
+    q = fns[0].ensures[0]
+    body = q.children[2]
+    left, right = body.children
+    assert left.kind == "getor" and left.children[1].kind == "var"
+    idx = right.children[1]
+    assert right.kind == "getor" and idx.kind == "binop" and idx.value == "+"
+    assert idx.children[0].kind == "var" and idx.children[0].value == "i"
+    assert idx.children[1].kind == "const" and idx.children[1].value == 1
+
+
+def test_forall_bounded_index_minus_and_leading_const(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(
+    v.xs[i - 1] <= v.xs[1 + i]
+    for i in pa.range(1, pa.len(v.xs) - 1)
+))
+def f(xs: list[int]) -> list[int]:
+    return xs
+"""))
+    body = fns[0].ensures[0].children[2]
+    left, right = body.children
+    assert left.kind == "getor" and left.children[1].value == "-"
+    assert right.kind == "getor" and right.children[1].value == "+"
+    assert right.children[1].children[0].kind == "const"
+
+
+def test_forall_complex_index_rejected(tmp_path):
+    """A bound name under any other index shape is a loud error, not a
+    silent `get_elem?`."""
+    with pytest.raises(PyanttError, match="a bound index"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i * 2] >= 0 for i in pa.range(3)))
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
+def test_forall_mixed_index_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="a bound index"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i + v.j] >= 0 for i in pa.range(3)))
+def f(xs: list[int], j: int) -> int:
+    return 0
+"""))
+
+
+def test_forall_offset_index_render(tmp_path):
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=all(v.xs[i] <= v.xs[i + 1] for i in pa.range(pa.len(v.xs) - 1)))
+def f(xs: list[int]) -> list[int]:
+    return xs
+"""))
+    antt = backend.render_project(fns, antt_home="/tmp/antt")["src/example.antt"]
+    assert "lget_or (xs) (up (i))" in antt
+    assert "lget_or (xs) (up ((i + 𝟙)))" in antt
+
+
+def test_unbound_offset_index_stays_option(tmp_path):
+    """`xs[j + 1]` with a *parameter* `j` (no bound `i`) keeps the
+    `get_elem?` Option shape — only bound indices get the payload."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.xs[pa.var.j + 1] == 5)
+def f(xs: list[int], j: int) -> int:
+    return 0
+"""))
+    sub = fns[0].ensures[0].children[0]
+    assert sub.kind == "getelem" and sub.sort is Sort.OPTION
+
+
 def test_forall_two_arg_range(tmp_path):
     fns = parse_file(write(tmp_path, """
 import pyantt as pa
@@ -5223,6 +5325,187 @@ def f(n: int) -> int:
         return 0
     return f(n - 1)
 """))
+
+
+def test_tactics_term_emission(tmp_path):
+    """`pa.tactics(term=…)` emits the proof verbatim — no `first_of`
+    wrapper (which admits tactic calls only, no raw terms)."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0,
+             tactics=pa.tactics(term="subst (λ x. rle x y) e p"))
+def f(x: int) -> int:
+    return x * x
+"""))
+    fn = decls[0]
+    assert fn.tactics == "subst (λ x. rle x y) e p"
+    assert fn.tactics_term
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "f_spec x = subst (λ x. rle x y) e p" in antt
+    assert "first_of" not in antt
+    # names in the term still get their `use` imports
+    assert "from std.Path use subst" in antt
+
+
+def test_tactics_term_allows_equals(tmp_path):
+    """Term mode permits `let … = … in …` — `=` is banned only in the
+    `first_of` argument list."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0,
+             tactics=pa.tactics(term="let e : T = p in q"))
+def f(x: int) -> int:
+    return x * x
+"""))
+    assert decls[0].tactics == "let e : T = p in q"
+
+
+def test_tactics_term_with_positional_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="or `term=`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, tactics=pa.tactics("omega (linear)", term="p"))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_tactics_term_banned_char_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="forbidden character"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, tactics=pa.tactics(term="p; q"))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_tactics_term_empty_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="empty proof"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, tactics=pa.tactics(term=" "))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_unfolds_kwarg_emission(tmp_path):
+    """`unfolds=pa.unfolds(...)` names land on the spec's `unfolding`
+    line, after the collected `pa.antt` decls."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0,
+             unfolds=pa.unfolds("native.Rat.computes", "my_extra"))
+def f(x: int) -> int:
+    return x * x
+"""))
+    fn = decls[0]
+    assert fn.unfolds == ("native.Rat.computes", "my_extra")
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "unfolding f native.Rat.computes my_extra" in antt
+
+
+def test_unfolds_plain_string(tmp_path):
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, unfolds="native.Rat.computes my_extra")
+def f(x: int) -> int:
+    return x
+"""))
+    assert decls[0].unfolds == ("native.Rat.computes", "my_extra")
+
+
+def test_unfolds_from_import(tmp_path):
+    decls = parse_file(write(tmp_path, """
+from pyantt import contract, unfolds
+
+@contract(ensures=True, unfolds=unfolds("a", "b.c"))
+def f(x: int) -> int:
+    return x
+"""))
+    assert decls[0].unfolds == ("a", "b.c")
+
+
+def test_unfolds_known_name_imports(tmp_path):
+    """A bare name the name tables know gets its `use` import."""
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result >= 0, unfolds="radd_mono")
+def f(x: int) -> int:
+    return x * x
+"""))
+    antt = backend.render_project(decls, antt_home="/tmp/antt")["src/example.antt"]
+    assert "unfolding f radd_mono" in antt
+    assert "from native.Rat use add_mono as radd_mono" in antt
+
+
+def test_unfolds_banned_char_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="forbidden"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, unfolds="a(b)")
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_unfolds_empty_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="no declarations"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=True, unfolds=" ")
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_antt_lib_mount_auto_linked(tmp_path):
+    """A `pa.antt` library whose `"std": "lib"` mount doesn't resolve
+    gets a `lib` symlink into the AnTT home — the banking `specs/lib`
+    convention, automated."""
+    lib = _spec_lib(tmp_path)
+    cfg = json.loads((lib / "antt-project.json").read_text())
+    cfg["mounts"] = {"std": "lib", "native": "lib/native"}
+    (lib / "antt-project.json").write_text(json.dumps(cfg))
+    home = tmp_path / "antt"
+    (home / "lib" / "native").mkdir(parents=True)
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.antt("specs/src/root.antt", "p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    backend.render_project(decls, antt_home=str(home))
+    link = lib / "lib"
+    assert link.is_symlink() and link.resolve() == (home / "lib").resolve()
+
+
+def test_antt_lib_mount_unresolvable_rejected(tmp_path):
+    lib = _spec_lib(tmp_path)
+    cfg = json.loads((lib / "antt-project.json").read_text())
+    cfg["mounts"] = {"std": "lib"}
+    (lib / "antt-project.json").write_text(json.dumps(cfg))
+    decls = parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.antt("specs/src/root.antt", "p")(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+    with pytest.raises(PyanttError, match="mounts"):
+        backend.render_project(decls, antt_home=str(tmp_path / "nowhere"))
 
 
 def test_pa_spec_docstring_ok(tmp_path):
