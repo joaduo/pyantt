@@ -298,6 +298,13 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   anttref  value: AnttRef(path, decl), children: arg Exprs —
 #            `pa.antt(path, decl)(args)`: a declaration in an external
 #            `.antt` file, emitted verbatim (`decl args…`); sort PROP
+#   lfold    value: "r" | "l", children: (src, init, step) — a
+#            `foldr`/`foldl` application over a list; `step`'s free
+#            `var`s are the LFOLD_ELEM/LFOLD_ACC sentinels, rendered as
+#            the `(λ x a. step)` binders (`foldr` is `λ x a`, `foldl`
+#            `λ a x`). `pa.sum(xs)` builds the `x + a` step; the
+#            backend reuses the node for the `E_j`/`F_j` fold
+#            characterizations it feeds the cascade.
 
 
 @dataclasses.dataclass(frozen=True)
@@ -497,6 +504,12 @@ LOOP_REST = "rest"  # the tail binder of `for x in xs` clauses
 LOOP_SRC = "src"  # the spec's whole-list binder of a `for x in xs` helper
 LOOP_CAP = "cap:"
 LOOP_ACC = "acc:"
+
+# `lfold` (`pa.sum`) step binders — the `var` keys a `foldr`/`foldl`
+# step's element/accumulator read; the backend renders them as the
+# `(λ x a. …)` binders.
+LFOLD_ELEM = "lfold:elem"
+LFOLD_ACC = "lfold:acc"
 
 
 @dataclasses.dataclass(frozen=True)

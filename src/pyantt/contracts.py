@@ -31,6 +31,8 @@ from pathlib import Path
 from .errors import Loc, PyanttError
 from .imports import Import
 from .ir import (
+    LFOLD_ACC,
+    LFOLD_ELEM,
     AnttRef,
     CalleeRef,
     Expr,
@@ -1335,7 +1337,7 @@ def _translate_var_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
 def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     if attr in (
         "old", "all", "any", "some", "is_some", "is_none", "len",
-        "abs", "min", "max", "range",
+        "abs", "min", "max", "range", "sum",
     ):
         raise PyanttError(f"`pa.{attr}` must be called: `pa.{attr}(...)`", loc)
     if attr == "antt":
@@ -1355,7 +1357,7 @@ def _translate_module_attr(attr: str, loc: Loc, ctx: ContractContext) -> Expr:
     raise PyanttError(
         f"unknown contract symbol `pa.{attr}`; expected `var`, `old`, `all`, `any`, "
         "`some`, `is_some`, `is_none`, `none`, `len`, `abs`, `min`, `max`, `antt`, "
-        "`range`, `requires` or `ensures` — parameters live under `pa.var`",
+        "`range`, `sum`, `requires` or `ensures` — parameters live under `pa.var`",
         loc,
     )
 
@@ -1387,7 +1389,7 @@ def _check_no_result(expr: Expr, loc: Loc) -> None:
 
 _CALLABLE = (
     "only `pa.old(...)`, `pa.all(...)`, `pa.any(...)`, `pa.some(...)`, "
-    "`pa.is_some(...)`, `pa.is_none(...)`, `pa.len(...)`, "
+    "`pa.is_some(...)`, `pa.is_none(...)`, `pa.len(...)`, `pa.sum(...)`, "
     "`pa.abs(...)`/`pa.min(...)`/`pa.max(...)` and "
     "`pa.antt(path, decl)(...)` calls are supported in contracts"
 )
@@ -1708,6 +1710,10 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
         if inner.sort is Sort.PROP:
             raise PyanttError("`pa.some` wraps a value, not a proposition", loc)
         return Expr.some(inner, loc=loc)
+    if kind == "sum":
+        if len(node.args) != 1 or node.keywords:
+            raise PyanttError("`pa.sum` takes exactly one argument", loc)
+        return _pa_sum(node.args[0], ctx, loc)
     if kind in ("abs", "min", "max"):
         if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
             raise PyanttError(f"`pa.{kind}` takes positional arguments only", loc)
@@ -1771,6 +1777,52 @@ def _pa_range_bounds(node: ast.Call, ctx: ContractContext) -> tuple[Expr, Expr]:
     lo = bounds[0] if len(bounds) == 2 else Expr.const(0, loc=loc)
     hi = bounds[-1]
     return lo, hi
+
+
+def _pa_sum(arg: ast.expr, ctx: ContractContext, loc: Loc) -> Expr:
+    """`pa.sum(xs)` -> an `lfold` node — the element sort picks the fold
+    spelling the generated loop characterizations can equate to:
+    int-family elements lower to `foldr (λ x a. x + a) 𝟘` (the `E_j`
+    shadow's `foldr` direction), `fractions.Fraction` to
+    `foldl (λ a x. radd a x) (of_int 𝟘)` (a ℚ accumulator is never
+    affine, so it is always a general `F_j` fold). Other element sorts
+    are rejected loudly rather than silently mis-lowered."""
+    inner = _translate(arg, ctx)
+    if inner.ty is None or not inner.ty.listish or not inner.ty.args:
+        raise PyanttError(
+            "`pa.sum` takes a `list[T]` operand (got "
+            f"{inner.ty.value if inner.ty is not None else inner.sort.value})",
+            Loc.from_node(arg),
+        )
+    elem = inner.ty.args[0]
+    ev = Expr("var", elem.sort, value=LFOLD_ELEM, ty=elem, loc=loc)
+    av = Expr("var", elem.sort, value=LFOLD_ACC, ty=elem, loc=loc)
+    if elem.sort is Sort.INT:
+        # int, `bint`, and `str`/`bytes` (List ℤ of code points); the
+        # sum of bounded ints is a plain `int` (bounds don't survive).
+        step = Expr(
+            "binop", Sort.INT, value="+", children=(ev, av), ty=Ty.INT
+        )
+        return Expr(
+            "lfold", Sort.INT, value="r",
+            children=(inner, Expr.const(0, loc=loc), step), loc=loc, ty=Ty.INT,
+        )
+    if elem.kind == "rat":
+        step = Expr(
+            "binop", Sort.RAT, value="+", children=(av, ev), ty=Ty.RAT
+        )
+        zero = Expr(
+            "ofint", Sort.RAT, children=(Expr.const(0, loc=loc),), ty=Ty.RAT
+        )
+        return Expr(
+            "lfold", Sort.RAT, value="l",
+            children=(inner, zero, step), loc=loc, ty=Ty.RAT,
+        )
+    raise PyanttError(
+        f"`pa.sum` does not support `{elem.value}` elements "
+        "(only `int` and `fractions.Fraction`)",
+        Loc.from_node(arg),
+    )
 
 
 def _is_pa_range(node: ast.expr, ctx: ContractContext) -> bool:

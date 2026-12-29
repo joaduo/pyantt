@@ -308,6 +308,20 @@ v = pa.var  # optional alias, module level, before the def
   (n-ary `pa.min`/`pa.max` fold left-to-right). Note `pa.abs(v.x)` on a
   float is a `cond` term: goals phrased as `v.result == pa.abs(v.x)`
   still fail at NaN, since IEEE `eq` isn't reflexive (§3.3).
+- **`pa.sum(v.xs)` in contracts** names the element sum of a
+  `list`-typed contract operand: `list[int]` (and the other
+  `int`-element listlikes — `bint`, `str`, `bytes`) lowers to
+  `foldr (λ x a. x + a) 𝟘 xs` as a plain `int`; `list[Fraction]`
+  lowers to `foldl (λ a x. radd a x) (of_int 𝟘) xs` at `ℚ`. Other
+  element sorts and non-list operands are rejected. The point of the
+  primitive is naming a *loop-computed* aggregate:
+  `ensures=v.result == pa.sum(v.xs)` over a `for`-accumulator
+  (`s += x`, `s = s + x`) verifies on the default cascade — the spec
+  proof automatically binds the accumulator's `E`-shadow/`F`-fold
+  `≡ foldr`/`≡ foldl` characterization as `en` facts, so no `tactics=`
+  is needed and no generated decl name is required. `pa.sum` is a
+  contract primitive only — it is not a body expression, and unlike
+  Python's builtin `sum` it takes no `start` argument.
 - **External `.antt` declarations**: `pa.antt(path, decl)(args…)` is the
   escape hatch for hand-written AnTT — it emits `decl args…` verbatim as
   a proposition in requires/ensures position

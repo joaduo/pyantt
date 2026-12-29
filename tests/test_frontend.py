@@ -4848,6 +4848,92 @@ def f(x: int) -> int:
 """))
 
 
+def test_contract_pa_sum_int_lowers(tmp_path):
+    """`pa.sum` over `list[int]` lowers to an `lfold` — the `foldr`
+    direction the generated `E` shadow's characterization proves."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(ensures=v.result == pa.sum(v.xs))
+def total(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+"""))
+    eq = fns[0].ensures[0]
+    assert eq.kind == "cmp"
+    rhs = eq.children[1]
+    assert rhs.kind == "lfold" and rhs.value == "r"
+    assert rhs.sort is Sort.INT and rhs.ty is Ty.INT
+    src, init, step = rhs.children
+    assert src.kind == "var" and src.value == "xs"
+    assert init.kind == "const" and init.value == 0
+    assert step.kind == "binop" and step.value == "+"
+
+
+def test_contract_pa_sum_fraction_lowers(tmp_path):
+    """`pa.sum` over `list[Fraction]` lowers to `foldl` — a ℚ acc is a
+    general `F` fold, whose characterization is a `foldl`."""
+    fns = parse_file(write(tmp_path, """
+import pyantt as pa
+from fractions import Fraction
+
+v = pa.var
+
+@pa.contract(ensures=v.result == pa.sum(v.xs))
+def total(xs: list[Fraction]) -> Fraction:
+    s = Fraction(0)
+    for x in xs:
+        s += x
+    return s
+"""))
+    rhs = fns[0].ensures[0].children[1]
+    assert rhs.kind == "lfold" and rhs.value == "l"
+    assert rhs.sort is Sort.RAT
+    _, init, step = rhs.children
+    assert init.kind == "ofint"
+    assert step.kind == "binop" and step.value == "+"
+
+
+def test_contract_pa_sum_non_list_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="list"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.sum(pa.var.x))
+def f(x: int) -> int:
+    return x
+"""))
+
+
+def test_contract_pa_sum_elem_sort_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="pa.sum.*support"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.sum(pa.var.xs))
+def f(xs: list[float]) -> float:
+    s = 0.0
+    for x in xs:
+        s += x
+    return s
+"""))
+
+
+def test_contract_pa_sum_arity_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="exactly one"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.sum())
+def f(xs: list[int]) -> int:
+    return 0
+"""))
+
+
 def test_assert_emits_decl(tmp_path):
     """`assert` produces an `f_assert_i` decl with requires in scope."""
     fns = parse_file(write(tmp_path, """

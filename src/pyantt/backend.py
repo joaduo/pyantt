@@ -19,6 +19,8 @@ from pathlib import Path, PurePosixPath
 
 from .errors import Loc, PyanttError
 from .ir import (
+    LFOLD_ACC,
+    LFOLD_ELEM,
     LOOP_ACC,
     LOOP_CAP,
     LOOP_ELEM,
@@ -576,6 +578,35 @@ class _Renderer:
                 f"drop (up ({self.render(e.children[1])})) "
                 f"({self.render(e.children[0])})"
             )
+        if kind == "lfold":
+            # `pa.sum` / generated fold facts — `foldr (λ x a. step)
+            # init src` / `foldl (λ a x. step) init src`: `step`'s
+            # LFOLD_ELEM/LFOLD_ACC vars render as the λ binders.
+            src, init, step = e.children
+            ctx = self.ctx
+            xb = sanitize("x", self._binder_taken())
+            ab = sanitize("a", self._binder_taken() | {xb})
+            old_e = ctx.param_names.get(LFOLD_ELEM)
+            old_a = ctx.param_names.get(LFOLD_ACC)
+            ctx.param_names[LFOLD_ELEM] = xb
+            ctx.param_names[LFOLD_ACC] = ab
+            try:
+                step_s = self.render(step)
+            finally:
+                if old_e is None:
+                    del ctx.param_names[LFOLD_ELEM]
+                else:
+                    ctx.param_names[LFOLD_ELEM] = old_e
+                if old_a is None:
+                    del ctx.param_names[LFOLD_ACC]
+                else:
+                    ctx.param_names[LFOLD_ACC] = old_a
+            src_s, init_s = self._app_args((src,)), self._app_args((init,))
+            if e.value == "r":
+                ctx.use("foldr")
+                return f"(foldr (λ {xb} {ab}. {step_s}) {init_s} {src_s})"
+            ctx.use("foldl")
+            return f"(foldl (λ {ab} {xb}. {step_s}) {init_s} {src_s})"
         if kind == "oget":
             # `get_or o d` — Option payload extraction for the body-level
             # `==` decider; `d` is a dead value read only under `some`.
@@ -2521,8 +2552,13 @@ class _Renderer:
             assert m_c is not None
             pmap = {p.name: a for p, a in zip(callee.params, s.children)}
             measures.append(_subst_contract(m_c, pmap, s))
+        contract_trees = [*fn.requires, *fn.ensures]
+        sum_lets = any(
+            _expr_has_kind(t, "lfold")
+            for t in [*contract_trees, *self._spec_bodies(contract_trees)]
+        )
         instantiated, loop_lets, loop_goal_exprs, _lfacts = self._collect_sites(
-            clause_body, group, taken
+            clause_body, group, taken, sum_lets
         )
         entries = [
             f"{self.ctx.qual(callee.module, self.ctx.spec_names[callee.ref])} "
@@ -2741,6 +2777,14 @@ class _Renderer:
             return None
         if e.children[0].sort is not Sort.RAT:
             return None
+        # An `lfold` (`pa.sum`) renders as `foldr`/`foldl` — a library
+        # def that computes to its recursor unfolding, so the term never
+        # occurs in what the goal computes to and `rw` refuses it as a
+        # `with` atom.  Such leaves (and feed props carrying them) stay
+        # on the cascade, where `grind`'s congruence closes them from
+        # the `let`-bound characterization facts.
+        if _expr_has_kind(e, "lfold"):
+            return None
         op = str(e.value)
         if op in ("<=", ">="):
             shape = "le"
@@ -2757,6 +2801,13 @@ class _Renderer:
             if shape is None:
                 return None
         elif negs > 2:
+            return None
+        # A literal `x ≡ x` (or its `¬`-forms) rewrites both sides to the
+        # same `var i` — a normal form `reify`/`simp` have no list entry
+        # for.  The cascade closes it by congruence instead.
+        if shape in ("eq", "neq", "nneq") and _expr_eq(
+            e.children[0], e.children[1]
+        ):
             return None
         return shape, (e.children[0], e.children[1])
 
@@ -3020,11 +3071,27 @@ class _Renderer:
             if sh is None:
                 return None
             shapes.append(sh)
+        expanded = [
+            self._rat_expand(t, body)
+            for _, (l, r) in shapes
+            for t in (l, r)
+        ]
         feeds, atoms = self._rat_feeds(feed_pool, body)
+        goal_atoms: list[Expr] = []
         for _, (l, r) in shapes:
-            self._rat_term_atoms(l, body, atoms)
-            self._rat_term_atoms(r, body, atoms)
-        atoms = self._rat_order(_expr_uniq(atoms), body)
+            self._rat_term_atoms(l, body, goal_atoms)
+            self._rat_term_atoms(r, body, goal_atoms)
+        # `rw` insists every listed atom occur in what the goal computes
+        # to — a fact-side atom that never does (an intermediate `E`/`F`
+        # value shared by two ▸-fed facts, say) makes it fail outright.
+        # An unlisted opaque term is still atomized consistently by
+        # `reify`, so such atoms are simply left out.
+        atoms = [
+            a
+            for a in atoms
+            if any(_expr_contains(x, a) for x in expanded)
+        ]
+        atoms = self._rat_order(_expr_uniq(goal_atoms + atoms), body)
         return self._rat_with(atoms, feeds, shapes, taken)
 
     def _conjunct_proof(
@@ -3144,8 +3211,13 @@ class _Renderer:
         signature under `antt check --allow-holes`; the cascade's imports
         are still recorded so a hand-filled proof can use them.
         """
+        contract_trees = [*fn.requires, *fn.ensures]
+        sum_lets = any(
+            _expr_has_kind(t, "lfold")
+            for t in [*contract_trees, *self._spec_bodies(contract_trees)]
+        )
         instantiated, loop_lets, loop_goal_exprs, loop_facts = self._collect_sites(
-            fn.body, None, taken
+            fn.body, None, taken, sum_lets
         )
         trivial = not fn.ensures or all(
             e.kind == "pconst" and e.value for e in fn.ensures
@@ -3241,7 +3313,11 @@ class _Renderer:
         return " ".join([*lets, *loop_lets, final])
 
     def _collect_sites(
-        self, body: Expr, skip: "frozenset[CalleeRef] | None", taken: set[str]
+        self,
+        body: Expr,
+        skip: "frozenset[CalleeRef] | None",
+        taken: set[str],
+        sum_lets: bool = False,
     ) -> tuple[
         list[tuple[Function, Expr, list[Expr], list[Expr]]],
         list[str],
@@ -3251,9 +3327,14 @@ class _Renderer:
         """Instantiate callee contracts at `call` sites (post-order) and
         build `en` lets for `loopcall` sites. A site whose `value` is in
         `skip` — the recursion group's calls, re-encoded as IH entries by
-        the fuel workers — is excluded. Returns (instantiated sites, loop
-        en-let lines, loop goal exprs for the ruleset scan, let-bound
-        `(name, prop)` facts the ℚ channel can ▸-feed)."""
+        the fuel workers — is excluded. `sum_lets` (a contract mentions
+        `pa.sum`, an `lfold` node) additionally feeds each list helper's
+        fold characterizations: `E_j src c… ≡ foldr (λ x a. d + a) 𝟘
+        src` per shadow acc, `F_j src c… a ≡ foldl (λ a x. σ) a src`
+        per `"fold"` acc — generated decl names auto-appended as facts,
+        never a name the user must know. Returns (instantiated sites,
+        loop en-let lines, loop goal exprs for the ruleset scan,
+        let-bound `(name, prop)` facts the ℚ channel can ▸-feed)."""
         skip = skip or frozenset()
         instantiated: list[tuple[Function, Expr, list[Expr], list[Expr]]] = []
         for site in _call_sites(body):
@@ -3423,6 +3504,74 @@ class _Renderer:
             # for other ≤1-element deltas (via `E_lenle`) — and the
             # family's `Σ len E_j ≡ len src` complementarity sum.
             src_arg, cap_args = site.children[0], site.children[1 : 1 + ncap]
+            if sum_lets:
+                # `pa.sum` appears in the contract — feed the cascade
+                # the `≡ foldr`/`≡ foldl` characterization of every acc
+                # that has one (the `x`-element/`a`-accumulator binder
+                # keys of the `lfold` node are renamed onto the LFOLD
+                # sentinels so each renders as the decl's own step).
+                for j in range(len(h.accs)):
+                    ty = h.acc_tys[j]
+                    ev = Expr(
+                        "var", h.elem_ty.sort, value=LFOLD_ELEM, ty=h.elem_ty
+                    )
+                    av = Expr("var", ty.sort, value=LFOLD_ACC, ty=ty)
+                    if h.shadows[j] is not None:
+                        d = _subst_var(h.shadows[j], LOOP_ELEM, ev)
+                        for (c, _), arg in zip(h.caps, cap_args):
+                            d = _subst_var(d, LOOP_CAP + c, arg)
+                        step = (
+                            Expr("append", ty.sort, children=(d, av), ty=ty)
+                            if ty.listish
+                            else Expr(
+                                "binop", ty.sort, value="+",
+                                children=(d, av), ty=ty,
+                            )
+                        )
+                        zero = (
+                            Expr.list((), ty=ty)
+                            if ty.listish
+                            else Expr.const(0)
+                        )
+                        rhs = Expr(
+                            "lfold", ty.sort, value="r",
+                            children=(src_arg, zero, step), ty=ty,
+                        )
+                        lhs = Expr(
+                            "shadowcall", ty.sort, value=(h.id, j),
+                            children=(src_arg, *cap_args), ty=ty,
+                        )
+                        char = self.ctx.shadow_aux_names[(h.id, j)][0]  # type: ignore[union-attr]
+                        app_args = (src_arg, *cap_args)
+                    elif h.acc_ops[j] == "fold":
+                        acc_arg = site.children[1 + ncap + j]
+                        sigma = _subst_var(
+                            h.deltas[j], LOOP_ACC + h.accs[j], av
+                        )
+                        sigma = _subst_var(sigma, LOOP_ELEM, ev)
+                        for (c, _), arg in zip(h.caps, cap_args):
+                            sigma = _subst_var(sigma, LOOP_CAP + c, arg)
+                        rhs = Expr(
+                            "lfold", ty.sort, value="l",
+                            children=(src_arg, acc_arg, sigma), ty=ty,
+                        )
+                        lhs = Expr(
+                            "foldcall", ty.sort, value=(h.id, j),
+                            children=(src_arg, *cap_args, acc_arg), ty=ty,
+                        )
+                        char = self.ctx.fold_char_names[(h.id, j)]  # type: ignore[union-attr]
+                        app_args = (src_arg, *cap_args, acc_arg)
+                    else:
+                        continue
+                    goal = Expr(
+                        "cmp", Sort.PROP, value="==", children=(lhs, rhs)
+                    )
+                    en = _fresh("en", taken)
+                    app = f"{char} {self._app_args(app_args)}"
+                    loop_lets.append(
+                        f"let {en} : ({self.render(goal)}) = {app} in"
+                    )
+                    let_facts.append((en, goal))
             for j, sh in enumerate(h.shadows):
                 if sh is None or not h.acc_tys[j].listish:
                     continue

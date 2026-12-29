@@ -1215,6 +1215,75 @@ def count(xs: list[int]) -> int:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_pa_sum_int_verifies(tmp_path):
+    """`result == pa.sum(xs)` names the `s += x` loop's aggregate — the
+    `E`-shadow `≡ foldr` characterization lets the default cascade close
+    it with no manual tactics."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.sum(pa.var.xs))
+def sum(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pa_sum_fraction_verifies(tmp_path):
+    """The Fraction variant — a ℚ acc is a general `F` fold, equated to
+    its `foldl (λ a x. radd a x)` characterization."""
+    src = _src(tmp_path, """
+import pyantt as pa
+from fractions import Fraction
+
+@pa.contract(ensures=pa.var.result == pa.sum(pa.var.amounts))
+def total(amounts: list[Fraction]) -> Fraction:
+    s = Fraction(0)
+    for x in amounts:
+        s += x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pa_sum_non_sum_loop_rejected(tmp_path):
+    """A loop computing something else (`s += x * x`) must not equate to
+    `pa.sum(xs)` — the goal is genuinely false, so it stays open."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.sum(pa.var.xs))
+def sumsq(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x * x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
+def test_pa_sum_off_by_one_rejected(tmp_path):
+    """`pa.sum(xs)` is the loop's actual aggregate — `sum + 1` is false."""
+    src = _src(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == pa.sum(pa.var.xs) + 1)
+def sum(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+""")
+    result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
+    assert result.returncode == 1
+
+
 def test_list_identity_len_verifies(tmp_path):
     """`out += [x]` — the `[x]`-singleton delta, spec `out ++ xs`."""
     src = _src(tmp_path, """
