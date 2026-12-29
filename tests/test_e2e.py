@@ -3154,3 +3154,33 @@ def merge(a: list[int], b: list[int]) -> list[int]:
     result = verify([src], antt_home=resolve_antt_home(), antt_bin=resolve_antt_bin())
     assert result.returncode == 1
     assert "merge_rec_spec" in result.stdout + result.stderr
+
+
+# -- trusted I/O wrappers (examples/io_demo.py + examples/io_specs/) ----------
+
+
+_IO_DEMO = Path(__file__).resolve().parent.parent / "examples" / "io_demo.py"
+
+
+def test_io_demo_verifies_under_allow_holes():
+    """The io-demo package checks under --allow-holes: only the trusted
+    wrapper spec (`?trusted_read_file`) and the library oracle
+    (`io.specs.file_at`) are admitted; the caller's spec is proven."""
+    result = verify(
+        [_IO_DEMO],
+        antt_home=resolve_antt_home(),
+        antt_bin=resolve_antt_bin(),
+        antt_args=["--allow-holes"],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_io_demo_strict_check_refuses_the_hole():
+    """Without --allow-holes the trusted wrapper's hole is refused —
+    strict check stays the gate."""
+    result = verify(
+        [_IO_DEMO],
+        antt_home=resolve_antt_home(),
+        antt_bin=resolve_antt_bin(),
+    )
+    assert result.returncode == 1

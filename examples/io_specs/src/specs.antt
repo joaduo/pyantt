@@ -1,0 +1,50 @@
+-- Hand-written spec library for examples/io_demo.py, referenced through
+-- pa.antt("io_specs/src/specs.antt", "<decl>")(args…). These decls are
+-- the *trusted specification surface* of the demo's I/O wrappers: they
+-- say what the wrapper is claimed to do, and nothing anywhere proves
+-- the claim (`read_file`'s `?trusted_read_file` hole in the generated
+-- project, `file_at`'s `?` here) — `pyantt check --allow-holes` admits
+-- them by signature. A wrong spec would let every caller verify anyway;
+-- that is the point of the pattern (docs/subset.md, "Trusted wrappers").
+--
+-- Proposition decls must be `unfoldable pub` so the generated specs'
+-- `unfolding` lines can open them for the tactics. Their names must not
+-- collide with a caller's generated `<fn>_spec` theorem names.
+from native.Int use ℤ, ◌+◌, 𝟘, 𝟙, of_nat, eqb
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], foldr
+from std.Logic use ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+
+-- The bytes of the file at `path`, as the operating system would return
+-- them: an uninterpreted oracle, expressed as a hole. Nothing computes
+-- here — the trusted wrapper is assumed to return exactly this list on
+-- success.
+pub file_at : List ℤ → List ℤ
+file_at path = ?
+
+-- `read_file`'s contract: `(ok, content)` is either a failure pair or
+-- the file's bytes. The ⊎-of-×-of-paths shape is deliberate: a caller's
+-- instantiated hypothesis is `read_ok path r`, and `grind` case-splits
+-- the sum and rewrites by the component paths — a × of functions or a
+-- bare pair `≡` it cannot use.
+unfoldable pub read_ok : List ℤ → Bool × List ℤ → Type 0
+read_ok path r = ((r.0 ≡ false) × (r.1 ≡ [])) ⊎ ((r.0 ≡ true) × (r.1 ≡ file_at path))
+
+-- The pure vocabulary a transform spec is written in: `newline_count`
+-- counts `\n` code points. It is defined through the same `foldr` step
+-- the frontend's `for x in xs` lowering generates (`<fn>_n_fold` in the
+-- generated module), so a caller that tallies newlines the same way can
+-- connect its loop to this definition — `unfoldable` lets the caller's
+-- spec name it on an `unfolding` line.
+unfoldable pub newline_count : List ℤ → ℤ
+newline_count xs = foldr (λ ch a. cond (eqb ch (of_nat 10)) 𝟙 𝟘 + a) 𝟘 xs
+
+unfoldable pub counts_as : ℤ → List ℤ → Type 0
+counts_as n xs = n ≡ newline_count xs
+
+-- `count_lines`'s spec: failure, or the newline count of whatever the
+-- read returned.
+unfoldable pub counted_ok : List ℤ → Option ℤ → Type 0
+counted_ok path r = (r ≡ none) ⊎ (r ≡ some (newline_count (file_at path)))

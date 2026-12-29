@@ -42,5 +42,7 @@ temp/
 # Local symlink into the bundled antt lib — machine-local, never commit.
 # examples/specs/antt-project.json mounts it as "std"/"native".
 examples/specs/lib
+# Same machine-local bundled-lib symlink for examples/io_specs.
+examples/io_specs/lib
 # Same machine-local bundled-lib symlink for poc/specs (chunks_rows PoC).
 poc/specs/lib

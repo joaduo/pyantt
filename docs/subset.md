@@ -733,6 +733,58 @@ and loop condition as facts. Beyond both solvers, the manual channel
 - Calls in contract expressions stay forbidden — `ensures` cannot
   mention another function.
 
+### Trusted wrappers — I/O via admitted specs
+
+`@pa.contract` functions can call into the outside world (file I/O,
+stdin/stdout, …) through **trusted wrappers**: an ordinary contract
+function whose `requires`/`ensures` are propositions declared in a
+hand-written `.antt` library (the `pa.antt` escape hatch above), and
+whose *spec proof is a named hole* — `tactics=pa.tactics(
+term="?trusted_<name>")`. `pyantt check --allow-holes` admits it by
+signature; `--goals` prints exactly what is being assumed.
+
+**The trust boundary is the spec, not the body.** The wrapper's body is
+a stand-in the frontend can lower (it never runs); the real
+implementation is a plain `def` — PyAnTT lowers only `@pa.contract`
+bodies, so `open()`/`with`/`try` there are never even parsed — installed
+by rebinding the wrapper's module attribute at the bottom of the file.
+Nothing anywhere proves the wrapper satisfies its spec: a wrong spec
+lets every caller verify anyway. That is deliberate — the same trust
+model as Rattle's unconfined I/O contracts — and it means the *runtime*
+side needs its own evidence (a pytest exercising the rebound
+implementations), while strict `check` stays the gate for everything
+pure: without `--allow-holes`, the hole is refused.
+
+`examples/io_demo.py` + `examples/io_specs/` are the working skeleton.
+The pieces that make it work:
+
+- **The spec library is vocabulary, not code.** `io.specs` declares
+  `unfoldable pub` propositions over an uninterpreted oracle
+  (`file_at : List ℤ → List ℤ`, itself a `?` hole — "the bytes the OS
+  would return"), plus pure helpers (`newline_count`) written in the
+  *same shape the frontend emits* (`foldr` with the exact step λ the
+  `for`-loop lowering generates) so a caller's `≡ foldr`
+  characterization connects to them by computation.
+- **Decl names must not collide** with generated `<fn>_spec` theorem
+  names (`read_ok`, not `read_file_spec`) — the `use` import and the
+  generated spec share one module scope.
+- **Hypothesis shapes `grind` can read**: a callee's instantiated
+  `ensures` arrives as one `let en : <the prop> = f_spec …` fact. A
+  `⊎` of `×`s of `≡`s is case-split and rewritten by the tactic; a
+  `×` of implication fields or a bare pair `≡` (`r ≡ (true, c)` needing
+  `.0`/`.1` projection) it cannot use. Write the library propositions
+  accordingly (`read_ok` in the example).
+- **No `Option` payload in bodies**: the subset's `Option`-elim exists
+  only as the `is None` Bool test — a wrapper that must hand content to
+  a caller returns a `tuple[bool, T]` (`ok, x = f(…)`) instead of
+  `T | None`.
+- **`str` iterates as `str` at runtime but `ℤ` in the model** — content
+  a body consumes should ride as `list[int]` (bytes/code points), which
+  means the same thing on both sides.
+- **Cross-module unfolding**: a helper the caller's proof must open
+  (`io.specs.newline_count`) is marked `unfoldable pub` in the library
+  and named through `unfolds=pa.unfolds("io.specs.newline_count")`.
+
 ### Recursion (`decreases=`)
 
 A function may call **itself** when a decreasing measure is known:

@@ -488,7 +488,15 @@ mirror — the canonical remote stays the local gitserver);
   their own mounts (antt has no mount inheritance from the consumer).
   `examples/specs/` mounts the bundled lib through the gitignored
   `examples/specs/lib` symlink (`ln -s ~/.local/share/pyantt/lib
-  examples/specs/lib`) — recreate it after a fresh checkout.
+  examples/specs/lib`) — recreate it after a fresh checkout
+  (`_ensure_lib_mounts` also makes it on demand). `examples/io_specs/`
+  is the same pattern for the trusted-wrapper demo: `io.specs`'s
+  propositions over the holed `file_at` oracle are *admitted* (the
+  `read_file` wrapper's spec is `?trusted_read_file`), so
+  `examples/io_demo.py` only checks under `--allow-holes` — see
+  docs/subset.md "Trusted wrappers" for the hypothesis shapes `grind`
+  accepts and the runtime-rebinding trick (`list[int]` content, not
+  `str`, so model and runtime agree).
 - Tests: prefer a failing unit test in `test_frontend.py` for frontend/IR
   changes; add an e2e case in `test_e2e.py` only when the property needs a
   real `antt` verdict.
