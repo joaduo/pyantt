@@ -44,7 +44,10 @@ src/pyantt/
                 exercised `//`/`%`, total `/`, `raise → none`,
                 `str`/`bytes`/`bint` annotations, clamped `xs[i]`,
                 `up`-clamped slice bounds (`("slice", lo, hi)`-marked
-                `take`/`drop` nodes) —
+                `take`/`drop` nodes), plus the §3.2 automation-limit
+                `deep-disjunction` warning (`or` clauses with ≥2
+                `and`-nested or ≥5 bare `not` disjuncts — measured to
+                outrun `grind`'s case-split search) —
                 suppressed by literals, `bint` bounds, `requires` sign
                 facts (`param_facts`)
   backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)

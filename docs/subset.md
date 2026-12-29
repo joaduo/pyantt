@@ -1072,6 +1072,27 @@ Concrete failures this produces:
   `ite` count past the 4M default (up to antt's 12.8M cap), which is
   what carries the 3-`cond` clauses of a nested-`match` `merge` — truly
   deep nests still hit the cap.
+- **Wide `or` clauses with negated disjuncts.** Stating "rejected ⇒
+  one of these failure modes" as a single clause — `v.result == True
+  or f₁ or f₂ or (req₃ and not P₃) or (req₄ and not P₄) or …` — lowers
+  to a `⊎` spine that `grind` must navigate by committing `inl`/`inr`
+  and then *proving* the chosen disjunct. A disjunct headed by (or
+  `and`-carrying) `not` forces the expensive half of that search:
+  `grind` splits the context's `Bool`s trying to refute the prop, and
+  cannot tell "needs one more split" from "unprovable", so a clause it
+  cannot close burns the whole budget — `grind stopped at its own
+  limit of depth for a case split`, past the 12.8M-step cap, even for
+  two `req and not P` disjuncts. Two workarounds, both used by the PoC
+  suite: restate each negated condition *positively* (`x <= 0` instead
+  of `not (1 <= x)` — for an `unfoldable` spec-prop library this means
+  shipping a `no_*`/`is_empty` prop alongside `has_*`); or split the
+  clause into one shallow `premise or (v.result == False)` clause per
+  failure mode — the contrapositive reading, which gives every clause
+  a cheap side for `grind` to close. The `deep-disjunction` warning
+  flags the failing shapes (two or more `and`-nested-`not` disjuncts,
+  or five or more bare `not` disjuncts, in one `or` clause); flat
+  `or`-chains of plain comparisons stay quiet — those are the shapes
+  `grind` navigates cheaply.
 
 ### 3.3 Semantic mismatches — proved, but not quite Python
 

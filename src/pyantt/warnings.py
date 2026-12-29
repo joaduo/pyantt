@@ -1,5 +1,7 @@
 """Semantic-delta warnings: constructs whose verified AnTT semantics
-diverge from Python's runtime behavior (docs/subset.md §3.3).
+diverge from Python's runtime behavior (docs/subset.md §3.3) — plus
+one automation-limit warning, `deep-disjunction` (§3.2), for `or`
+clauses whose `⊎` shape outruns `grind`'s case-split search.
 
 Warnings are collected during lowering — `annotation_ty` for
 `str`/`bytes`/bounded-int annotations, `BodyCompiler._raise` for
@@ -53,6 +55,15 @@ _SLICE_MSG = (
     "where Python wraps around from the end "
     f"({_DOCS})"
 )
+_DEEP_OR_MSG = (
+    "an `or` clause whose disjuncts carry `and`-nested or repeated "
+    "`not`s makes `grind` search a deep `⊎` case split — it can "
+    "exhaust its budget even at `steps 12800000`; restate the negated "
+    "conditions positively (`x <= 0` for `not (1 <= x)`, a `no_*` prop "
+    "for `not has_*`) or split the clause into one `premise or "
+    "result` clause per failure mode (docs/subset.md §3.2)"
+)
+
 _STR_MSG = (
     "`str` is modeled as a list of code-point `ℤ`s — no Unicode "
     f"normalization, encoding or code-point range is enforced ({_DOCS})"
@@ -305,6 +316,21 @@ def provably_nonneg(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
 
 # -- the delta walker ------------------------------------------------------
 
+def _por_disjuncts(e: Expr) -> Iterable[Expr]:
+    """The disjuncts of a `por` spine — `a or b or c` lowers
+    right-folded, so the tail sits in `children[1]`."""
+    while e.kind == "por":
+        yield e.children[0]
+        e = e.children[1]
+    yield e
+
+
+def _contains_pnot(e: Expr) -> bool:
+    if e.kind == "pnot":
+        return True
+    return any(_contains_pnot(c) for c in e.children)
+
+
 def warn_deltas(
     e: Expr,
     facts: dict[str, frozenset[str]],
@@ -368,6 +394,24 @@ def warn_deltas(
             # compositions (`xs[:i + 1]`) don't warn either
             facts = {**facts, str(e.value): frozenset({"nonneg"})}
         warn_deltas(body, facts, warn, bound_nonneg, index)
+        return
+    elif e.kind == "por":
+        # `⊎`-spine depth vs `grind` (docs/subset.md §3.2): measured on
+        # the auth PoC's "rejected ⇒ a failure mode holds" clause —
+        # two `req × ¬P` disjuncts or five bare `¬P` disjuncts already
+        # push the search past the 12.8M-step cap, while the same
+        # spine with the conditions restated positively passes. Walk
+        # each disjunct separately so a `por` nested under a `pand`
+        # gets its own spine check.
+        disjs = list(_por_disjuncts(e))
+        negated_in_and = sum(
+            1 for d in disjs if d.kind == "pand" and _contains_pnot(d)
+        )
+        negated_heads = sum(1 for d in disjs if d.kind == "pnot")
+        if negated_in_and >= 2 or negated_heads >= 5:
+            warn(e.loc, "deep-disjunction", _DEEP_OR_MSG)
+        for d in disjs:
+            warn_deltas(d, facts, warn, bound_nonneg, index)
         return
     for c in e.children:
         warn_deltas(c, facts, warn, bound_nonneg, index)

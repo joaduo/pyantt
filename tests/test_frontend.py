@@ -8078,3 +8078,117 @@ def f(x: int, y: int) -> int:
     w = items[0]
     assert w.format().startswith(f"warning: {w.file}:{w.loc.line}: ")
     assert w.file.endswith("example.py")
+
+
+def test_warn_deep_disjunction_and_negated(tmp_path):
+    """`(req and not P) or … or (req and not P)` — the auth PoC's deep
+    `⊎`-of-`⊎` "rejected ⇒ a failure mode holds" shape — warns."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=(v.result == True)
+        or (v.x < v.lo)
+        or (v.x > v.hi)
+        or (v.req and not (v.y > 0))
+        or (v.req2 and not (v.z > 0)),
+)
+def f(x: int, lo: int, hi: int, y: int, z: int, req: bool, req2: bool) -> bool:
+    return x > 0
+""")
+    assert _deltas(items) == ["deep-disjunction"]
+    assert "§3.2" in items[0].message
+
+
+def test_warn_deep_disjunction_positive_restatement_quiet(tmp_path):
+    """The same clause with `x <= 0` instead of `not (1 <= x)` is the
+    documented workaround — no warning."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=(v.result == True)
+        or (v.x < v.lo)
+        or (v.x > v.hi)
+        or (v.req and v.y <= 0)
+        or (v.req2 and v.z <= 0),
+)
+def f(x: int, lo: int, hi: int, y: int, z: int, req: bool, req2: bool) -> bool:
+    return x > 0
+""")
+    assert _deltas(items) == []
+
+
+def test_warn_deep_disjunction_shallow_clauses_quiet(tmp_path):
+    """One `premise or result` clause per failure mode — the PoC's
+    other workaround — stays quiet."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=(
+        (v.x >= v.lo) or (v.result == False),
+        (v.x <= v.hi) or (v.result == False),
+        (not v.req) or (v.y > 0) or (v.result == False),
+    ),
+)
+def f(x: int, lo: int, hi: int, y: int, req: bool) -> bool:
+    return x > 0
+""")
+    assert _deltas(items) == []
+
+
+def test_warn_deep_disjunction_five_bare_nots(tmp_path):
+    """Five `not`-headed disjuncts measured to exhaust `grind`'s
+    budget; four do not warn."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=(v.result == True)
+        or not (v.a > 0)
+        or not (v.b > 0)
+        or not (v.c > 0)
+        or not (v.d > 0)
+        or not (v.e > 0),
+)
+def f(a: int, b: int, c: int, d: int, e: int) -> bool:
+    return a > 0
+
+@pa.contract(
+    ensures=(v.result == True)
+        or not (v.a > 0)
+        or not (v.b > 0)
+        or not (v.c > 0)
+        or not (v.d > 0),
+)
+def g(a: int, b: int, c: int, d: int) -> bool:
+    return a > 0
+""")
+    assert _deltas(items) == ["deep-disjunction"]
+
+
+def test_warn_deep_disjunction_single_and_negated_quiet(tmp_path):
+    """One `and`-nested `not` disjunct — or `!=` (a `cmp`, not a
+    `pnot`) — is inside `grind`'s budget."""
+    items = _warned(tmp_path, """
+import pyantt as pa
+
+v = pa.var
+
+@pa.contract(
+    ensures=(v.result == True) or (v.x != 1 and v.x != 2)
+        or (v.req and not (v.y > 0)),
+)
+def f(x: int, y: int, req: bool) -> bool:
+    return x > 0
+""")
+    assert _deltas(items) == []
