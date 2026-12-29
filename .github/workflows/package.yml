@@ -1,0 +1,205 @@
+name: package
+
+# Builds the publishable artifacts:
+#
+#   pyantt-<ver>.tar.gz                                    (sdist, binary-free)
+#   pyantt-<ver>-py3-none-<plat>.whl                       (stable channel —
+#     antt at the pinned ref from .github/antt-pin)
+#   pyantt_rolling-<ver>-py3-none-<plat>.whl               (rolling channel —
+#     antt at rattle main HEAD; same source, renamed via PYANTT_DIST_NAME)
+#
+# Each wheel carries the vendored `pyantt/_native` payload (lib/ + bin/antt)
+# staged by scripts/stage_native.py — `pip install` gives a working `pyantt
+# check` with zero setup on the supported platforms. `release.yml` calls this
+# workflow and publishes the uploaded artifacts.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+  schedule:
+    # Mondays 08:11 UTC — the rolling wheels pick up any upstream rattle
+    # movement once a week, alongside the antt-pin bump.
+    - cron: '11 8 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv build --sdist -o dist
+      # The sdist must stay binary-free — it is the fallback install path
+      # for platforms without a wheel.
+      - name: Assert the sdist carries no _native payload
+        run: |
+          if tar tzf dist/*.tar.gz | grep -q '_native'; then
+            echo "::error::sdist contains a _native payload"; exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pyantt-sdist
+          path: dist/
+          if-no-files-found: error
+
+  # Linux wheels are assembled inside a manylinux container so the
+  # `manylinux_2_28` tag is honest: the vendored binary is compiled against
+  # glibc 2.28 rather than merely tagged for it.
+  wheels-linux:
+    name: ${{ matrix.channel }} manylinux_2_28_x86_64
+    runs-on: ubuntu-latest
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [stable, rolling]
+    steps:
+      # manylinux ships no Rust toolchain; rust-toolchain.toml in
+      # rattle/antt selects the pinned nightly on first cargo invocation.
+      - name: Install rustup
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v7
+
+      - name: Resolve the antt ref
+        id: ref
+        shell: bash
+        run: |
+          if [ "${{ matrix.channel }}" = stable ]; then
+            sha=$(sed -nE 's/^sha=([0-9a-f]{40})/\1/p' .github/antt-pin)
+          else
+            sha=$(git ls-remote https://github.com/anthropics/rattle.git refs/heads/main | cut -f1)
+          fi
+          test -n "$sha" || { echo "::error::no antt ref for ${{ matrix.channel }}"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "channel=${{ matrix.channel }} antt ref: $sha"
+
+      - name: Build and stage antt
+        uses: ./.github/actions/build-antt
+        with:
+          ref: ${{ steps.ref.outputs.sha }}
+          purpose: runtime
+
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install Python
+        run: uv python install 3.12
+
+      - name: Stage the _native payload
+        run: |
+          uv run --no-project --python 3.12 python scripts/stage_native.py \
+            --from-rattle rattle \
+            --antt-bin .cache/antt/antt \
+            --sha ${{ steps.ref.outputs.sha }} \
+            --out build/_native
+
+      - name: Build the wheel
+        env:
+          PYANTT_NATIVE_DIR: build/_native
+          PYANTT_WHEEL_TAG: py3-none-manylinux_2_28_x86_64
+        run: |
+          base=$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' src/pyantt/__init__.py)
+          today=$(date -u +%Y%m%d)
+          if [ "${{ matrix.channel }}" = rolling ]; then
+            export PYANTT_DIST_NAME=pyantt-rolling
+            export PYANTT_VERSION="${base}.post${today}"
+          fi
+          uv build --wheel -o dist
+          ls -la dist/
+
+      - name: Smoke-test the installed wheel
+        run: |
+          uv venv .smoke
+          uv pip install --python .smoke/bin/python dist/*.whl
+          .smoke/bin/pyantt antt-info
+          .smoke/bin/pyantt check examples/increment.py
+          grep "^sha=${{ steps.ref.outputs.sha }}$" \
+            .smoke/lib/python*/site-packages/pyantt/_native/REVISION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pyantt-${{ matrix.channel }}-manylinux_2_28_x86_64
+          path: dist/
+          if-no-files-found: error
+
+  wheels-macos:
+    name: ${{ matrix.channel }} macosx_11_0_arm64
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [stable, rolling]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve the antt ref
+        id: ref
+        run: |
+          if [ "${{ matrix.channel }}" = stable ]; then
+            sha=$(sed -nE 's/^sha=([0-9a-f]{40})/\1/p' .github/antt-pin)
+          else
+            sha=$(git ls-remote https://github.com/anthropics/rattle.git refs/heads/main | cut -f1)
+          fi
+          test -n "$sha" || { echo "::error::no antt ref for ${{ matrix.channel }}"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "channel=${{ matrix.channel }} antt ref: $sha"
+
+      - name: Build and stage antt
+        uses: ./.github/actions/build-antt
+        with:
+          ref: ${{ steps.ref.outputs.sha }}
+          purpose: runtime
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Stage the _native payload
+        run: |
+          python3 scripts/stage_native.py \
+            --from-rattle rattle \
+            --antt-bin .cache/antt/antt \
+            --sha ${{ steps.ref.outputs.sha }} \
+            --out build/_native
+
+      - name: Build the wheel
+        env:
+          PYANTT_NATIVE_DIR: build/_native
+          PYANTT_WHEEL_TAG: py3-none-macosx_11_0_arm64
+        run: |
+          base=$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' src/pyantt/__init__.py)
+          today=$(date -u +%Y%m%d)
+          if [ "${{ matrix.channel }}" = rolling ]; then
+            export PYANTT_DIST_NAME=pyantt-rolling
+            export PYANTT_VERSION="${base}.post${today}"
+          fi
+          uv build --wheel -o dist
+          ls -la dist/
+
+      - name: Smoke-test the installed wheel
+        run: |
+          uv venv .smoke
+          uv pip install --python .smoke/bin/python dist/*.whl
+          .smoke/bin/pyantt antt-info
+          .smoke/bin/pyantt check examples/increment.py
+          grep "^sha=${{ steps.ref.outputs.sha }}$" \
+            .smoke/lib/python*/site-packages/pyantt/_native/REVISION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pyantt-${{ matrix.channel }}-macosx_11_0_arm64
+          path: dist/
+          if-no-files-found: error

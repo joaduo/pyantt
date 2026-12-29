@@ -75,15 +75,18 @@ uv run pyantt check pkg/               # whole package (dir = checked root)
 
 ## AnTT: how to get a working `antt`
 
-Two supported sources, resolved in this order (`verify.py`):
+Library sources, resolved in this order (`verify.py`):
 
 1. `--antt-home` / `ANTT_HOME` / `PYANTT_ANTT_HOME` → dir containing
    `lib/antt-project.json` (accepts repo root, `lib/`, or `lib/native/`).
-2. Bundled copy at `~/.local/share/pyantt/` (`lib/` + `bin/antt`) —
+2. Vendored `pyantt/_native/` (`lib/` + `bin/antt`) — shipped inside
+   platform wheels; absent in source/binary-free installs.
+3. Bundled copy at `~/.local/share/pyantt/` (`lib/` + `bin/antt`) —
    **this is the default and already works on this machine.**
 
 Binary resolution: `--antt-bin` → `PYANTT_ANTT_BIN`/`ANTT_BIN` → `antt`
-on PATH → `<ANTT_HOME>/target/release/antt` → bundled `bin/antt`.
+on PATH → `<ANTT_HOME>/target/release/antt` → vendored `_native/bin/antt`
+→ bundled `bin/antt`. `pyantt antt-info` prints what resolution picked.
 
 ### Building antt from source (own checkout)
 
@@ -124,6 +127,32 @@ chain must agree on dep paths, and no self-mount is needed.
 
 `--allow-holes` (holed defs admitted by signature), `--goals` (print hole
 goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
+
+### Packaging / distribution
+
+Two PyPI distributions from one source tree: `pyantt` (stable — antt at
+the `.github/antt-pin` ref) and `pyantt-rolling` (antt at rattle main;
+version `<base>.post<YYYYMMDD>`). The hatch `custom` hooks in
+`hatch_build.py` read `PYANTT_DIST_NAME`/`PYANTT_VERSION` (metadata hook)
+and `PYANTT_NATIVE_DIR`/`PYANTT_WHEEL_TAG` (build hook — force-includes
+the staged payload at `pyantt/_native/` and sets the platform tag;
+without them the wheel stays pure `py3-none-any`). The project version
+is `__init__.py`'s `__version__` via `[tool.hatch.version]`.
+
+`scripts/stage_native.py` produces the payload (`lib/` + `bin/antt` +
+`REVISION`) — `--from DIR` copies an assembled tree like
+`~/.local/share/pyantt`, `--from-rattle DIR` flattens `antt/lib` +
+`rattle/logic/semantics/{ieee,integers}` from a rattle checkout and
+rewrites `antt-project.json` mounts to `lib/`-relative paths (only
+top-level lib mounts must resolve; deeper `tests/`/`examples/` projects
+are upstream dev artifacts and may keep dead mounts).
+
+CI: `.github/workflows/package.yml` (push/PR/dispatch/weekly + callable)
+builds sdist + `{stable,rolling} × {manylinux_2_28_x86_64 in a manylinux
+container, macosx_11_0_arm64}` wheels and smoke-installs each
+(`pyantt check` with no antt setup); `release.yml` is manual-dispatch
+trusted publishing on top of it — no stored tokens, publishing stays a
+user decision.
 
 ## Conventions
 

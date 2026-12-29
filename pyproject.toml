@@ -1,10 +1,20 @@
 [project]
 name = "pyantt"
-version = "0.1.0"
+dynamic = ["version"]
 description = "A small, statically analyzed subset of Python verified through Anthropic's AnTT proof assistant"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
+keywords = ["verification", "contracts", "proof-assistant", "antt", "rattle"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
 dependencies = [
     "typer>=0.12.0",
 ]
@@ -16,8 +26,23 @@ pyantt = "pyantt.cli:app"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+# Single source of truth: src/pyantt/__init__.py __version__.
+path = "src/pyantt/__init__.py"
+
+# Distribution name/version env overrides (PYANTT_DIST_NAME /
+# PYANTT_VERSION) — CI builds the rolling channel from the same tree.
+[tool.hatch.metadata.hooks.custom]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/pyantt"]
+
+# Vendored antt payload (PYANTT_NATIVE_DIR / PYANTT_WHEEL_TAG) — see
+# hatch_build.py.
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+# The sdist uses the default file selection (all tracked files) and stays
+# binary-free: build/ (staged _native payloads) and dist/ are gitignored.
 
 [dependency-groups]
 dev = [

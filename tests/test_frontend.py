@@ -381,8 +381,59 @@ def test_missing_antt_home_error(monkeypatch, tmp_path):
     monkeypatch.delenv("ANTT_HOME", raising=False)
     monkeypatch.delenv("PYANTT_ANTT_HOME", raising=False)
     monkeypatch.setattr(verify_mod, "_bundled_dir", lambda: tmp_path / "nope")
+    monkeypatch.setattr(verify_mod, "_pkg_native_dir", lambda: tmp_path / "no-native")
     with pytest.raises(PyanttError, match="cannot locate"):
         verify_mod.resolve_antt_home()
+
+
+def test_vendored_antt_home_resolution(monkeypatch, tmp_path):
+    """A `pyantt/_native` payload resolves ahead of ~/.local/share/pyantt."""
+    import pyantt.verify as verify_mod
+
+    vendored = tmp_path / "_native"
+    (vendored / "lib").mkdir(parents=True)
+    (vendored / "lib" / "antt-project.json").write_text("{}")
+    bundled = tmp_path / "bundled"
+    (bundled / "lib").mkdir(parents=True)
+    (bundled / "lib" / "antt-project.json").write_text("{}")
+
+    monkeypatch.delenv("ANTT_HOME", raising=False)
+    monkeypatch.delenv("PYANTT_ANTT_HOME", raising=False)
+    monkeypatch.setattr(verify_mod, "_pkg_native_dir", lambda: vendored)
+    monkeypatch.setattr(verify_mod, "_bundled_dir", lambda: bundled)
+    assert verify_mod.resolve_antt_home() == vendored
+
+    # without the payload the user-data bundled copy still wins
+    monkeypatch.setattr(verify_mod, "_pkg_native_dir", lambda: tmp_path / "gone")
+    assert verify_mod.resolve_antt_home() == bundled
+
+    # an explicit --antt-home still outranks both
+    own = tmp_path / "own"
+    (own / "lib").mkdir(parents=True)
+    (own / "lib" / "antt-project.json").write_text("{}")
+    assert verify_mod.resolve_antt_home(str(own)) == own
+
+
+def test_vendored_antt_bin_resolution(monkeypatch, tmp_path):
+    """The vendored binary resolves ahead of the bundled-dir binary."""
+    import pyantt.verify as verify_mod
+    import shutil
+
+    vendored = tmp_path / "_native" / "bin" / "antt"
+    vendored.parent.mkdir(parents=True)
+    vendored.write_text("x")
+    bundled = tmp_path / "bundled" / "bin" / "antt"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text("x")
+
+    monkeypatch.delenv("PYANTT_ANTT_BIN", raising=False)
+    monkeypatch.delenv("ANTT_BIN", raising=False)
+    monkeypatch.delenv("PYANTT_ANTT_HOME", raising=False)
+    monkeypatch.delenv("ANTT_HOME", raising=False)
+    monkeypatch.setattr(verify_mod, "_pkg_native_dir", lambda: vendored.parent.parent)
+    monkeypatch.setattr(verify_mod, "_bundled_dir", lambda: bundled.parent.parent)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert verify_mod.resolve_antt_bin() == str(vendored)
 
 
 def test_render_smoke(tmp_path):

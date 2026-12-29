@@ -1,0 +1,37 @@
+name: release
+
+# Deliberate, manual publishing only: builds every artifact through the
+# reusable `package` workflow and uploads them to PyPI via trusted
+# publishing (OIDC — no stored tokens). Requires a pending/registered
+# trusted publisher for each distribution (`pyantt`, `pyantt-rolling`)
+# on PyPI before the first run; that setup is out of scope here.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    uses: ./.github/workflows/package.yml
+
+  publish:
+    name: publish to PyPI
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+    steps:
+      - name: Collect artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pyantt-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release-v1
+        with:
+          packages-dir: dist/

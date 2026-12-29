@@ -21,6 +21,16 @@ def _bundled_dir() -> Path:
     return Path.home() / ".local" / "share" / "pyantt"
 
 
+def _pkg_native_dir() -> Path:
+    """An antt `lib/` + `bin/antt` vendored inside the installed wheel.
+
+    Platform-tagged wheels ship the payload at `pyantt/_native/` (see
+    `scripts/stage_native.py`); source and binary-free installs simply
+    lack the directory.
+    """
+    return Path(__file__).resolve().parent / "_native"
+
+
 def resolve_antt_home(explicit: str | None = None) -> Path:
     """Locate the AnTT repository root (the dir containing `lib/`).
 
@@ -39,10 +49,10 @@ def resolve_antt_home(explicit: str | None = None) -> Path:
                 return d
         if (cand / "antt-project.json").is_file() and (cand / "src").is_dir():
             return cand.parent
-    # bundled copy: `lib/` + `bin/antt` under the user data dir
-    bundled = _bundled_dir()
-    if (bundled / "lib" / "antt-project.json").is_file():
-        return bundled
+    # vendored payload first, then the bundled copy in the user data dir
+    for bundled in (_pkg_native_dir(), _bundled_dir()):
+        if (bundled / "lib" / "antt-project.json").is_file():
+            return bundled
     raise PyanttError(
         "cannot locate the AnTT libraries. Pass --antt-home / set ANTT_HOME "
         "to the antt repository root or its lib/ directory "
@@ -68,9 +78,10 @@ def resolve_antt_bin(explicit: str | None = None) -> str:
         for cand in (Path(home) / "target" / "release" / "antt", Path(home) / "antt" / "target" / "release" / "antt"):
             if cand.is_file():
                 return str(cand)
-    bundled = _bundled_dir() / "bin" / "antt"
-    if bundled.is_file():
-        return str(bundled)
+    for d in (_pkg_native_dir(), _bundled_dir()):
+        bundled = d / "bin" / "antt"
+        if bundled.is_file():
+            return str(bundled)
     raise PyanttError(
         "cannot find the `antt` binary. Build it (`cargo build --release -p antt` "
         "in the antt crate), put it on PATH, or set ANTT_BIN / --antt-bin."

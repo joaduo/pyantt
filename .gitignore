@@ -30,6 +30,8 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+# Vendored antt payload staged into a platform wheel — never committed.
+src/pyantt/_native/
 
 # Generated AnTT projects
 pyantt-out/

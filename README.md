@@ -26,15 +26,52 @@ subset feature-by-feature with Rattle;
 [docs/architecture.md](docs/architecture.md) documents the AnTT
 integration.
 
-## Requirements
+## Install
+
+Two PyPI distributions ship the same `pyantt` CLI with AnTT vendored
+inside the wheel (the `pyantt/_native/` payload: `lib/` + `bin/antt`) —
+`pip install` gives a working `pyantt check` with zero setup:
+
+- `pip install pyantt` — **stable**: AnTT at the pinned rattle commit
+  used by the project's own CI; releases are rare and deliberate.
+- `pip install pyantt-rolling` — **rolling**: AnTT at
+  `anthropics/rattle` main as of the last weekly build, for tracking
+  upstream AnTT features.
+
+Install one, not both — they provide the same `pyantt` package and
+script. Platform wheels exist for macOS arm64 (`macosx_11_0_arm64`) and
+Linux x86_64 (`manylinux_2_28`); on other platforms pip falls back to the
+sdist, which ships no binary. The rattle commit baked into a wheel is
+recorded in `pyantt/_native/REVISION` — `pyantt antt-info` prints it
+along with the resolved library and binary.
+
+## Requirements (development / binary-free installs)
 
 - Python >= 3.10, [uv](https://docs.astral.sh/uv/)
-- AnTT: either your own checkout of
-  [anthropics/rattle](https://github.com/anthropics/rattle) (`antt/` with
-  `lib/` and a built `target/release/antt`), or the copy bundled at
-  `~/.local/share/pyantt/` (`lib/` + `bin/antt`). Point PyAnTT at your
-  own checkout with `ANTT_HOME` / `ANTT_BIN` (or `--antt-home` /
-  `--antt-bin`); without them the bundled copy is used.
+- AnTT — resolved in this order:
+  1. `ANTT_HOME` / `ANTT_BIN` or `--antt-home` / `--antt-bin`: your own
+     checkout of
+     [anthropics/rattle](https://github.com/anthropics/rattle) (`antt/`
+     with `lib/` and a built `target/release/antt`) — also the only
+     option for binary-free installs.
+  2. the vendored `pyantt/_native/` payload, when present (wheel
+     installs).
+  3. the copy bundled at `~/.local/share/pyantt/` (`lib/` + `bin/antt`).
+
+Building the wheels locally (the payload is staged from a rattle
+checkout or an existing bundled copy):
+
+```sh
+python3 scripts/stage_native.py --from-rattle /path/to/rattle \
+    --antt-bin /path/to/antt --out build/_native
+PYANTT_NATIVE_DIR=build/_native PYANTT_WHEEL_TAG=py3-none-macosx_11_0_arm64 \
+    uv build --wheel
+```
+
+`PYANTT_DIST_NAME`/`PYANTT_VERSION` rename/re-version the distribution —
+that is how CI builds `pyantt-rolling` from the same source tree. See
+`scripts/stage_native.py --help`, `hatch_build.py` and
+`.github/workflows/package.yml`.
 
 ## Usage
 

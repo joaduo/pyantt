@@ -248,6 +248,33 @@ def show(
         raise typer.Exit(code=2)
 
 
+@app.command()
+def antt_info(
+    antt_home: str | None = typer.Option(
+        None, "--antt-home", help="Path to the antt repo root or its lib/ dir (or ANTT_HOME)"
+    ),
+    antt_bin: str | None = typer.Option(
+        None, "--antt-bin", help="Path to the antt binary (or ANTT_BIN / PATH)"
+    ),
+) -> None:
+    """Show which AnTT installation `check` would use."""
+    from .verify import _bundled_dir, _pkg_native_dir
+
+    try:
+        home = resolve_antt_home(antt_home)
+        typer.echo(f"ANTT_HOME: {home}")
+    except PyanttError as e:
+        typer.echo(f"ANTT_HOME: unresolved ({e})", err=True)
+    try:
+        typer.echo(f"binary:    {resolve_antt_bin(antt_bin)}")
+    except PyanttError as e:
+        typer.echo(f"binary:    unresolved ({e})", err=True)
+    for label, d in (("vendored", _pkg_native_dir()), ("bundled", _bundled_dir())):
+        rev = d / "REVISION"
+        if (d / "lib" / "antt-project.json").is_file():
+            typer.echo(f"{label}: {d} ({rev.read_text().strip().replace(chr(10), ', ') if rev.is_file() else 'no REVISION'})")
+
+
 def main() -> None:
     app()
 

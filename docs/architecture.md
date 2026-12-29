@@ -105,9 +105,11 @@ pkg/**/*.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶
   `--holes` mode), and writes `antt-project.json` with the
   `std`/`native`/`solver`/`RattleIeee` mounts.
 - **verify.py / cli.py**: `verify.py` resolves the `antt` binary and
-  library (own checkout via `ANTT_HOME`/`--antt-home`, or the bundled
-  copy), emits the project and runs `antt check`; `cli.py` is the typer
-  front end (`check` / `emit` / `show`).
+  library (own checkout via `ANTT_HOME`/`--antt-home`, a `pyantt/_native`
+  payload vendored into platform wheels, or the bundled copy at
+  `~/.local/share/pyantt/`), emits the project and runs `antt check`;
+  `cli.py` is the typer front end (`check` / `emit` / `show` /
+  `antt-info`).
 - **runtime shim** (`pyantt/__init__.py`): real `contract`/`spec`/
   `lemma`/`tactics` decorators and the `pa`/`var`/`requires`/`ensures`/
   `antt` `_Symbol` namespace so annotated modules stay importable —
