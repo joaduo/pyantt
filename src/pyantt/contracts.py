@@ -44,6 +44,7 @@ from .warnings import Warn, warn_annotation_ty
 INT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
 FLOAT_ARITH_OPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
 CONTRACT_CMP_OPS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
+_BITWISE_OPS = {ast.BitOr: "|", ast.BitAnd: "&", ast.BitXor: "^"}
 
 _ANNOTATION_WHAT = (
     "`int`, `float`, `bool`, `str`, `bytes`, `fractions.Fraction`, "
@@ -867,6 +868,31 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                     f"unsupported operator in contract: {type(node.op).__name__}", loc
                 )
             return float_arith(op, left, right, loc)
+        if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.BitXor)):
+            sym = _BITWISE_OPS[type(node.op)]
+            if left.sort in (Sort.BOOL, Sort.PROP) and right.sort in (
+                Sort.BOOL,
+                Sort.PROP,
+            ):
+                if isinstance(node.op, ast.BitOr):
+                    hint = "use `or` for the boolean connective"
+                elif isinstance(node.op, ast.BitAnd):
+                    hint = "use `and` for the boolean connective"
+                else:
+                    hint = (
+                        "exclusive-or has no boolean keyword — rewrite `a ^ b` "
+                        "as `(a and not b) or (not a and b)`"
+                    )
+                raise PyanttError(
+                    f"bitwise `{sym}` is not supported in contracts — {hint} "
+                    "(bitwise ops on ints are not modeled either)",
+                    loc,
+                )
+            raise PyanttError(
+                f"`{sym}` is a bitwise operator — `|`/`&`/`^` are not "
+                "supported in contracts",
+                loc,
+            )
         op = INT_ARITH_OPS.get(type(node.op))
         if op is None:
             raise PyanttError(

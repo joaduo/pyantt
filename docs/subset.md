@@ -210,7 +210,10 @@ v = pa.var  # optional alias, module level, before the def
 
 - `requires` / `ensures` are AST-interpreted formulas, never evaluated.
   `and`/`or`/`not` are logical connectives (`×` / `⊎` / `¬`), *not*
-  Python truthiness; `True`/`False` fold away.
+  Python truthiness; `True`/`False` fold away. Bitwise `|`/`&`/`^` are
+  rejected — between propositions use `or`/`and` (rewrite `a ^ b` as
+  `(a and not b) or (not a and b)`); on ints they have no model (ℤ is
+  unbounded).
 - Variables live under `pa.var`: `pa.var.<param>` names a parameter,
   `pa.var.result` the return value. `v = pa.var` at module level (before
   the `def`) aliases the namespace to `v.<name>`. This keeps `pa.*` free
@@ -609,7 +612,7 @@ calls other than `xs.append(e)` (so `str.upper`/`split`/…,
 `bytes.decode`/… are all out),
 `*args`/`**kwargs`/keyword-
 only parameters, other decorators, `global`/`nonlocal`, bitwise ops on
-ints, shifts, float `**`/`//`/`%`, `Fraction` `//`/`%` (rational
+ints and in contract expressions (use `or`/`and`/`not` there), shifts, float `**`/`//`/`%`, `Fraction` `//`/`%` (rational
 floor/mod have no surface), `Fraction`/`float` mixing, non-literal
 `**` exponents on `Fraction`, `chr`/`ord`/`str(...)`/`bytes(...)`,
 slices, `math.*`, bare `x = None` (no

@@ -302,6 +302,51 @@ def is_pos(x: int) -> bool:
     assert fn.body.sort is Sort.BOOL
 
 
+def test_contract_bitwise_or_prop_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="use `or`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=(pa.var.x > 0) | (pa.var.y > 0), ensures=True)
+def f(x: int, y: int) -> int:
+    return x
+"""))
+
+
+def test_contract_bitwise_and_bool_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="use `and`"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(requires=pa.var.a & pa.var.b, ensures=True)
+def f(a: bool, b: bool) -> int:
+    return 0
+"""))
+
+
+def test_contract_bitwise_xor_prop_rejected(tmp_path):
+    with pytest.raises(PyanttError, match="no boolean keyword"):
+        parse_file(write(tmp_path, """
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == ((pa.var.x > 0) ^ (pa.var.y > 0)))
+def f(x: int, y: int) -> int:
+    return x
+"""))
+
+
+def test_contract_bitwise_int_rejected(tmp_path):
+    for op in ("|", "&", "^"):
+        with pytest.raises(PyanttError, match="is a bitwise operator"):
+            parse_file(write(tmp_path, f"""
+import pyantt as pa
+
+@pa.contract(ensures=pa.var.result == (pa.var.x {op} pa.var.y))
+def f(x: int, y: int) -> int:
+    return x
+"""))
+
+
 def test_if_else_body(tmp_path):
     fns = parse_file(write(tmp_path, """
 import pyantt as pa
