@@ -19,6 +19,18 @@ dependencies = [
     "typer>=0.12.0",
 ]
 
+# `binary` pulls the pyantt-binary payload wheel (pyantt/_native/bin/antt)
+# on the platforms that ship one — the antt binary stays opt-in so a
+# plain `pip install pyantt` is fully auditable source + AnTT libraries.
+# On other platforms the extra is a no-op and `check` falls back to a
+# user-supplied antt. binary-dist/ is a local stub so uv can resolve the
+# dep before pyantt-binary's first PyPI publish — see [tool.uv.sources].
+[project.optional-dependencies]
+binary = [
+    "pyantt-binary; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "pyantt-binary; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
 [project.scripts]
 pyantt = "pyantt.cli:app"
 
@@ -31,7 +43,7 @@ build-backend = "hatchling.build"
 path = "src/pyantt/__init__.py"
 
 # Distribution name/version env overrides (PYANTT_DIST_NAME /
-# PYANTT_VERSION) — CI builds the rolling channel from the same tree.
+# PYANTT_VERSION) — CI uses them for non-default builds from this tree.
 [tool.hatch.metadata.hooks.custom]
 
 [tool.hatch.build.targets.wheel]
@@ -48,3 +60,9 @@ packages = ["src/pyantt"]
 dev = [
     "pytest>=8.0.0",
 ]
+
+# Dev-only: resolve pyantt-binary from the in-repo stub until the real
+# payload dist exists on PyPI. uv.sources never reaches package
+# metadata — published wheels still require pyantt-binary from the index.
+[tool.uv.sources]
+pyantt-binary = { path = "binary-dist" }
