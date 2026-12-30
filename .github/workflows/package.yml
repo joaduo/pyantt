@@ -12,10 +12,15 @@ name: package
 # staged by scripts/stage_native.py — `pip install` gives a working `pyantt
 # check` with zero setup on the supported platforms. `release.yml` calls this
 # workflow and publishes the uploaded artifacts.
+#
+# Rolling wheels are opt-in while upstream rattle is dormant (its main
+# hasn't moved since the preview drop — rolling == stable): only an
+# explicit `channels: rolling|all` builds them.
 
+# Packages are built for releases only: release.yml calls this workflow;
+# workflow_dispatch remains as the manual escape hatch. tests.yml covers
+# push/PR — nothing here runs automatically.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
     inputs:
       macos_runs_on:
@@ -26,19 +31,15 @@ on:
   workflow_call:
     inputs:
       channels:
-        description: "Wheel channels to build: stable, rolling, or all"
+        description: "Wheel channels to build: stable (default), rolling, or all"
         required: false
         type: string
-        default: all
+        default: stable
       macos_runs_on:
         description: "runs-on value for the macOS wheel job (empty = skip)"
         required: false
         type: string
         default: ""
-  schedule:
-    # Mondays 08:11 UTC — the rolling wheels pick up any upstream rattle
-    # movement once a week, alongside the antt-pin bump.
-    - cron: '11 8 * * 1'
 
 permissions:
   contents: read
@@ -48,9 +49,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # `workflow_call` callers (release.yml) may restrict which wheel
-  # channels to build — a stable release tag shouldn't pay for rolling
-  # wheels. Every other trigger builds both. The sdist is unconditional.
+  # `workflow_call` callers (release.yml) pick the wheel channels;
+  # workflow_dispatch gets stable only — rolling is opt-in while
+  # upstream rattle is dormant. The sdist is unconditional.
   channels:
     name: wheel channels
     runs-on: ubuntu-latest
@@ -60,10 +61,10 @@ jobs:
     steps:
       - id: m
         run: |
-          case "${{ inputs.channels || 'all' }}" in
-            stable)   list='["stable"]' ;;
-            rolling)  list='["rolling"]' ;;
-            all|'')   list='["stable","rolling"]' ;;
+          case "${{ inputs.channels }}" in
+            rolling)     list='["rolling"]' ;;
+            all)         list='["stable","rolling"]' ;;
+            stable|'')   list='["stable"]' ;;
             *) echo "::error::unknown channels '${{ inputs.channels }}'"; exit 1 ;;
           esac
           echo "list=$list" >> "$GITHUB_OUTPUT"

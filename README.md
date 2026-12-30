@@ -36,7 +36,8 @@ inside the wheel (the `pyantt/_native/` payload: `lib/` + `bin/antt`) —
   used by the project's own CI; releases are rare and deliberate.
 - `pip install pyantt-rolling` — **rolling**: AnTT at
   `anthropics/rattle` main as of the last weekly build, for tracking
-  upstream AnTT features.
+  upstream AnTT features (paused while upstream is dormant — wheels
+  are opt-in, not rebuilt weekly).
 
 Install one, not both — they provide the same `pyantt` package and
 script. Platform wheels exist for macOS arm64 (`macosx_11_0_arm64`) and

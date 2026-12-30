@@ -186,6 +186,13 @@ wheel.
 time), so dispatching `release.yml` with `channel: rolling` on `main`
 publishes a dated post-release from the current tree.
 
+Rolling is **paused by default**: `package.yml` builds stable wheels
+only unless `channels` is explicitly `rolling`/`all` — upstream rattle
+hasn't moved since the preview drop, so rolling == stable. The
+`release.yml` `channel: rolling` dispatch still works as the manual
+escape hatch; re-enable weekly rolling builds by restoring `all` as
+the default channel list.
+
 ## Re-running and first-publish notes
 
 - The first publish activates the pending trusted publisher

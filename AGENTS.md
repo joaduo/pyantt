@@ -187,11 +187,14 @@ zero antt setup (vendored libs resolve mounts) while `check` still
 needs a user-supplied binary. This is the auditable-install building
 block for the extras model in `.plans/binary-extras.md`.
 
-CI: `.github/workflows/package.yml` (push/PR/dispatch/weekly + callable —
-its `channels` input narrows the wheel matrix for callers,
-`macos_runs_on` selects the macOS wheel's `runs-on` — empty skips the
-job) builds sdist +
-`{stable,rolling} × {manylinux_2_28_x86_64 in a manylinux
+CI: `.github/workflows/package.yml` builds for releases only —
+`workflow_call` from `release.yml` plus a manual `workflow_dispatch`
+escape hatch (push/PR/schedule removed; `tests.yml` covers those).
+Its `channels` input picks the wheel matrix for callers, empty =
+stable only; `rolling`/`all` are opt-in while upstream rattle is
+dormant, `macos_runs_on` selects the macOS wheel's `runs-on` — empty
+skips the job. It builds sdist +
+`{channels} × {manylinux_2_28_x86_64 in a manylinux
 container, macosx_11_0_arm64}` wheels and smoke-installs each
 (`pyantt check` with no antt setup); `release.yml` is dispatch-only —
 `scripts/release.sh` pushes the tag then runs
