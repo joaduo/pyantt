@@ -9,7 +9,7 @@ interpreted as a logical formula, not evaluated.
 from __future__ import annotations
 
 __all__ = ["contract", "pa", "var", "requires", "ensures", "antt", "spec", "lemma", "tactics", "unfolds"]
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 
 class _Symbol:
