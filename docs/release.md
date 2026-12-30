@@ -34,6 +34,47 @@ only when an authenticated `gh` is present — PyPI does not need one.
 GitHub mirror resolution order: `GH_REMOTE` → a remote named `github` →
 any remote with `github.com` in its URL → `GH_REPO=owner/repo` (https).
 
+## Self-hosted macOS runner
+
+The `wheels-macos` job in `package.yml` builds on a **self-hosted
+runner** (`runs-on: [self-hosted, macOS, ARM64, pyantt-mac]`) — GitHub's
+hosted macOS runners are not used. The runner lives in
+`temp/actions-runner` inside the repo (gitignored) and is **not a
+service**: it only runs while a release needs it.
+
+`release.sh --runner` manages the whole lifecycle:
+
+1. Provisions `temp/actions-runner` if absent — downloads the latest
+   `actions-runner-osx-arm64` release and registers it as `pyantt-mac`
+   via `gh api` (needs an authenticated `gh`, `curl`, macOS arm64).
+2. Starts `./run.sh` under `caffeinate` and waits for the runner to
+   report `online`.
+3. Runs the normal release flow (bump → tag → push).
+4. Waits for the `release.yml` run on the tag to complete, then stops
+   the runner process. The GitHub-side registration stays — the runner
+   shows *Offline* until the next `--runner` run reuses it.
+
+```sh
+scripts/release.sh v0.2.0 --runner          # release + runner lifecycle
+scripts/release.sh v0.2.0 --runner --clean  # …and delete everything after
+scripts/release.sh --clean                  # teardown only, no release
+```
+
+`--clean` stops any runner process, deregisters `pyantt-mac`
+(`config.sh remove` via a remove-token) and `rm -rf`s the runner dir —
+next `--runner` re-provisions from scratch. `PYANTT_RUNNER_DIR` overrides
+the default `<repo>/temp/actions-runner`.
+
+The job is gated by the `macos` input on `package.yml`
+(`self-hosted` | `github` | `skip`): `release.yml` always passes
+`self-hosted`; push/PR/schedule runs skip the macOS leg entirely (the
+input is unset there — `github.event_name` inside a called workflow is
+the *caller's* event, so it cannot gate this). Manual
+`workflow_dispatch` runs of `package.yml` can pick `self-hosted` or
+`github` (`macos-latest`) from the dispatch form. If the runner is
+offline when a release is pushed, the macOS wheel job **queues** on
+GitHub until a runner connects — it does not fail.
+
 ## What the workflow does
 
 1. **verify** — on a tag push, fails unless the tag is semver and equals

@@ -80,6 +80,10 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       channels: ${{ needs.verify.outputs.channel }}
+      # The macOS wheel builds on the self-hosted runner that
+      # scripts/release.sh --runner brings up for the duration of the
+      # release; 'github' would use a GitHub-hosted macos runner.
+      macos: self-hosted
 
   publish:
     name: publish to PyPI

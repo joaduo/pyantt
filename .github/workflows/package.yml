@@ -17,6 +17,16 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "macOS wheel job: skip, self-hosted runner, or github-hosted"
+        required: false
+        type: choice
+        default: skip
+        options:
+          - skip
+          - self-hosted
+          - github
   workflow_call:
     inputs:
       channels:
@@ -24,6 +34,11 @@ on:
         required: false
         type: string
         default: all
+      macos:
+        description: "macOS wheel job: skip, self-hosted runner, or github-hosted"
+        required: false
+        type: string
+        default: skip
   schedule:
     # Mondays 08:11 UTC — the rolling wheels pick up any upstream rattle
     # movement once a week, alongside the antt-pin bump.
@@ -166,7 +181,13 @@ jobs:
   wheels-macos:
     name: ${{ matrix.channel }} macosx_11_0_arm64
     needs: channels
-    runs-on: macos-latest
+    # github.event_name inside a called workflow is the *caller's* event
+    # (a release tag push looks like 'push'), so the gate is an input:
+    # release.yml passes macos=self-hosted; push/PR/schedule leave it
+    # unset and the job is skipped — the self-hosted runner only exists
+    # while scripts/release.sh --runner has it up.
+    if: inputs.macos == 'self-hosted' || inputs.macos == 'github'
+    runs-on: ${{ inputs.macos == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64", "pyantt-mac"]') || 'macos-latest' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -187,6 +208,11 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "channel=${{ matrix.channel }} antt ref: $sha"
 
+      # The self-hosted runner's PATH may lack the rustup shim; the
+      # pinned toolchain comes from rattle/antt/rust-toolchain.toml.
+      - name: Put the rustup shim on PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Build and stage antt
         uses: ./.github/actions/build-antt
         with:
@@ -197,7 +223,7 @@ jobs:
 
       - name: Stage the _native payload
         run: |
-          python3 scripts/stage_native.py \
+          uv run --no-project --python 3.12 python scripts/stage_native.py \
             --from-rattle rattle \
             --antt-bin .cache/antt/antt \
             --sha ${{ steps.ref.outputs.sha }} \
