@@ -68,6 +68,7 @@ from .imports import Import
 from .ir import (
     CalleeRef,
     Expr,
+    ExprKind,
     ListLoopHelper,
     LoopHelper,
     Signature,
@@ -362,7 +363,7 @@ class BodyCompiler:
                     Loc.from_node(stmt),
                 )
             combined = Expr(
-                "append", Sort.LIST, children=(current, rhs),
+                ExprKind.APPEND, Sort.LIST, children=(current, rhs),
                 loc=Loc.from_node(stmt), ty=current.ty if current.ty.args else rhs.ty,
             )
             new_env = env.copy()
@@ -397,7 +398,7 @@ class BodyCompiler:
                     Loc.from_node(stmt),
                 )
             combined = power_expr(current, rhs, Loc.from_node(stmt)) if op == "**" else Expr(
-                "binop", Sort.INT, value=op, children=(current, rhs), loc=Loc.from_node(stmt), ty=Ty.INT
+                ExprKind.BINOP, Sort.INT, value=op, children=(current, rhs), loc=Loc.from_node(stmt), ty=Ty.INT
             )
         new_env = env.copy()
         new_env[name] = combined
@@ -446,7 +447,7 @@ class BodyCompiler:
         item = Expr.list((arg,), ty=Ty.list(arg.ty or elem_ty), loc=loc)
         new_env = env.copy()
         new_env[name] = Expr(
-            "append", Sort.LIST, children=(cur, item), loc=loc,
+            ExprKind.APPEND, Sort.LIST, children=(cur, item), loc=loc,
             ty=cur.ty if cur.ty is not None and cur.ty.args else item.ty,
         )
         self.possibly_unbound.discard(name)
@@ -493,7 +494,7 @@ class BodyCompiler:
                     "unreachable statement after an `if` whose branches all return",
                     Loc.from_node(stmts[i + 1]),
                 )
-            return _Seq(env, Expr("ite", self.return_ty.sort, children=(test, ret_t, ret_e), loc=loc, ty=self.return_ty), True)
+            return _Seq(env, Expr(ExprKind.ITE, self.return_ty.sort, children=(test, ret_t, ret_e), loc=loc, ty=self.return_ty), True)
 
         # environment seen by the continuation
         if nr_t:
@@ -532,7 +533,7 @@ class BodyCompiler:
         if term_t is None and term_e is None:
             return _Seq(cont.env, None, False)
         term = Expr(
-            "ite", self.return_ty.sort,
+            ExprKind.ITE, self.return_ty.sort,
             children=(
                 test,
                 term_t if term_t is not None else _hole(self.return_ty, loc),
@@ -616,7 +617,7 @@ class BodyCompiler:
             assert term is not None
             for (test, res) in reversed(results[:-1]):
                 term = Expr(
-                    "ite", self.return_ty.sort,
+                    ExprKind.ITE, self.return_ty.sort,
                     children=(test, res.term, term), loc=loc, ty=self.return_ty,
                 )
             return _Seq(env, term, True)
@@ -661,7 +662,7 @@ class BodyCompiler:
             for (test, _), v in reversed(list(zip(results, leaves))):
                 if test is not None:
                     val = Expr(
-                        "ite", v.sort, children=(test, v, val),
+                        ExprKind.ITE, v.sort, children=(test, v, val),
                         loc=loc, ty=v.ty or tail.ty,
                     )
                 else:
@@ -696,7 +697,7 @@ class BodyCompiler:
                 term = bt if bt is not None else _hole(self.return_ty, loc)
             else:
                 term = Expr(
-                    "ite", self.return_ty.sort,
+                    ExprKind.ITE, self.return_ty.sort,
                     children=(
                         test,
                         bt if bt is not None else _hole(self.return_ty, loc),
@@ -719,7 +720,7 @@ class BodyCompiler:
         read; `rest` binds to `drop (up k) xs` so `len` measures of
         structural recursions decrease by `length-drop`."""
         loc = Loc.from_node(pat)
-        len_s = Expr("len", Sort.INT, children=(subj,), loc=loc, ty=Ty.INT)
+        len_s = Expr(ExprKind.LEN, Sort.INT, children=(subj,), loc=loc, ty=Ty.INT)
         if isinstance(pat, ast.MatchAs):
             binds: dict[str, Expr] = {}
             test: Expr | None = None
@@ -743,19 +744,19 @@ class BodyCompiler:
                     )
                 if p.name is not None:
                     binds[p.name] = Expr(
-                        "getor", elem_ty.sort,
+                        ExprKind.GETOR, elem_ty.sort,
                         children=(subj, Expr.const(j, loc=loc), dead_expr(elem_ty)),
                         loc=Loc.from_node(p), ty=elem_ty,
                     )
             if star is not None and star.name is not None:
                 binds[star.name] = Expr(
-                    "drop", Sort.LIST,
+                    ExprKind.DROP, Sort.LIST,
                     children=(subj, Expr.const(len(items), loc=loc)),
                     loc=Loc.from_node(star), ty=subj.ty,
                 )
             if star is None:
                 test = Expr(
-                    "cmp", Sort.BOOL, value="==",
+                    ExprKind.CMP, Sort.BOOL, value="==",
                     children=(len_s, Expr.const(len(items), loc=loc)),
                     loc=loc, ty=Ty.BOOL,
                 )
@@ -763,7 +764,7 @@ class BodyCompiler:
                 test = None  # `case [*rest]` matches any list
             else:
                 test = Expr(
-                    "cmp", Sort.BOOL, value=">=",
+                    ExprKind.CMP, Sort.BOOL, value=">=",
                     children=(len_s, Expr.const(len(items), loc=loc)),
                     loc=loc, ty=Ty.BOOL,
                 )
@@ -791,7 +792,7 @@ class BodyCompiler:
                 if vt == ve:
                     merged[name] = vt
                 else:
-                    merged[name] = Expr("ite", vt.sort, children=(test, vt, ve), loc=test.loc, ty=vt.ty or ve.ty)
+                    merged[name] = Expr(ExprKind.ITE, vt.sort, children=(test, vt, ve), loc=test.loc, ty=vt.ty or ve.ty)
             elif vt is not None:
                 if name in base:
                     if not tys_compatible(vt.ty, base[name].ty):
@@ -799,7 +800,7 @@ class BodyCompiler:
                             f"variable `{name}` has different types across branches",
                             test.loc,
                         )
-                    merged[name] = Expr("ite", vt.sort, children=(test, vt, base[name]), loc=test.loc, ty=vt.ty or base[name].ty)
+                    merged[name] = Expr(ExprKind.ITE, vt.sort, children=(test, vt, base[name]), loc=test.loc, ty=vt.ty or base[name].ty)
                 else:
                     maybe_unbound.add(name)
             else:
@@ -809,7 +810,7 @@ class BodyCompiler:
                             f"variable `{name}` has different types across branches",
                             test.loc,
                         )
-                    merged[name] = Expr("ite", ve.sort, children=(test, base[name], ve), loc=test.loc, ty=ve.ty or base[name].ty)
+                    merged[name] = Expr(ExprKind.ITE, ve.sort, children=(test, base[name], ve), loc=test.loc, ty=ve.ty or base[name].ty)
                 else:
                     maybe_unbound.add(name)
         self.possibly_unbound |= maybe_unbound
@@ -977,11 +978,11 @@ class BodyCompiler:
 
         n_acc = len(acc_names)
         loopcall = Expr(
-            "loopcall",
+            ExprKind.LOOPCALL,
             acc_tys[0].sort if n_acc == 1 else Sort.TUPLE,
             children=(
                 Expr(
-                    "tonat", Sort.NAT,
+                    ExprKind.TONAT, Sort.NAT,
                     children=(_subst_vars(measure, env),), loc=loc,
                 ),
                 *(env[c] for c, _ in caps),
@@ -1079,7 +1080,7 @@ class BodyCompiler:
             if term.sort is Sort.INT:
                 lo, hi = expected.bounds
                 if (
-                    term.kind == "const"
+                    term.kind == ExprKind.CONST
                     and isinstance(term.value, int)
                     and not lo <= term.value < hi
                 ):
@@ -1100,7 +1101,7 @@ class BodyCompiler:
                 or not expected.args
                 or tys_compatible(ty.args[0], expected.args[0])
             ):
-                if not ty.args and term.kind == "list":
+                if not ty.args and term.kind == ExprKind.LIST:
                     # bare `[]` takes its element type from the context
                     return Expr.list(term.children, ty=expected, loc=term.loc)
                 return dataclasses.replace(term, ty=expected)
@@ -1236,7 +1237,7 @@ class BodyCompiler:
                             loc,
                         )
                     ty = left.ty if left.ty is not None and left.ty.args else right.ty
-                    return Expr("append", Sort.LIST, children=(left, right), loc=loc, ty=ty)
+                    return Expr(ExprKind.APPEND, Sort.LIST, children=(left, right), loc=loc, ty=ty)
                 if left.sort is Sort.RAT or right.sort is Sort.RAT:
                     if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
                         raise PyanttError(
@@ -1273,7 +1274,7 @@ class BodyCompiler:
                         raise PyanttError(f"operator {op} requires integer operands", loc)
                 if op == "**":
                     return power_expr(left, right, loc)
-                return Expr("binop", Sort.INT, value=op, children=(left, right), loc=loc, ty=Ty.INT)
+                return Expr(ExprKind.BINOP, Sort.INT, value=op, children=(left, right), loc=loc, ty=Ty.INT)
             bop = BOOL_BINOPS.get(type(node.op))
             if bop is not None:
                 left = self._value(node.left, env)
@@ -1281,7 +1282,7 @@ class BodyCompiler:
                 for e in (left, right):
                     if e.sort is not Sort.BOOL:
                         raise PyanttError("`and`/`or` require boolean operands", loc)
-                return Expr("binop", Sort.BOOL, value=bop, children=(left, right), loc=loc, ty=Ty.BOOL)
+                return Expr(ExprKind.BINOP, Sort.BOOL, value=bop, children=(left, right), loc=loc, ty=Ty.BOOL)
             if isinstance(node.op, (ast.BitAnd, ast.BitOr)):
                 left = self._value(node.left, env)
                 right = self._value(node.right, env)
@@ -1289,7 +1290,7 @@ class BodyCompiler:
                     if e.sort is not Sort.BOOL:
                         raise PyanttError("bitwise operators are only supported on bools", loc)
                 return Expr(
-                    "binop",
+                    ExprKind.BINOP,
                     Sort.BOOL,
                     value="&&" if isinstance(node.op, ast.BitAnd) else "||",
                     children=(left, right),
@@ -1308,30 +1309,30 @@ class BodyCompiler:
                 terms.append(e)
             acc = terms[-1]
             for t in reversed(terms[:-1]):
-                acc = Expr("binop", Sort.BOOL, value=op, children=(t, acc), loc=loc, ty=Ty.BOOL)
+                acc = Expr(ExprKind.BINOP, Sort.BOOL, value=op, children=(t, acc), loc=loc, ty=Ty.BOOL)
             return acc
 
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.USub):
                 operand = self._value(node.operand, env)
                 if operand.sort is Sort.FLOAT:
-                    if operand.kind == "const":
+                    if operand.kind == ExprKind.CONST:
                         return Expr.const(-float(operand.value), loc=loc)
-                    return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc, ty=operand.ty)
+                    return Expr(ExprKind.NEG, Sort.FLOAT, children=(operand,), loc=loc, ty=operand.ty)
                 if operand.sort is Sort.RAT:
-                    return Expr("neg", Sort.RAT, children=(operand,), loc=loc, ty=operand.ty)
+                    return Expr(ExprKind.NEG, Sort.RAT, children=(operand,), loc=loc, ty=operand.ty)
                 if operand.sort is not Sort.INT:
                     raise PyanttError("unary minus requires an int, float or Fraction", loc)
-                if operand.kind == "const":
+                if operand.kind == ExprKind.CONST:
                     return Expr.const(-int(operand.value), loc=loc)
-                return Expr("neg", Sort.INT, children=(operand,), loc=loc, ty=operand.ty)
+                return Expr(ExprKind.NEG, Sort.INT, children=(operand,), loc=loc, ty=operand.ty)
             if isinstance(node.op, ast.UAdd):
                 return self._value(node.operand, env)
             if isinstance(node.op, ast.Not):
                 operand = self._value(node.operand, env)
                 if operand.sort is not Sort.BOOL:
                     raise PyanttError("`not` requires a boolean operand", loc)
-                return Expr("not", Sort.BOOL, children=(operand,), loc=loc, ty=Ty.BOOL)
+                return Expr(ExprKind.NOT, Sort.BOOL, children=(operand,), loc=loc, ty=Ty.BOOL)
             raise PyanttError(f"unsupported unary operator: {type(node.op).__name__}", loc)
 
         if isinstance(node, ast.Compare):
@@ -1360,7 +1361,7 @@ class BodyCompiler:
             if then.sort is not otherwise.sort or not tys_compatible(then.ty, otherwise.ty):
                 raise PyanttError("if-expression branches must have the same type", loc)
             return Expr(
-                "ite", then.sort, children=(test, then, otherwise), loc=loc,
+                ExprKind.ITE, then.sort, children=(test, then, otherwise), loc=loc,
                 ty=then.ty if then.ty == otherwise.ty else None,
             )
 
@@ -1546,7 +1547,7 @@ class BodyCompiler:
                 raise PyanttError(
                     "`len` requires a list (or tuple) operand", loc
                 )
-            return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+            return Expr(ExprKind.LEN, Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
         if name == "isinstance":
             raise PyanttError(
                 "`isinstance` is not supported — PyAnTT types are "
@@ -1714,7 +1715,7 @@ class BodyCompiler:
                 )
             args.append(arg)
         return Expr(
-            "call", sig.return_ty.sort, children=tuple(args), value=ref,
+            ExprKind.CALL, sig.return_ty.sort, children=tuple(args), value=ref,
             loc=loc, ty=sig.return_ty,
         )
 
@@ -1768,7 +1769,7 @@ class BodyCompiler:
             acc = parts[-1]
             for p in reversed(parts[:-1]):
                 acc = Expr(
-                    "binop", Sort.BOOL, value="&&", children=(p, acc),
+                    ExprKind.BINOP, Sort.BOOL, value="&&", children=(p, acc),
                     loc=loc, ty=Ty.BOOL,
                 )
             return acc
@@ -1790,7 +1791,7 @@ class BodyCompiler:
             acc = parts[-1]
             for p in reversed(parts[:-1]):
                 acc = Expr(
-                    "binop", Sort.BOOL, value="&&", children=(p, acc),
+                    ExprKind.BINOP, Sort.BOOL, value="&&", children=(p, acc),
                     loc=loc, ty=Ty.BOOL,
                 )
             return acc
@@ -1803,15 +1804,15 @@ class BodyCompiler:
                 )
             elem = ty.args[0]
             pay_l = Expr(
-                "oget", elem.sort, children=(left, dead_expr(elem)),
+                ExprKind.OGET, elem.sort, children=(left, dead_expr(elem)),
                 loc=loc, ty=elem,
             )
             pay_r = Expr(
-                "oget", elem.sort, children=(right, dead_expr(elem)),
+                ExprKind.OGET, elem.sort, children=(right, dead_expr(elem)),
                 loc=loc, ty=elem,
             )
             both_none = Expr(
-                "binop", Sort.BOOL, value="&&",
+                ExprKind.BINOP, Sort.BOOL, value="&&",
                 children=(
                     Expr.isnone(left, False, loc=loc),
                     Expr.isnone(right, False, loc=loc),
@@ -1819,11 +1820,11 @@ class BodyCompiler:
                 loc=loc, ty=Ty.BOOL,
             )
             both_some = Expr(
-                "binop", Sort.BOOL, value="&&",
+                ExprKind.BINOP, Sort.BOOL, value="&&",
                 children=(
                     Expr.isnone(left, True, loc=loc),
                     Expr(
-                        "binop", Sort.BOOL, value="&&",
+                        ExprKind.BINOP, Sort.BOOL, value="&&",
                         children=(
                             Expr.isnone(right, True, loc=loc),
                             self._eq_decider(pay_l, pay_r, loc),
@@ -1834,11 +1835,11 @@ class BodyCompiler:
                 loc=loc, ty=Ty.BOOL,
             )
             return Expr(
-                "binop", Sort.BOOL, value="||", children=(both_none, both_some),
+                ExprKind.BINOP, Sort.BOOL, value="||", children=(both_none, both_some),
                 loc=loc, ty=Ty.BOOL,
             )
         return Expr(
-            "cmp", Sort.BOOL, value="==", children=(left, right),
+            ExprKind.CMP, Sort.BOOL, value="==", children=(left, right),
             loc=loc, ty=Ty.BOOL,
         )
 
@@ -1896,13 +1897,13 @@ class BodyCompiler:
                     )
                 dec = self._eq_decider(left, right, loc)
                 if op == "!=":
-                    dec = Expr("not", Sort.BOOL, children=(dec,), loc=loc, ty=Ty.BOOL)
+                    dec = Expr(ExprKind.NOT, Sort.BOOL, children=(dec,), loc=loc, ty=Ty.BOOL)
                 cmps.append(dec)
                 continue
-            cmps.append(Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc, ty=Ty.BOOL))
+            cmps.append(Expr(ExprKind.CMP, Sort.BOOL, value=op, children=(left, right), loc=loc, ty=Ty.BOOL))
         acc = cmps[-1]
         for c in reversed(cmps[:-1]):
-            acc = Expr("binop", Sort.BOOL, value="&&", children=(c, acc), loc=loc, ty=Ty.BOOL)
+            acc = Expr(ExprKind.BINOP, Sort.BOOL, value="&&", children=(c, acc), loc=loc, ty=Ty.BOOL)
         return acc
 
     def _bool_test(self, node: ast.expr, env: dict[str, Expr]) -> Expr:
@@ -1911,15 +1912,15 @@ class BodyCompiler:
         if e.sort is Sort.BOOL:
             return e
         if e.sort is Sort.INT:
-            return Expr("cmp", Sort.BOOL, value="!=", children=(e, Expr.const(0, loc=e.loc)), loc=e.loc, ty=Ty.BOOL)
+            return Expr(ExprKind.CMP, Sort.BOOL, value="!=", children=(e, Expr.const(0, loc=e.loc)), loc=e.loc, ty=Ty.BOOL)
         if e.sort is Sort.FLOAT:
             return Expr(
-                "cmp", Sort.BOOL, value="!=",
+                ExprKind.CMP, Sort.BOOL, value="!=",
                 children=(e, Expr.const(0.0, loc=e.loc)), loc=e.loc, ty=Ty.BOOL,
             )
         if e.sort is Sort.RAT:
             return Expr(
-                "cmp", Sort.BOOL, value="!=",
+                ExprKind.CMP, Sort.BOOL, value="!=",
                 children=(e, rat_of(Expr.const(0, loc=e.loc))), loc=e.loc, ty=Ty.BOOL,
             )
         raise PyanttError(
@@ -2003,7 +2004,7 @@ def _while_assigned_names(stmts: list[ast.stmt]) -> set[str]:
 
 
 def _var_names(e: Expr, out: set[str]) -> None:
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         out.add(str(e.value))
     for c in e.children:
         _var_names(c, out)
@@ -2012,7 +2013,7 @@ def _var_names(e: Expr, out: set[str]) -> None:
 def _subst_vars(e: Expr, env: dict[str, Expr]) -> Expr:
     """`var` nodes renamed to their env exprs — the measure instantiated
     at the loop's entry environment."""
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         return env.get(str(e.value), e)
     if e.children:
         return dataclasses.replace(
@@ -2022,7 +2023,7 @@ def _subst_vars(e: Expr, env: dict[str, Expr]) -> Expr:
 
 
 def _has_call(e: Expr) -> bool:
-    return e.kind in ("call", "loopcall", "shadowcall", "foldcall") or any(
+    return e.kind in (ExprKind.CALL, ExprKind.LOOPCALL, ExprKind.SHADOWCALL, ExprKind.FOLDCALL) or any(
         _has_call(c) for c in e.children
     )
 
@@ -2030,18 +2031,18 @@ def _has_call(e: Expr) -> bool:
 def _hole(ty: Ty, loc: Loc | None) -> Expr:
     """A fallthrough marker inside a `_Seq.term` template — replaced by
     the enclosing block's continuation term (see `_if`)."""
-    return Expr("hole", ty.sort, loc=loc, ty=ty)
+    return Expr(ExprKind.HOLE, ty.sort, loc=loc, ty=ty)
 
 
 def _has_hole(e: Expr) -> bool:
-    return e.kind == "hole" or any(_has_hole(c) for c in e.children)
+    return e.kind == ExprKind.HOLE or any(_has_hole(c) for c in e.children)
 
 
 def _fill_holes(e: Expr, cont: Expr | None) -> Expr:
     """Substitute `cont` for every `hole` in a `_Seq.term` template.
     `cont=None` (or a `cont` still carrying holes) leaves them pending
     for an outer continuation."""
-    if e.kind == "hole":
+    if e.kind == ExprKind.HOLE:
         return cont if cont is not None else e
     children = tuple(_fill_holes(c, cont) for c in e.children)
     if all(n is c for c, n in zip(e.children, children)):

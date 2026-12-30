@@ -36,6 +36,7 @@ from .ir import (
     LOOP_ELEM,
     LOOP_FUEL,
     Expr,
+    ExprKind,
     ListLoopHelper,
     LoopHelper,
     Sort,
@@ -70,7 +71,7 @@ def _docstring_stmt(st: ast.stmt) -> bool:
 
 
 def _int_lit(e: Expr | None) -> int | None:
-    if e is not None and e.kind == "const" and e.sort is Sort.INT and isinstance(e.value, int):
+    if e is not None and e.kind == ExprKind.CONST and e.sort is Sort.INT and isinstance(e.value, int):
         return int(e.value)
     return None
 
@@ -117,7 +118,7 @@ def _res_op(op: str, a: Expr | None, b: Expr | None, loc: Loc | None) -> Expr | 
         return a
     if ca == 0:
         return b if op == "+" else _res_neg(b, loc)
-    return Expr("binop", Sort.INT, value=op, children=(a, b), loc=loc)
+    return Expr(ExprKind.BINOP, Sort.INT, value=op, children=(a, b), loc=loc)
 
 
 def _res_neg(e: Expr | None, loc: Loc | None) -> Expr | None:
@@ -128,7 +129,7 @@ def _res_neg(e: Expr | None, loc: Loc | None) -> Expr | None:
         return Expr.const(-c, loc=loc)
     if e.sort is not Sort.INT:
         raise PyanttError("arithmetic inside `for` must be on ints", loc)
-    return Expr("neg", Sort.INT, children=(e,), loc=loc)
+    return Expr(ExprKind.NEG, Sort.INT, children=(e,), loc=loc)
 
 
 def _res_scale(e: Expr | None, k: int, loc: Loc | None) -> Expr | None:
@@ -140,7 +141,7 @@ def _res_scale(e: Expr | None, k: int, loc: Loc | None) -> Expr | None:
     if c is not None:
         return Expr.const(c * k, loc=loc)
     return Expr(
-        "binop", Sort.INT, value="*", children=(Expr.const(k, loc=loc), e), loc=loc
+        ExprKind.BINOP, Sort.INT, value="*", children=(Expr.const(k, loc=loc), e), loc=loc
     )
 
 
@@ -154,7 +155,7 @@ def _res_mul(a: Expr | None, b: Expr | None, loc: Loc | None) -> Expr | None:
         return Expr.const(0, loc=loc) if cb == 0 else a
     if ca in (0, 1):
         return Expr.const(0, loc=loc) if ca == 0 else b
-    return Expr("binop", Sort.INT, value="*", children=(a, b), loc=loc)
+    return Expr(ExprKind.BINOP, Sort.INT, value="*", children=(a, b), loc=loc)
 
 
 def _form_merge(f: _Form, g: _Form, sign: int, loc: Loc | None) -> _Form:
@@ -190,11 +191,11 @@ def _form_mul(f: _Form, g: _Form, loc: Loc | None) -> _Form:
 
 
 def _cap_var(name: str, e: Expr) -> Expr:
-    return Expr("var", e.sort, value=LOOP_CAP + name, ty=e.ty or ty_of_sort(e.sort))
+    return Expr(ExprKind.VAR, e.sort, value=LOOP_CAP + name, ty=e.ty or ty_of_sort(e.sort))
 
 
 def _cap_names(e: Expr, out: set[tuple[str, Ty]]) -> None:
-    if e.kind == "var" and isinstance(e.value, str) and e.value.startswith(LOOP_CAP):
+    if e.kind == ExprKind.VAR and isinstance(e.value, str) and e.value.startswith(LOOP_CAP):
         out.add((e.value[len(LOOP_CAP):], e.ty))
     for c in e.children:
         _cap_names(c, out)
@@ -202,7 +203,7 @@ def _cap_names(e: Expr, out: set[tuple[str, Ty]]) -> None:
 
 def _subst_caps(e: Expr, env: dict[str, Expr]) -> Expr:
     """Replace `var cap:<name>` nodes by the pre-loop env expressions."""
-    if e.kind == "var" and isinstance(e.value, str) and e.value.startswith(LOOP_CAP):
+    if e.kind == ExprKind.VAR and isinstance(e.value, str) and e.value.startswith(LOOP_CAP):
         return env[e.value[len(LOOP_CAP):]]
     if e.children:
         return dataclasses.replace(
@@ -443,46 +444,46 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
     b_minus_a = (
         b_expr
         if _int_lit(a_expr) == 0
-        else Expr("binop", Sort.INT, value="-", children=(b_expr, a_expr), loc=loc)
+        else Expr(ExprKind.BINOP, Sort.INT, value="-", children=(b_expr, a_expr), loc=loc)
     )
     if step == 1:
         q = b_minus_a
     else:
         q = Expr(
-            "binop",
+            ExprKind.BINOP,
             Sort.INT,
             value="//",
             children=(
                 Expr(
-                    "binop", Sort.INT, value="+",
+                    ExprKind.BINOP, Sort.INT, value="+",
                     children=(b_minus_a, Expr.const(step - 1, loc=loc)), loc=loc,
                 ),
                 Expr.const(step, loc=loc),
             ),
             loc=loc,
         )
-    fuel = Expr("tonat", Sort.NAT, children=(q,), loc=loc)
+    fuel = Expr(ExprKind.TONAT, Sort.NAT, children=(q,), loc=loc)
     test = Expr(
-        "cmp",
+        ExprKind.CMP,
         Sort.BOOL,
         value="==",
         children=(
             Expr(
-                "ofnat", Sort.INT,
-                children=(Expr("tonat", Sort.NAT, children=(b_minus_a,)),), loc=loc,
+                ExprKind.OFNAT, Sort.INT,
+                children=(Expr(ExprKind.TONAT, Sort.NAT, children=(b_minus_a,)),), loc=loc,
             ),
             Expr.const(0, loc=loc),
         ),
         loc=loc,
     )
-    q_minus_1 = Expr("binop", Sort.INT, value="-", children=(q, Expr.const(1, loc=loc)), loc=loc)
+    q_minus_1 = Expr(ExprKind.BINOP, Sort.INT, value="-", children=(q, Expr.const(1, loc=loc)), loc=loc)
     stride = (
         q_minus_1
         if step == 1
-        else Expr("binop", Sort.INT, value="*", children=(q_minus_1, Expr.const(step, loc=loc)), loc=loc)
+        else Expr(ExprKind.BINOP, Sort.INT, value="*", children=(q_minus_1, Expr.const(step, loc=loc)), loc=loc)
     )
     i_last = stride if _int_lit(a_expr) == 0 else Expr(
-        "binop", Sort.INT, value="+", children=(a_expr, stride), loc=loc
+        ExprKind.BINOP, Sort.INT, value="+", children=(a_expr, stride), loc=loc
     )
 
     # -- classify assigned vars -------------------------------------------
@@ -561,7 +562,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
             loc=loc,
         )
         loopcall = Expr(
-            "loopcall",
+            ExprKind.LOOPCALL,
             Sort.INT if len(accs) == 1 else Sort.TUPLE,
             children=(
                 fuel,
@@ -586,7 +587,7 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
         terms: list[Expr] = []
         if f.i != 0:
             terms.append(i_last if f.i == 1 else Expr(
-                "binop", Sort.INT, value="*",
+                ExprKind.BINOP, Sort.INT, value="*",
                 children=(Expr.const(f.i, loc=loc), i_last), loc=loc,
             ))
         for acc, c in f.accs.items():
@@ -599,18 +600,18 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
                     loc,
                 )
             prev = Expr(
-                "binop", Sort.INT, value="+",
+                ExprKind.BINOP, Sort.INT, value="+",
                 children=(
                     env[acc],
                     Expr(
-                        "binop", Sort.INT, value="*",
+                        ExprKind.BINOP, Sort.INT, value="*",
                         children=(q_minus_1, _subst_caps(d, env)), loc=loc,
                     ),
                 ),
                 loc=loc,
             )
             terms.append(prev if c == 1 else Expr(
-                "binop", Sort.INT, value="*",
+                ExprKind.BINOP, Sort.INT, value="*",
                 children=(Expr.const(c, loc=loc), prev), loc=loc,
             ))
         if f.res is not None:
@@ -621,9 +622,9 @@ def analyze_for(compiler, stmt: ast.For, env: dict[str, Expr]) -> LoopOutcome:
             terms.append(_subst_caps(f.res, env))
         e_closed = terms[0]
         for t in terms[1:]:
-            e_closed = Expr("binop", Sort.INT, value="+", children=(e_closed, t), loc=loc)
+            e_closed = Expr(ExprKind.BINOP, Sort.INT, value="+", children=(e_closed, t), loc=loc)
         entries[name] = Expr(
-            "ite", Sort.INT, children=(test, env[name], e_closed), loc=loc
+            ExprKind.ITE, Sort.INT, children=(test, env[name], e_closed), loc=loc
         )
 
     return LoopOutcome(
@@ -699,7 +700,7 @@ def _eval(
 
 def _binder_names(e: Expr, out: set[str]) -> None:
     """All `var` values of a residual (`cap:`/`acc:`/`elem` keys)."""
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         out.add(str(e.value))
     for c in e.children:
         _binder_names(c, out)
@@ -707,7 +708,7 @@ def _binder_names(e: Expr, out: set[str]) -> None:
 
 def _has_acc_binder(e: Expr) -> bool:
     """Whether a residual mentions any loop-carried `acc:` binder."""
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         return str(e.value).startswith(LOOP_ACC)
     return any(_has_acc_binder(c) for c in e.children)
 
@@ -717,14 +718,14 @@ def _spine_terms(e: Expr, acc_sort: Sort) -> list[tuple[int, Expr]]:
     (sign ±1), `++` for lists (append is non-commutative: sign is +1 and
     the ORDER of the terms is the concatenation order)."""
     if acc_sort is Sort.INT:
-        if e.kind == "binop" and e.value == "+":
+        if e.kind == ExprKind.BINOP and e.value == "+":
             return _spine_terms(e.children[0], acc_sort) + _spine_terms(e.children[1], acc_sort)
-        if e.kind == "binop" and e.value == "-":
+        if e.kind == ExprKind.BINOP and e.value == "-":
             return _spine_terms(e.children[0], acc_sort) + [
                 (-s, t) for s, t in _spine_terms(e.children[1], acc_sort)
             ]
         return [(1, e)]
-    if e.kind == "append":
+    if e.kind == ExprKind.APPEND:
         return _spine_terms(e.children[0], acc_sort) + _spine_terms(e.children[1], acc_sort)
     return [(1, e)]
 
@@ -734,19 +735,19 @@ def _fold_terms(terms: list[tuple[int, Expr]], sort: Sort, loc: Loc) -> Expr:
     if sort is Sort.LIST:
         acc = terms[0][1]
         for _, t in terms[1:]:
-            acc = Expr("append", Sort.LIST, children=(acc, t), loc=loc, ty=acc.ty)
+            acc = Expr(ExprKind.APPEND, Sort.LIST, children=(acc, t), loc=loc, ty=acc.ty)
         return acc
     pos = [t for s, t in terms if s > 0]
     neg = [t for s, t in terms if s < 0]
     ps = pos[0] if pos else Expr.const(0, loc=loc)
     for t in pos[1:]:
-        ps = Expr("binop", Sort.INT, value="+", children=(ps, t), loc=loc, ty=Ty.INT)
+        ps = Expr(ExprKind.BINOP, Sort.INT, value="+", children=(ps, t), loc=loc, ty=Ty.INT)
     if not neg:
         return ps
     ns = neg[0]
     for t in neg[1:]:
-        ns = Expr("binop", Sort.INT, value="+", children=(ns, t), loc=loc, ty=Ty.INT)
-    return Expr("binop", Sort.INT, value="-", children=(ps, ns), loc=loc, ty=Ty.INT)
+        ns = Expr(ExprKind.BINOP, Sort.INT, value="+", children=(ns, t), loc=loc, ty=Ty.INT)
+    return Expr(ExprKind.BINOP, Sort.INT, value="-", children=(ps, ns), loc=loc, ty=Ty.INT)
 
 
 def _is_elem_singleton(d: Expr) -> bool:
@@ -754,9 +755,9 @@ def _is_elem_singleton(d: Expr) -> bool:
     its shadow is the identity, so the helper spec states `a ++ xs`
     directly (no `E` decl)."""
     return (
-        d.kind == "list"
+        d.kind == ExprKind.LIST
         and len(d.children) == 1
-        and d.children[0].kind == "var"
+        and d.children[0].kind == ExprKind.VAR
         and d.children[0].value == LOOP_ELEM
     )
 
@@ -801,15 +802,15 @@ def _apply_append(
         cond = guards[0]
         for g in guards[1:]:
             cond = Expr(
-                "binop", Sort.BOOL, value="&&", children=(cond, g), ty=Ty.BOOL
+                ExprKind.BINOP, Sort.BOOL, value="&&", children=(cond, g), ty=Ty.BOOL
             )
         item = Expr(
-            "ite", Sort.LIST,
+            ExprKind.ITE, Sort.LIST,
             children=(cond, item, Expr.list((), ty=item.ty, loc=loc)),
             loc=loc, ty=item.ty,
         )
     residuals[name] = Expr(
-        "append", Sort.LIST, children=(target, item), loc=loc,
+        ExprKind.APPEND, Sort.LIST, children=(target, item), loc=loc,
         ty=target.ty if target.ty is not None and target.ty.args else item.ty,
     )
     iter_env[name] = residuals[name]
@@ -855,7 +856,7 @@ def _cond_append(
     test = compiler._bool_test(st.test, iter_env)
     _append_stmts(compiler, st.body, iter_env, residuals, (*guards, test))
     if st.orelse:
-        neg = Expr("not", Sort.BOOL, children=(test,), ty=Ty.BOOL)
+        neg = Expr(ExprKind.NOT, Sort.BOOL, children=(test,), ty=Ty.BOOL)
         _append_stmts(compiler, st.orelse, iter_env, residuals, (*guards, neg))
 
 
@@ -917,7 +918,7 @@ def analyze_list_for(
 
     # residual env: unassigned names -> `cap:` vars, loop var -> `elem`,
     # each assigned var -> its current residual (init `acc:<name>`).
-    elem_var = Expr("var", elem_ty.sort, value=LOOP_ELEM, ty=elem_ty)
+    elem_var = Expr(ExprKind.VAR, elem_ty.sort, value=LOOP_ELEM, ty=elem_ty)
     iter_env: dict[str, Expr] = {
         name: _cap_var(name, e)
         for name, e in env.items()
@@ -929,7 +930,7 @@ def analyze_list_for(
     for name in sorted(assigned):
         if name in env:
             iter_env[name] = Expr(
-                "var", env[name].sort, value=LOOP_ACC + name, ty=env[name].ty
+                ExprKind.VAR, env[name].sort, value=LOOP_ACC + name, ty=env[name].ty
             )
 
     for st in stmt.body:
@@ -998,7 +999,7 @@ def analyze_list_for(
             fresh.append(name)
             continue
         r = residuals[name]
-        if r.kind == "var" and r.value == LOOP_ACC + name:
+        if r.kind == ExprKind.VAR and r.value == LOOP_ACC + name:
             continue  # effectively unchanged (e.g. `x = x`)
         acc_ty = env[name].ty
         acc_key = LOOP_ACC + name
@@ -1042,7 +1043,7 @@ def analyze_list_for(
             terms = _spine_terms(r, acc_ty.sort)
             hits = [
                 i for i, (s, t) in enumerate(terms)
-                if t.kind == "var" and t.value == acc_key
+                if t.kind == ExprKind.VAR and t.value == acc_key
             ]
             if len(hits) == 1:
                 delta_terms = [
@@ -1126,7 +1127,7 @@ def analyze_list_for(
         )
         ret_ty = acc_tys[0] if len(accs) == 1 else Ty.tuple(*acc_tys)
         loopcall = Expr(
-            "loopcall", ret_ty.sort,
+            ExprKind.LOOPCALL, ret_ty.sort,
             children=(source, *(env[c] for c, _ in caps), *(env[a] for a in accs)),
             value=helper.id, loc=loc, ty=ret_ty,
         )
@@ -1137,17 +1138,17 @@ def analyze_list_for(
 
     # recomputed vars: `cond (len xs ≡ 0) v_pre e[elem ↦ last, acc ↦ penult]`
     if recomputed:
-        len_src = Expr("len", Sort.INT, children=(source,), loc=loc, ty=Ty.INT)
+        len_src = Expr(ExprKind.LEN, Sort.INT, children=(source,), loc=loc, ty=Ty.INT)
         last_idx = Expr(
-            "binop", Sort.INT, value="-",
+            ExprKind.BINOP, Sort.INT, value="-",
             children=(len_src, Expr.const(1, loc=loc)), loc=loc, ty=Ty.INT,
         )
         last = Expr(
-            "getor", elem_ty.sort,
+            ExprKind.GETOR, elem_ty.sort,
             children=(source, last_idx, dead_expr(elem_ty)), loc=loc, ty=elem_ty,
         )
         penult_src = Expr(
-            "take", Sort.LIST, children=(source, last_idx), loc=loc, ty=source.ty,
+            ExprKind.TAKE, Sort.LIST, children=(source, last_idx), loc=loc, ty=source.ty,
         )
         penult: dict[str, Expr] = {}
         if acc_rows and helper is not None:
@@ -1156,7 +1157,7 @@ def analyze_list_for(
                 if op == "fold":
                     # penultimate fold value: `F_j (init xs) c… a`
                     penult[name] = Expr(
-                        "foldcall", helper.acc_tys[j].sort,
+                        ExprKind.FOLDCALL, helper.acc_tys[j].sort,
                         value=(helper.id, j),
                         children=(
                             penult_src,
@@ -1167,38 +1168,38 @@ def analyze_list_for(
                     )
                 elif helper.shadows[j] is not None:
                     e_app = Expr(
-                        "shadowcall", helper.acc_tys[j].sort,
+                        ExprKind.SHADOWCALL, helper.acc_tys[j].sort,
                         value=(helper.id, j),
                         children=(penult_src, *(env[c] for c, _ in caps)),
                         loc=loc, ty=helper.acc_tys[j],
                     )
                     penult[name] = Expr(
-                        "append" if op == "++" else "binop",
+                        ExprKind.APPEND if op == "++" else "binop",
                         base.sort,
                         value=None if op == "++" else op,
                         children=(base, e_app), loc=loc, ty=base.ty,
                     )
                 elif op == "++":  # `[x]`-singleton delta: penult = a ++ init xs
                     penult[name] = Expr(
-                        "append", Sort.LIST, children=(base, penult_src),
+                        ExprKind.APPEND, Sort.LIST, children=(base, penult_src),
                         loc=loc, ty=base.ty,
                     )
                 else:  # const int delta: a ± (len - 1) · d
                     coef = Expr(
-                        "binop", Sort.INT, value="*",
+                        ExprKind.BINOP, Sort.INT, value="*",
                         children=(last_idx, _subst_caps(d, env)), loc=loc, ty=Ty.INT,
                     )
                     penult[name] = Expr(
-                        "binop", Sort.INT, value=op, children=(base, coef),
+                        ExprKind.BINOP, Sort.INT, value=op, children=(base, coef),
                         loc=loc, ty=Ty.INT,
                     )
         test = Expr(
-            "cmp", Sort.BOOL, value="==",
+            ExprKind.CMP, Sort.BOOL, value="==",
             children=(len_src, Expr.const(0, loc=loc)), loc=loc, ty=Ty.BOOL,
         )
 
         def subst_recomputed(e: Expr) -> Expr:
-            if e.kind == "var":
+            if e.kind == ExprKind.VAR:
                 v = str(e.value)
                 if v == LOOP_ELEM:
                     return last
@@ -1215,7 +1216,7 @@ def analyze_list_for(
         for name in recomputed:
             e_last = subst_recomputed(residuals[name])
             entries[name] = Expr(
-                "ite", env[name].sort, children=(test, env[name], e_last),
+                ExprKind.ITE, env[name].sort, children=(test, env[name], e_last),
                 loc=loc, ty=env[name].ty,
             )
 

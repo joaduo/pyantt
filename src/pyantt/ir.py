@@ -215,7 +215,69 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
     return False
 
 
-# IR node kinds (Expr.kind):
+class ExprKind:
+    """`Expr.kind` node tags — the IR vocabulary catalogued in the comment
+    block below. Plain strings (not an `Enum`): `Expr.kind` is a `str`
+    field compared with `==`/`in` across modules."""
+
+    CONST = "const"
+    PCONST = "pconst"
+    NCONST = "nconst"
+    VAR = "var"
+    CALL = "call"
+    SPECREF = "specref"
+    LOOPCALL = "loopcall"
+    SHADOWCALL = "shadowcall"
+    FOLDCALL = "foldcall"
+    PROJ = "proj"
+    ATTR = "attr"
+    RECORD = "record"
+    TUPLE = "tuple"
+    LIST = "list"
+    APPEND = "append"
+    LEN = "len"
+    GETELEM = "getelem"
+    GETOR = "getor"
+    TAKE = "take"
+    DROP = "drop"
+    SOME = "some"
+    NONE = "none"
+    ISNONE = "isnone"
+    OGET = "oget"
+    TONAT = "tonat"
+    OFNAT = "ofnat"
+    NEG = "neg"
+    NOT = "not"
+    BINOP = "binop"
+    OFINT = "ofint"
+    FRAC = "frac"
+    RNUM = "rnum"
+    RDEN = "rden"
+    CMP = "cmp"
+    ITE = "ite"
+    HOLE = "hole"
+    RESULT = "result"
+    OLD = "old"
+    ALL = "all"
+    ANY = "any"
+    PAND = "pand"
+    POR = "por"
+    PNOT = "pnot"
+    IFF = "iff"
+    COERCE = "coerce"
+    FORALL = "forall"
+    ANTTREF = "anttref"
+    LFOLD = "lfold"
+
+
+# `Expr.value` marker on a user-written `take`/`drop` slice node:
+# `value=(SLICE_MARK, lo, hi)` — `warn_deltas` flags the `up`-clamp delta
+# on bounds not provably ≥ 0; generated take/drop machinery keeps
+# `value=None` (contracts.list_slice).
+SLICE_MARK = "slice"
+
+
+# IR node kinds (Expr.kind — see `ExprKind`):
 #   const    value: int | bool | float — int→ℤ, bool→Bool, float→Float
 #            (floats carry the Python value; the backend emits `of_bits`)
 #   pconst   value: True | False  (prop-level True/False -> Unit / ⊥)
@@ -226,6 +288,9 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #            the checked package (same- or cross-module); children: arg
 #            Exprs, sort: callee return sort (contracts may not contain
 #            calls)
+#   specref  value: CalleeRef — a `name(arg, …)` application of a
+#            @pa.spec/@pa.lemma abbrev inside a contract; children: arg
+#            Exprs, sort PROP
 #   loopcall value: loop helper id — a generated loop-helper application;
 #            for range loops children: (fuel, *cap args, *acc args) where
 #            fuel is `tonat`; for list loops: (source, *cap args, *acc args);
@@ -248,6 +313,9 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
 #   len      children: (e,) — `of_nat (length e)` (list length as ℤ)
 #   getelem  children: (list e, int i) — `get_elem? e (up i)`; sort
 #            OPTION(elem) — indexing is a proposition in PyAnTT
+#   getor    children: (list e, int i, dead d) — `lget_or e (up i) d` —
+#            the list payload at a possibly out-of-range index; `d` is a
+#            dead default (`dead_expr`) only read under the bounds guard
 #   take     children: (list e, int k) — `take (up k) e` — a `xs[:b]`/
 #            `xs[a:b]` slice (or the penultimate prefix of a `for x in
 #            xs` recomputed var); `xs[a:b]` is `take (up (b - a)) (drop
@@ -345,7 +413,7 @@ class AnttRef:
 
 @dataclasses.dataclass(frozen=True)
 class Expr:
-    kind: str
+    kind: str  # an `ExprKind` tag
     sort: Sort
     children: tuple["Expr", ...] = ()
     value: object = None
@@ -362,23 +430,23 @@ class Expr:
             ty = Ty.FLOAT
         else:
             ty = Ty.INT
-        return Expr("const", ty.sort, value=value, loc=loc, ty=ty)
+        return Expr(ExprKind.CONST, ty.sort, value=value, loc=loc, ty=ty)
 
     @staticmethod
     def pconst(value: bool, loc: Loc | None = None) -> "Expr":
-        return Expr("pconst", Sort.PROP, value=value, loc=loc)
+        return Expr(ExprKind.PCONST, Sort.PROP, value=value, loc=loc)
 
     @staticmethod
     def var(name: str, ty: Ty, loc: Loc | None = None) -> "Expr":
-        return Expr("var", ty.sort, value=name, loc=loc, ty=ty)
+        return Expr(ExprKind.VAR, ty.sort, value=name, loc=loc, ty=ty)
 
     @staticmethod
     def result(ty: Ty, loc: Loc | None = None) -> "Expr":
-        return Expr("result", ty.sort, loc=loc, ty=ty)
+        return Expr(ExprKind.RESULT, ty.sort, loc=loc, ty=ty)
 
     @staticmethod
     def old(inner: "Expr", loc: Loc | None = None) -> "Expr":
-        return Expr("old", inner.sort, children=(inner,), loc=loc, ty=inner.ty)
+        return Expr(ExprKind.OLD, inner.sort, children=(inner,), loc=loc, ty=inner.ty)
 
     @staticmethod
     def tuple(children: tuple["Expr", ...], ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
@@ -389,11 +457,11 @@ class Expr:
                 if all(t is not None for t in elem_tys)
                 else None
             )
-        return Expr("tuple", Sort.TUPLE, children=children, loc=loc, ty=ty)
+        return Expr(ExprKind.TUPLE, Sort.TUPLE, children=children, loc=loc, ty=ty)
 
     @staticmethod
     def proj(inner: "Expr", index: int, loc: Loc | None = None) -> "Expr":
-        if inner.kind == "tuple":
+        if inner.kind == ExprKind.TUPLE:
             # `.j` of a literal collapses at IR level — AnTT can't infer a
             # bare literal's type for the projection anyway.
             return inner.children[index]
@@ -401,63 +469,63 @@ class Expr:
         if inner.ty is not None and inner.ty.kind == "tuple":
             ty = inner.ty.args[index]
         sort = ty.sort if ty is not None else Sort.INT
-        return Expr("proj", sort, children=(inner,), value=index, loc=loc, ty=ty)
+        return Expr(ExprKind.PROJ, sort, children=(inner,), value=index, loc=loc, ty=ty)
 
     @staticmethod
     def attr(inner: "Expr", field: str, loc: Loc | None = None) -> "Expr":
         if inner.ty is not None and inner.ty.kind == "record":
             i = inner.ty.fields.index(field)
-            if inner.kind == "record":
+            if inner.kind == ExprKind.RECORD:
                 # `.f` of a `record { … }` literal collapses at IR level.
                 return inner.children[i]
             ty = inner.ty.args[i]
-            return Expr("attr", ty.sort, children=(inner,), value=field, loc=loc, ty=ty)
-        return Expr("attr", Sort.INT, children=(inner,), value=field, loc=loc)
+            return Expr(ExprKind.ATTR, ty.sort, children=(inner,), value=field, loc=loc, ty=ty)
+        return Expr(ExprKind.ATTR, Sort.INT, children=(inner,), value=field, loc=loc)
 
     @staticmethod
     def record(ty: Ty, children: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
         """A `record { f = e; … }` literal; `ty` is a ``record`` ``Ty``."""
-        return Expr("record", Sort.RECORD, children=children, value=ty.name, loc=loc, ty=ty)
+        return Expr(ExprKind.RECORD, Sort.RECORD, children=children, value=ty.name, loc=loc, ty=ty)
 
     @staticmethod
     def list(children: tuple["Expr", ...], ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
         if ty is None:
             ty = Ty.list(children[0].ty if children else None)
-        return Expr("list", Sort.LIST, children=children, loc=loc, ty=ty)
+        return Expr(ExprKind.LIST, Sort.LIST, children=children, loc=loc, ty=ty)
 
     @staticmethod
     def some(inner: "Expr", ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
         return Expr(
-            "some", Sort.OPTION, children=(inner,), loc=loc,
+            ExprKind.SOME, Sort.OPTION, children=(inner,), loc=loc,
             ty=ty if ty is not None else Ty.option(inner.ty),
         )
 
     @staticmethod
     def none(ty: Ty | None = None, loc: Loc | None = None) -> "Expr":
-        return Expr("none", Sort.OPTION, loc=loc, ty=ty if ty is not None else Ty.option())
+        return Expr(ExprKind.NONE, Sort.OPTION, loc=loc, ty=ty if ty is not None else Ty.option())
 
     @staticmethod
     def isnone(inner: "Expr", negate: bool, loc: Loc | None = None) -> "Expr":
         return Expr(
-            "isnone", Sort.BOOL, children=(inner,),
+            ExprKind.ISNONE, Sort.BOOL, children=(inner,),
             value="is_not_none" if negate else "is_none", loc=loc, ty=Ty.BOOL,
         )
 
     @staticmethod
     def all_of(args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
-        return Expr("all", Sort.PROP, children=args, loc=loc)
+        return Expr(ExprKind.ALL, Sort.PROP, children=args, loc=loc)
 
     @staticmethod
     def any_of(args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
-        return Expr("any", Sort.PROP, children=args, loc=loc)
+        return Expr(ExprKind.ANY, Sort.PROP, children=args, loc=loc)
 
     @staticmethod
     def anttref(ref: "AnttRef", args: tuple["Expr", ...], loc: Loc | None = None) -> "Expr":
-        return Expr("anttref", Sort.PROP, children=args, value=ref, loc=loc)
+        return Expr(ExprKind.ANTTREF, Sort.PROP, children=args, value=ref, loc=loc)
 
     @staticmethod
     def forall(binder: str, lo: "Expr", hi: "Expr", body: "Expr", loc: Loc | None = None) -> "Expr":
-        return Expr("forall", Sort.PROP, children=(lo, hi, body), value=binder, loc=loc)
+        return Expr(ExprKind.FORALL, Sort.PROP, children=(lo, hi, body), value=binder, loc=loc)
 
 
 def promote_int_literal(e: Expr) -> Expr | None:
@@ -468,7 +536,7 @@ def promote_int_literal(e: Expr) -> Expr | None:
     *expression* would need a rounding `of_int` that Python's exact
     int↔float comparison does not have. Returns None when not applicable.
     """
-    if not (e.kind == "const" and e.sort is Sort.INT and isinstance(e.value, int)):
+    if not (e.kind == ExprKind.CONST and e.sort is Sort.INT and isinstance(e.value, int)):
         return None
     v = int(e.value)
     try:
@@ -655,7 +723,7 @@ def dead_expr(ty: Ty) -> Expr:
     if ty.kind == "list" or ty.kind in ("str", "bytes"):
         return Expr.list((), ty=ty)
     if ty.kind == "rat":
-        return Expr("ofint", Sort.RAT, children=(Expr.const(0),), ty=Ty.RAT)
+        return Expr(ExprKind.OFINT, Sort.RAT, children=(Expr.const(0),), ty=Ty.RAT)
     if ty.kind == "record":
         return Expr.record(ty, tuple(dead_expr(a) for a in ty.args))
     raise PyanttError(f"cannot make a dead value of type kind {ty.kind!r}")

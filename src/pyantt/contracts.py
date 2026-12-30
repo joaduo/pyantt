@@ -33,9 +33,11 @@ from .imports import Import
 from .ir import (
     LFOLD_ACC,
     LFOLD_ELEM,
+    SLICE_MARK,
     AnttRef,
     CalleeRef,
     Expr,
+    ExprKind,
     Sort,
     Ty,
     dead_expr,
@@ -304,9 +306,9 @@ def field_access(inner: Expr, attr: str, loc: Loc) -> Expr:
         return Expr.proj(inner, i, loc=loc)
     if ty is not None and ty.kind == "rat":
         if attr == "numerator":
-            return Expr("rnum", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+            return Expr(ExprKind.RNUM, Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
         if attr == "denominator":
-            return Expr("rden", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+            return Expr(ExprKind.RDEN, Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
         raise PyanttError(
             f"`Fraction` attribute `.{attr}` is not supported "
             "(only `.numerator` and `.denominator`)",
@@ -413,9 +415,9 @@ def bound_clauses(ty: Ty, e: Expr) -> list[Expr]:
         if t.kind == "bint":
             lo, hi = t.bounds
             return [
-                Expr("cmp", Sort.PROP, value="<=",
+                Expr(ExprKind.CMP, Sort.PROP, value="<=",
                      children=(Expr.const(lo), term), loc=term.loc),
-                Expr("cmp", Sort.PROP, value="<",
+                Expr(ExprKind.CMP, Sort.PROP, value="<",
                      children=(term, Expr.const(hi)), loc=term.loc),
             ]
         if t.kind == "tuple" and t.args:
@@ -431,26 +433,26 @@ def bound_clauses(ty: Ty, e: Expr) -> list[Expr]:
         if t.kind == "option" and t.args and _has_bint(t.args[0]):
             inner = t.args[0]
             payload = Expr(
-                "oget", inner.sort,
+                ExprKind.OGET, inner.sort,
                 children=(term, dead_expr(inner)), loc=term.loc, ty=inner,
             )
             not_none = Expr(
-                "cmp", Sort.PROP, value="==",
+                ExprKind.CMP, Sort.PROP, value="==",
                 children=(term, Expr.none(term.ty)), loc=term.loc,
             )
             return [
-                Expr("por", Sort.PROP, children=(not_none, c), loc=term.loc)
+                Expr(ExprKind.POR, Sort.PROP, children=(not_none, c), loc=term.loc)
                 for c in walk(inner, payload)
             ]
         if t.listish and t.args and _has_bint(t.args[0]):
             inner = t.args[0]
             b = f"__b{next(counter)}"
             elem = Expr(
-                "getor", inner.sort,
+                ExprKind.GETOR, inner.sort,
                 children=(term, Expr.var(b, Ty.INT), dead_expr(inner)),
                 loc=term.loc, ty=inner,
             )
-            hi = Expr("len", Sort.INT, children=(term,), loc=term.loc, ty=Ty.INT)
+            hi = Expr(ExprKind.LEN, Sort.INT, children=(term,), loc=term.loc, ty=Ty.INT)
             return [
                 Expr.forall(b, Expr.const(0), hi, c, loc=term.loc)
                 for c in walk(inner, elem)
@@ -488,7 +490,7 @@ def bounded_literal(
             Loc.from_node(args[0]),
         )
     lo, hi = ty.bounds
-    if term.kind == "const" and not lo <= int(term.value) < hi:
+    if term.kind == ExprKind.CONST and not lo <= int(term.value) < hi:
         raise PyanttError(
             f"`{name}({term.value})` is outside the type's range "
             f"{lo}..<{hi}",
@@ -536,7 +538,7 @@ def list_slice(
         if bound.sort is not Sort.INT:
             raise PyanttError("slice bounds must be int", bloc)
         if (
-            bound.kind == "const"
+            bound.kind == ExprKind.CONST
             and isinstance(bound.value, int)
             and not isinstance(bound.value, bool)
             and bound.value < 0
@@ -552,21 +554,21 @@ def list_slice(
     if lo is None:
         assert hi is not None
         return Expr(
-            "take", Sort.LIST, children=(inner, hi),
-            value=("slice", None, hi), loc=loc, ty=inner.ty,
+            ExprKind.TAKE, Sort.LIST, children=(inner, hi),
+            value=(SLICE_MARK, None, hi), loc=loc, ty=inner.ty,
         )
     if hi is None:
         return Expr(
-            "drop", Sort.LIST, children=(inner, lo),
-            value=("slice", lo, None), loc=loc, ty=inner.ty,
+            ExprKind.DROP, Sort.LIST, children=(inner, lo),
+            value=(SLICE_MARK, lo, None), loc=loc, ty=inner.ty,
         )
-    dropped = Expr("drop", Sort.LIST, children=(inner, lo), loc=loc, ty=inner.ty)
+    dropped = Expr(ExprKind.DROP, Sort.LIST, children=(inner, lo), loc=loc, ty=inner.ty)
     span = Expr(
-        "binop", Sort.INT, value="-", children=(hi, lo), loc=loc, ty=Ty.INT
+        ExprKind.BINOP, Sort.INT, value="-", children=(hi, lo), loc=loc, ty=Ty.INT
     )
     return Expr(
-        "take", Sort.LIST, children=(dropped, span),
-        value=("slice", lo, hi), loc=loc, ty=inner.ty,
+        ExprKind.TAKE, Sort.LIST, children=(dropped, span),
+        value=(SLICE_MARK, lo, hi), loc=loc, ty=inner.ty,
     )
 
 
@@ -685,9 +687,9 @@ def as_prop(expr: Expr, ctx: ContractContext | None = None) -> Expr:
     if expr.sort is Sort.PROP:
         return expr
     if expr.sort is Sort.BOOL:
-        if expr.kind == "const":
+        if expr.kind == ExprKind.CONST:
             return Expr.pconst(bool(expr.value), loc=expr.loc)
-        return Expr("coerce", Sort.PROP, children=(expr,), loc=expr.loc)
+        return Expr(ExprKind.COERCE, Sort.PROP, children=(expr,), loc=expr.loc)
     loc = expr.loc
     raise PyanttError(
         f"expected a proposition (a comparison or logical combination), got {expr.sort.value}",
@@ -781,7 +783,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                 raise PyanttError(
                     "list indices in contracts must be int", Loc.from_node(node.slice)
                 )
-            if idx.kind == "const" and isinstance(idx.value, int) and idx.value < 0:
+            if idx.kind == ExprKind.CONST and isinstance(idx.value, int) and idx.value < 0:
                 raise PyanttError(
                     "negative list indices are not supported "
                     "(`xs[i]` is `get_elem? xs (up i)` — `up` clamps at 0)",
@@ -798,7 +800,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                     # `get_elem?`'s `Option`.
                     elem_ty = inner.ty.args[0]
                     return Expr(
-                        "getor", elem_ty.sort,
+                        ExprKind.GETOR, elem_ty.sort,
                         children=(inner, idx, dead_expr(elem_ty)), loc=loc,
                         ty=elem_ty,
                     )
@@ -811,7 +813,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                     )
             elem = inner.ty.args[0] if inner.ty.args else None
             return Expr(
-                "getelem", Sort.OPTION, children=(inner, idx), loc=loc,
+                ExprKind.GETELEM, Sort.OPTION, children=(inner, idx), loc=loc,
                 ty=Ty.option(elem),
             )
         if inner.ty is None or inner.ty.kind != "tuple":
@@ -873,16 +875,16 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
         is_and = isinstance(node.op, ast.And)
         # constant folding: `⊥` absorbs `and`, `Unit` absorbs `or`
         if is_and:
-            if any(p.kind == "pconst" and not p.value for p in parts):
+            if any(p.kind == ExprKind.PCONST and not p.value for p in parts):
                 return Expr.pconst(False, loc=loc)
-            parts = [p for p in parts if p.kind != "pconst" or not p.value]
+            parts = [p for p in parts if p.kind != ExprKind.PCONST or not p.value]
         else:
-            if any(p.kind == "pconst" and p.value for p in parts):
+            if any(p.kind == ExprKind.PCONST and p.value for p in parts):
                 return Expr.pconst(True, loc=loc)
-            parts = [p for p in parts if p.kind != "pconst" or p.value]
+            parts = [p for p in parts if p.kind != ExprKind.PCONST or p.value]
         if not parts:
             return Expr.pconst(is_and, loc=loc)
-        kind = "pand" if is_and else "por"
+        kind = ExprKind.PAND if is_and else ExprKind.POR
         # fold right, matching the right-associativity of × and ⊎
         acc = parts[-1]
         for part in reversed(parts[:-1]):
@@ -892,22 +894,22 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
     if isinstance(node, ast.UnaryOp):
         if isinstance(node.op, ast.Not):
             inner = as_prop(_translate(node.operand, ctx), ctx)
-            if inner.kind == "pconst":
+            if inner.kind == ExprKind.PCONST:
                 return Expr.pconst(not inner.value, loc=loc)
-            return Expr("pnot", Sort.PROP, children=(inner,), loc=loc)
+            return Expr(ExprKind.PNOT, Sort.PROP, children=(inner,), loc=loc)
         if isinstance(node.op, ast.USub):
             operand = _translate(node.operand, ctx)
             if operand.sort is Sort.FLOAT:
-                if operand.kind == "const":
+                if operand.kind == ExprKind.CONST:
                     return Expr.const(-float(operand.value), loc=loc)
-                return Expr("neg", Sort.FLOAT, children=(operand,), loc=loc, ty=Ty.FLOAT)
+                return Expr(ExprKind.NEG, Sort.FLOAT, children=(operand,), loc=loc, ty=Ty.FLOAT)
             if operand.sort is Sort.RAT:
-                return Expr("neg", Sort.RAT, children=(operand,), loc=loc, ty=Ty.RAT)
+                return Expr(ExprKind.NEG, Sort.RAT, children=(operand,), loc=loc, ty=Ty.RAT)
             if operand.sort is not Sort.INT:
                 raise PyanttError("unary minus requires an int, float or Fraction operand", loc)
-            if operand.kind == "const":
+            if operand.kind == ExprKind.CONST:
                 return Expr.const(-int(operand.value), loc=loc)
-            return Expr("neg", Sort.INT, children=(operand,), loc=loc, ty=Ty.INT)
+            return Expr(ExprKind.NEG, Sort.INT, children=(operand,), loc=loc, ty=Ty.INT)
         if isinstance(node.op, ast.UAdd):
             return _translate(node.operand, ctx)
         raise PyanttError(f"unsupported unary operator in contract: {type(node.op).__name__}", loc)
@@ -934,7 +936,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                 )
             ty = left.ty if left.ty is not None and left.ty.args else right.ty
             return Expr(
-                "append", Sort.LIST, children=(left, right), loc=loc, ty=ty
+                ExprKind.APPEND, Sort.LIST, children=(left, right), loc=loc, ty=ty
             )
         if left.sort is Sort.RAT or right.sort is Sort.RAT:
             if left.sort is Sort.FLOAT or right.sort is Sort.FLOAT:
@@ -1012,7 +1014,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                 raise PyanttError(f"operator {op} requires integer operands ({side} is not int)", loc)
         if op == "**":
             return power_expr(left, right, loc)
-        return Expr("binop", Sort.INT, value=op, children=(left, right), loc=loc, ty=Ty.INT)
+        return Expr(ExprKind.BINOP, Sort.INT, value=op, children=(left, right), loc=loc, ty=Ty.INT)
 
     raise PyanttError(
         f"unsupported expression in contract: {type(node).__name__}", loc
@@ -1027,7 +1029,7 @@ def power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
     type, which the subset does not have.
     """
     if not (
-        right.kind == "const"
+        right.kind == ExprKind.CONST
         and right.sort is Sort.INT
         and isinstance(right.value, int)
         and right.value >= 0
@@ -1038,10 +1040,10 @@ def power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
             right.loc or loc,
         )
     exponent = int(right.value)
-    if left.kind == "const" and isinstance(left.value, int):
+    if left.kind == ExprKind.CONST and isinstance(left.value, int):
         return Expr.const(int(left.value) ** exponent, loc=loc)
-    nat = Expr("nconst", Sort.INT, value=exponent, loc=right.loc)
-    return Expr("binop", Sort.INT, value="**", children=(left, nat), loc=loc, ty=Ty.INT)
+    nat = Expr(ExprKind.NCONST, Sort.INT, value=exponent, loc=right.loc)
+    return Expr(ExprKind.BINOP, Sort.INT, value="**", children=(left, nat), loc=loc, ty=Ty.INT)
 
 
 def float_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
@@ -1069,7 +1071,7 @@ def float_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
                 right = promoted
     if left.sort is not Sort.FLOAT or right.sort is not Sort.FLOAT:
         raise PyanttError(f"operator `{op}` requires float operands", loc)
-    if left.kind == "const" and right.kind == "const":
+    if left.kind == ExprKind.CONST and right.kind == ExprKind.CONST:
         lv, rv = float(left.value), float(right.value)
         if op == "/" and rv == 0.0:
             pass  # IEEE: x/0 -> inf or nan; Python raises — keep symbolic
@@ -1080,14 +1082,14 @@ def float_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
                 v = None
             if v is not None:
                 return Expr.const(v, loc=loc)
-    return Expr("binop", Sort.FLOAT, value=op, children=(left, right), loc=loc, ty=Ty.FLOAT)
+    return Expr(ExprKind.BINOP, Sort.FLOAT, value=op, children=(left, right), loc=loc, ty=Ty.FLOAT)
 
 
 def rat_of(e: Expr, loc: Loc | None = None) -> Expr:
     """ℤ → ℚ promotion (`of_int`) — an *exact* embedding, so any int
     expression promotes (unlike int→float, where `of_int` would round)."""
     assert e.sort is Sort.INT
-    return Expr("ofint", Sort.RAT, children=(e,), loc=loc or e.loc, ty=Ty.RAT)
+    return Expr(ExprKind.OFINT, Sort.RAT, children=(e,), loc=loc or e.loc, ty=Ty.RAT)
 
 
 def rat_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
@@ -1109,7 +1111,7 @@ def rat_arith(op: str, left: Expr, right: Expr, loc: Loc) -> Expr:
             f"{right.ty.value if right.ty else right.sort.value})",
             loc,
         )
-    return Expr("binop", Sort.RAT, value=op, children=(left, right), loc=loc, ty=Ty.RAT)
+    return Expr(ExprKind.BINOP, Sort.RAT, value=op, children=(left, right), loc=loc, ty=Ty.RAT)
 
 
 def rat_power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
@@ -1123,7 +1125,7 @@ def rat_power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
             loc,
         )
     if not (
-        right.kind == "const"
+        right.kind == ExprKind.CONST
         and right.sort is Sort.INT
         and isinstance(right.value, int)
         and not isinstance(right.value, bool)
@@ -1134,12 +1136,12 @@ def rat_power_expr(left: Expr, right: Expr, loc: Loc) -> Expr:
             right.loc or loc,
         )
     k = int(right.value)
-    nat = Expr("nconst", Sort.INT, value=abs(k), loc=right.loc)
-    pow_ = Expr("binop", Sort.RAT, value="**", children=(left, nat), loc=loc, ty=Ty.RAT)
+    nat = Expr(ExprKind.NCONST, Sort.INT, value=abs(k), loc=right.loc)
+    pow_ = Expr(ExprKind.BINOP, Sort.RAT, value="**", children=(left, nat), loc=loc, ty=Ty.RAT)
     if k >= 0:
         return pow_
     return Expr(
-        "binop", Sort.RAT, value="/",
+        ExprKind.BINOP, Sort.RAT, value="/",
         children=(rat_of(Expr.const(1, loc=loc)), pow_), loc=loc, ty=Ty.RAT,
     )
 
@@ -1202,7 +1204,7 @@ def fraction_literal(
     d_lit = _int_literal(node.args[1])
     if d_lit is None:
         return Expr(
-            "binop", Sort.RAT, value="/", children=(rat_of(n), rat_of(d)),
+            ExprKind.BINOP, Sort.RAT, value="/", children=(rat_of(n), rat_of(d)),
             loc=loc, ty=Ty.RAT,
         )
     if d_lit == 0:
@@ -1215,10 +1217,10 @@ def fraction_literal(
         d_lit = -d_lit
         n = (
             Expr.const(-int(n.value), loc=loc)
-            if n.kind == "const"
-            else Expr("neg", Sort.INT, children=(n,), loc=loc, ty=Ty.INT)
+            if n.kind == ExprKind.CONST
+            else Expr(ExprKind.NEG, Sort.INT, children=(n,), loc=loc, ty=Ty.INT)
         )
-    return Expr("frac", Sort.RAT, value=d_lit, children=(n,), loc=loc, ty=Ty.RAT)
+    return Expr(ExprKind.FRAC, Sort.RAT, value=d_lit, children=(n,), loc=loc, ty=Ty.RAT)
 
 
 def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
@@ -1242,16 +1244,16 @@ def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
                 f"(got {e.ty.value if e.ty else e.sort.value})",
                 loc,
             )
-        if e.kind == "const":
+        if e.kind == ExprKind.CONST:
             return Expr.const(abs(e.value), loc=loc)
         zero = (
             rat_of(Expr.const(0, loc=e.loc))
             if e.sort is Sort.RAT
             else Expr.const(0.0 if e.sort is Sort.FLOAT else 0, loc=e.loc)
         )
-        test = Expr("cmp", Sort.BOOL, value="<=", children=(zero, e), loc=loc, ty=Ty.BOOL)
-        neg = Expr("neg", e.sort, children=(e,), loc=loc, ty=e.ty)
-        return Expr("ite", e.sort, children=(test, e, neg), loc=loc, ty=e.ty)
+        test = Expr(ExprKind.CMP, Sort.BOOL, value="<=", children=(zero, e), loc=loc, ty=Ty.BOOL)
+        neg = Expr(ExprKind.NEG, e.sort, children=(e,), loc=loc, ty=e.ty)
+        return Expr(ExprKind.ITE, e.sort, children=(test, e, neg), loc=loc, ty=e.ty)
     if len(args) < 2:
         raise PyanttError(f"`{name}` takes at least two arguments", loc)
     acc = args[0]
@@ -1264,17 +1266,17 @@ def num_builtin(name: str, args: list[Expr], loc: Loc) -> Expr:
                 f"{' vs ' + (right.ty.value if right.ty else right.sort.value) if left.sort is not right.sort else ''})",
                 loc,
             )
-        if left.kind == "const" and right.kind == "const":
+        if left.kind == ExprKind.CONST and right.kind == ExprKind.CONST:
             pick = min if name == "min" else max
             acc = Expr.const(pick(left.value, right.value), loc=loc)
             continue
         # `b < a ? b : a` for min, `a < b ? b : a` for max
         first, second = (right, left) if name == "min" else (left, right)
         test = Expr(
-            "cmp", Sort.BOOL, value="<", children=(first, second), loc=loc, ty=Ty.BOOL
+            ExprKind.CMP, Sort.BOOL, value="<", children=(first, second), loc=loc, ty=Ty.BOOL
         )
         acc = Expr(
-            "ite", left.sort, children=(test, right, left), loc=loc,
+            ExprKind.ITE, left.sort, children=(test, right, left), loc=loc,
             ty=left.ty if left.ty == right.ty else None,
         )
     return acc
@@ -1375,13 +1377,13 @@ def _none_prop(e: Expr, negated: bool, loc: Loc) -> Expr:
             e.loc or loc,
         )
     return Expr(
-        "cmp", Sort.PROP, value="!=" if negated else "==",
+        ExprKind.CMP, Sort.PROP, value="!=" if negated else "==",
         children=(e, Expr.none(e.ty, loc=loc)), loc=loc,
     )
 
 
 def _check_no_result(expr: Expr, loc: Loc) -> None:
-    if expr.kind == "result":
+    if expr.kind == ExprKind.RESULT:
         raise PyanttError("`pa.result` cannot appear inside `pa.old(...)`", loc)
     for child in expr.children:
         _check_no_result(child, loc)
@@ -1524,7 +1526,7 @@ def _symbol_spec_call(
     if kind == "spec":
         ref, params = payload
         return Expr(
-            "specref", Sort.PROP, value=ref,
+            ExprKind.SPECREF, Sort.PROP, value=ref,
             children=_spec_args(display, params, node, ctx, loc), loc=loc,
         )
     if kind == "record":
@@ -1615,7 +1617,7 @@ def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
         params = ctx.specs[name]
         ref = CalleeRef(ctx.module, name)
         return Expr(
-            "specref", Sort.PROP, value=ref,
+            ExprKind.SPECREF, Sort.PROP, value=ref,
             children=_spec_args(name, params, node, ctx, loc), loc=loc,
         )
     binding = ctx.imports.get(name)
@@ -1700,25 +1702,25 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
         raise PyanttError(_CALLABLE, loc)
     if not isinstance(func, ast.Attribute):
         raise PyanttError(_CALLABLE, loc)
-    kind = func.attr
-    if kind == "range":
+    attr = func.attr
+    if attr == "range":
         raise PyanttError(
             "`pa.range(...)` is only valid as the iterable of an `all(...)` "
             "generator: `all(<prop> for i in pa.range(hi))`",
             loc,
         )
-    if kind == "antt":
+    if attr == "antt":
         _antt_ref(node, ctx)  # validates path/decl so the error is precise
         raise PyanttError(
             "`pa.antt(path, decl)` names a declaration — apply it to "
             "contract arguments: `pa.antt(path, decl)(arg, …)`",
             loc,
         )
-    if kind in ("requires", "ensures"):
+    if attr in ("requires", "ensures"):
         raise PyanttError(
-            f"`pa.{kind}(...)` is only valid as a `@pyantt.contract` argument", loc
+            f"`pa.{attr}(...)` is only valid as a `@pyantt.contract` argument", loc
         )
-    if kind == "len":
+    if attr == "len":
         if len(node.args) != 1 or node.keywords:
             raise PyanttError("`pa.len` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
@@ -1726,36 +1728,36 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
             return Expr.const(len(inner.ty.args), loc=loc)
         if inner.sort is not Sort.LIST:
             raise PyanttError("`pa.len` requires a list (or tuple) operand", loc)
-        return Expr("len", Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
-    if kind == "some":
+        return Expr(ExprKind.LEN, Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
+    if attr == "some":
         if len(node.args) != 1 or node.keywords:
             raise PyanttError("`pa.some` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
         if inner.sort is Sort.PROP:
             raise PyanttError("`pa.some` wraps a value, not a proposition", loc)
         return Expr.some(inner, loc=loc)
-    if kind == "sum":
+    if attr == "sum":
         if len(node.args) != 1 or node.keywords:
             raise PyanttError("`pa.sum` takes exactly one argument", loc)
         return _pa_sum(node.args[0], ctx, loc)
-    if kind in ("abs", "min", "max"):
+    if attr in ("abs", "min", "max"):
         if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
-            raise PyanttError(f"`pa.{kind}` takes positional arguments only", loc)
+            raise PyanttError(f"`pa.{attr}` takes positional arguments only", loc)
         args = [_translate(a, ctx) for a in node.args]
         for a, n in zip(args, node.args):
             if a.sort is Sort.PROP:
                 raise PyanttError(
-                    f"`pa.{kind}` applies to values, not propositions",
+                    f"`pa.{attr}` applies to values, not propositions",
                     Loc.from_node(n),
                 )
-        return num_builtin(kind, args, loc)
-    if kind in ("is_some", "is_none"):
+        return num_builtin(attr, args, loc)
+    if attr in ("is_some", "is_none"):
         if len(node.args) != 1 or node.keywords:
-            raise PyanttError(f"`pa.{kind}` takes exactly one argument", loc)
+            raise PyanttError(f"`pa.{attr}` takes exactly one argument", loc)
         return _none_prop(
-            _translate(node.args[0], ctx), negated=kind == "is_some", loc=loc
+            _translate(node.args[0], ctx), negated=attr == "is_some", loc=loc
         )
-    if kind == "old":
+    if attr == "old":
         if len(node.args) != 1 or node.keywords:
             raise PyanttError("`pa.old` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
@@ -1763,10 +1765,10 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
         if inner.sort is Sort.PROP:
             raise PyanttError("`pa.old` applies to values (int or bool), not propositions", loc)
         return Expr.old(inner, loc=loc)
-    if kind in ("all", "any"):
+    if attr in ("all", "any"):
         genexp = _genexp_arg(node)
         if genexp is not None:
-            if kind == "any":
+            if attr == "any":
                 raise PyanttError(
                     "bounded `pa.any` (existential quantification) is not "
                     "supported — only `all(...)` generators",
@@ -1774,10 +1776,10 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
                 )
             return _translate_forall(genexp, ctx)
         if node.keywords:
-            raise PyanttError(f"`pa.{kind}` takes only positional arguments", loc)
+            raise PyanttError(f"`pa.{attr}` takes only positional arguments", loc)
         args = tuple(as_prop(_translate(a, ctx), ctx) for a in node.args)
-        return Expr.all_of(args, loc=loc) if kind == "all" else Expr.any_of(args, loc=loc)
-    raise PyanttError(f"unsupported contract call `pa.{kind}(...)`", loc)
+        return Expr.all_of(args, loc=loc) if attr == "all" else Expr.any_of(args, loc=loc)
+    raise PyanttError(f"unsupported contract call `pa.{attr}(...)`", loc)
 
 
 def _pa_range_bounds(node: ast.Call, ctx: ContractContext) -> tuple[Expr, Expr]:
@@ -1819,27 +1821,27 @@ def _pa_sum(arg: ast.expr, ctx: ContractContext, loc: Loc) -> Expr:
             Loc.from_node(arg),
         )
     elem = inner.ty.args[0]
-    ev = Expr("var", elem.sort, value=LFOLD_ELEM, ty=elem, loc=loc)
-    av = Expr("var", elem.sort, value=LFOLD_ACC, ty=elem, loc=loc)
+    ev = Expr(ExprKind.VAR, elem.sort, value=LFOLD_ELEM, ty=elem, loc=loc)
+    av = Expr(ExprKind.VAR, elem.sort, value=LFOLD_ACC, ty=elem, loc=loc)
     if elem.sort is Sort.INT:
         # int, `bint`, and `str`/`bytes` (List ℤ of code points); the
         # sum of bounded ints is a plain `int` (bounds don't survive).
         step = Expr(
-            "binop", Sort.INT, value="+", children=(ev, av), ty=Ty.INT
+            ExprKind.BINOP, Sort.INT, value="+", children=(ev, av), ty=Ty.INT
         )
         return Expr(
-            "lfold", Sort.INT, value="r",
+            ExprKind.LFOLD, Sort.INT, value="r",
             children=(inner, Expr.const(0, loc=loc), step), loc=loc, ty=Ty.INT,
         )
     if elem.kind == "rat":
         step = Expr(
-            "binop", Sort.RAT, value="+", children=(av, ev), ty=Ty.RAT
+            ExprKind.BINOP, Sort.RAT, value="+", children=(av, ev), ty=Ty.RAT
         )
         zero = Expr(
-            "ofint", Sort.RAT, children=(Expr.const(0, loc=loc),), ty=Ty.RAT
+            ExprKind.OFINT, Sort.RAT, children=(Expr.const(0, loc=loc),), ty=Ty.RAT
         )
         return Expr(
-            "lfold", Sort.RAT, value="l",
+            ExprKind.LFOLD, Sort.RAT, value="l",
             children=(inner, zero, step), loc=loc, ty=Ty.RAT,
         )
     raise PyanttError(
@@ -1914,9 +1916,9 @@ def _translate_forall(gen: ast.GeneratorExp, ctx: ContractContext) -> Expr:
             )
         elem_ty = src.ty.args[0]
         lo = Expr.const(0, loc=loc)
-        hi = Expr("len", Sort.INT, children=(src,), loc=loc, ty=Ty.INT)
+        hi = Expr(ExprKind.LEN, Sort.INT, children=(src,), loc=loc, ty=Ty.INT)
         bound = Expr(
-            "getor", elem_ty.sort,
+            ExprKind.GETOR, elem_ty.sort,
             children=(
                 src,
                 Expr.var(name, Ty.INT, loc=Loc.from_node(target)),
@@ -1995,7 +1997,7 @@ def _translate_compare(node: ast.Compare, ctx: ContractContext) -> Expr:
             # coerce each to a proposition.
             cmps.append(
                 as_prop(
-                    Expr("cmp", Sort.BOOL, value=op, children=(left, right), loc=loc, ty=Ty.BOOL),
+                    Expr(ExprKind.CMP, Sort.BOOL, value=op, children=(left, right), loc=loc, ty=Ty.BOOL),
                     ctx,
                 )
             )
@@ -2005,12 +2007,12 @@ def _translate_compare(node: ast.Compare, ctx: ContractContext) -> Expr:
                 raise PyanttError(
                     f"operator {op} requires int or Fraction operands", loc
                 )
-            cmps.append(Expr("cmp", Sort.PROP, value=op, children=(left, right), loc=loc))
+            cmps.append(Expr(ExprKind.CMP, Sort.PROP, value=op, children=(left, right), loc=loc))
         else:  # == / !=
-            cmps.append(Expr("cmp", Sort.PROP, value=op, children=(left, right), loc=loc))
+            cmps.append(Expr(ExprKind.CMP, Sort.PROP, value=op, children=(left, right), loc=loc))
 
     # chained comparisons `a < b < c` mean `a < b and b < c`
     acc = cmps[-1]
     for cmp_ in reversed(cmps[:-1]):
-        acc = Expr("pand", Sort.PROP, children=(cmp_, acc), loc=loc)
+        acc = Expr(ExprKind.PAND, Sort.PROP, children=(cmp_, acc), loc=loc)
     return acc

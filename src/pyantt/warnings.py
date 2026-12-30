@@ -19,7 +19,16 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from .errors import Loc
-from .ir import Expr, ListLoopHelper, LoopHelper, Sort, Ty, WhileLoopHelper
+from .ir import (
+    SLICE_MARK,
+    Expr,
+    ExprKind,
+    ListLoopHelper,
+    LoopHelper,
+    Sort,
+    Ty,
+    WhileLoopHelper,
+)
 
 _DOCS = "docs/subset.md §3.3"
 
@@ -132,15 +141,15 @@ class Warnings:
 # bound clauses. Facts: "pos" (> 0), "neg" (< 0), "nonneg" (≥ 0), "nz" (≠ 0).
 
 def _add_fact(out: dict[str, set[str]], e: Expr, *facts: str) -> None:
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         out.setdefault(str(e.value), set()).update(facts)
 
 
 def _zero(e: Expr) -> bool:
-    if e.kind == "ofint":  # `0` promoted to ℚ
+    if e.kind == ExprKind.OFINT:  # `0` promoted to ℚ
         return _zero(e.children[0])
     return (
-        e.kind == "const"
+        e.kind == ExprKind.CONST
         and isinstance(e.value, (int, float))
         and not isinstance(e.value, bool)
         and e.value == 0
@@ -148,10 +157,10 @@ def _zero(e: Expr) -> bool:
 
 
 def _const_num(e: Expr) -> int | float | None:
-    if e.kind == "ofint":
+    if e.kind == ExprKind.OFINT:
         return _const_num(e.children[0])
     if (
-        e.kind == "const"
+        e.kind == ExprKind.CONST
         and isinstance(e.value, (int, float))
         and not isinstance(e.value, bool)
     ):
@@ -163,7 +172,7 @@ def _side_facts(
     var_side: Expr, const_side: Expr, op: str, out: dict[str, set[str]]
 ) -> None:
     """`var_side OP const_side` sign facts (`op` from the var's side)."""
-    if var_side.kind != "var":
+    if var_side.kind != ExprKind.VAR:
         return
     c = _const_num(const_side)
     if c is None:
@@ -190,26 +199,26 @@ _FLIP = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}
 
 
 def _collect_facts(e: Expr, out: dict[str, set[str]]) -> None:
-    if e.kind in ("pand", "all"):
+    if e.kind in (ExprKind.PAND, ExprKind.ALL):
         for c in e.children:
             _collect_facts(c, out)
         return
-    if e.kind == "coerce":
+    if e.kind == ExprKind.COERCE:
         _collect_facts(e.children[0], out)
         return
-    if e.kind == "pnot":
+    if e.kind == ExprKind.PNOT:
         # `x != 0` written as `¬(x ≡ 0)`
         inner = e.children[0]
-        if inner.kind == "coerce":
+        if inner.kind == ExprKind.COERCE:
             inner = inner.children[0]
-        if inner.kind == "cmp" and inner.value == "==":
+        if inner.kind == ExprKind.CMP and inner.value == "==":
             l, r = inner.children
             if _zero(r):
                 _add_fact(out, l, "nz")
             if _zero(l):
                 _add_fact(out, r, "nz")
         return
-    if e.kind != "cmp":
+    if e.kind != ExprKind.CMP:
         return
     l, r = e.children
     if e.value == "!=":
@@ -235,13 +244,13 @@ def param_facts(clauses: Iterable[Expr]) -> dict[str, frozenset[str]]:
 def provably_positive(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
     """Whether `e` is statically `> 0`: a positive literal, a `bint` whose
     lower bound is ≥ 1, or a variable with a `pos` sign fact."""
-    if e.kind == "const":
+    if e.kind == ExprKind.CONST:
         return (
             isinstance(e.value, int)
             and not isinstance(e.value, bool)
             and e.value > 0
         )
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         return "pos" in facts.get(str(e.value), ())
     ty = e.ty
     return (
@@ -254,19 +263,19 @@ def provably_positive(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
 
 def provably_nonzero(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
     """Whether `e` is statically `≠ 0` (the total-division guard)."""
-    if e.kind == "const":
+    if e.kind == ExprKind.CONST:
         return (
             isinstance(e.value, (int, float))
             and not isinstance(e.value, bool)
             and e.value != 0
         )
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         return bool({"pos", "neg", "nz"} & facts.get(str(e.value), set()))
-    if e.kind in ("neg", "ofint"):
+    if e.kind in (ExprKind.NEG, ExprKind.OFINT):
         return provably_nonzero(e.children[0], facts)
-    if e.kind == "binop" and e.value == "**":
+    if e.kind == ExprKind.BINOP and e.value == "**":
         return provably_nonzero(e.children[0], facts)
-    if e.kind == "binop" and e.value == "*":
+    if e.kind == ExprKind.BINOP and e.value == "*":
         return all(provably_nonzero(c, facts) for c in e.children)
     ty = e.ty
     return (
@@ -279,17 +288,17 @@ def provably_nonzero(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
 
 def provably_nonneg(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
     """Whether `e` is statically `≥ 0` (the `up`-clamp guard)."""
-    if e.kind == "const":
+    if e.kind == ExprKind.CONST:
         return (
             isinstance(e.value, int)
             and not isinstance(e.value, bool)
             and e.value >= 0
         )
-    if e.kind == "var":
+    if e.kind == ExprKind.VAR:
         return bool({"pos", "nonneg"} & facts.get(str(e.value), set()))
-    if e.kind in ("ofnat", "len", "nconst"):
+    if e.kind in (ExprKind.OFNAT, ExprKind.LEN, ExprKind.NCONST):
         return True
-    if e.kind == "binop" and e.sort is Sort.INT:
+    if e.kind == ExprKind.BINOP and e.sort is Sort.INT:
         l, r = e.children
         if e.value in ("+", "*"):
             return provably_nonneg(l, facts) and provably_nonneg(r, facts)
@@ -301,7 +310,7 @@ def provably_nonneg(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
             return provably_positive(r, facts)
         if e.value == "**":
             return provably_nonneg(l, facts)
-    if e.kind == "ite":
+    if e.kind == ExprKind.ITE:
         return provably_nonneg(e.children[1], facts) and provably_nonneg(
             e.children[2], facts
         )
@@ -319,14 +328,14 @@ def provably_nonneg(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
 def _por_disjuncts(e: Expr) -> Iterable[Expr]:
     """The disjuncts of a `por` spine — `a or b or c` lowers
     right-folded, so the tail sits in `children[1]`."""
-    while e.kind == "por":
+    while e.kind == ExprKind.POR:
         yield e.children[0]
         e = e.children[1]
     yield e
 
 
 def _contains_pnot(e: Expr) -> bool:
-    if e.kind == "pnot":
+    if e.kind == ExprKind.PNOT:
         return True
     return any(_contains_pnot(c) for c in e.children)
 
@@ -347,7 +356,7 @@ def warn_deltas(
     `getor` nodes are machinery, not user indexing — only contract
     positions may subscript.
     """
-    if e.kind == "binop":
+    if e.kind == ExprKind.BINOP:
         l, r = e.children
         if e.sort is Sort.INT and e.value in ("//", "%"):
             if not provably_positive(r, facts):
@@ -361,18 +370,18 @@ def warn_deltas(
         elif e.sort is Sort.FLOAT and e.value == "/":
             if not provably_nonzero(r, facts):
                 warn(e.loc, "float-division", _FLOAT_DIV_MSG)
-    elif index and e.kind in ("getelem", "getor"):
+    elif index and e.kind in (ExprKind.GETELEM, ExprKind.GETOR):
         idx = e.children[1]
         if not (
             provably_nonneg(idx, facts)
-            or (idx.kind == "var" and str(idx.value) in bound_nonneg)
+            or (idx.kind == ExprKind.VAR and str(idx.value) in bound_nonneg)
         ):
             warn(e.loc, "index", _INDEX_MSG)
     elif (
-        e.kind in ("take", "drop")
+        e.kind in (ExprKind.TAKE, ExprKind.DROP)
         and isinstance(e.value, tuple)
         and len(e.value) >= 1
-        and e.value[0] == "slice"
+        and e.value[0] == SLICE_MARK
     ):
         # a user-written `xs[a:b]`/`xs[:b]`/`xs[a:]` — the bounds sit in
         # `value` (generated take/drop machinery carries `value=None`):
@@ -380,11 +389,11 @@ def warn_deltas(
         for bound in e.value[1:]:
             if bound is None or provably_nonneg(bound, facts):
                 continue
-            if bound.kind == "var" and str(bound.value) in bound_nonneg:
+            if bound.kind == ExprKind.VAR and str(bound.value) in bound_nonneg:
                 continue
             warn(e.loc, "slice-clamp", _SLICE_MSG)
             break
-    elif e.kind == "forall":
+    elif e.kind == ExprKind.FORALL:
         lo, hi, body = e.children
         warn_deltas(lo, facts, warn, bound_nonneg, index)
         warn_deltas(hi, facts, warn, bound_nonneg, index)
@@ -395,7 +404,7 @@ def warn_deltas(
             facts = {**facts, str(e.value): frozenset({"nonneg"})}
         warn_deltas(body, facts, warn, bound_nonneg, index)
         return
-    elif e.kind == "por":
+    elif e.kind == ExprKind.POR:
         # `⊎`-spine depth vs `grind` (docs/subset.md §3.2): measured on
         # the auth PoC's "rejected ⇒ a failure mode holds" clause —
         # two `req × ¬P` disjuncts or five bare `¬P` disjuncts already
@@ -405,9 +414,9 @@ def warn_deltas(
         # gets its own spine check.
         disjs = list(_por_disjuncts(e))
         negated_in_and = sum(
-            1 for d in disjs if d.kind == "pand" and _contains_pnot(d)
+            1 for d in disjs if d.kind == ExprKind.PAND and _contains_pnot(d)
         )
-        negated_heads = sum(1 for d in disjs if d.kind == "pnot")
+        negated_heads = sum(1 for d in disjs if d.kind == ExprKind.PNOT)
         if negated_in_and >= 2 or negated_heads >= 5:
             warn(e.loc, "deep-disjunction", _DEEP_OR_MSG)
         for d in disjs:

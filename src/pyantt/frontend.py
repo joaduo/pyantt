@@ -34,6 +34,7 @@ from .ir import (
     AnttRef,
     CalleeRef,
     Expr,
+    ExprKind,
     Function,
     Param,
     Signature,
@@ -354,7 +355,7 @@ def _extract_signature(
 
 
 def _call_names(e: Expr, out: set[CalleeRef]) -> None:
-    if e.kind == "call":
+    if e.kind == ExprKind.CALL:
         out.add(e.value)
     for c in e.children:
         _call_names(c, out)
@@ -1020,7 +1021,7 @@ def _extract_spec_decl(
 
 
 def _specref_names(e: Expr, out: set[CalleeRef]) -> None:
-    if e.kind == "specref":
+    if e.kind == ExprKind.SPECREF:
         out.add(e.value)
     for c in e.children:
         _specref_names(c, out)
@@ -1351,7 +1352,7 @@ def _translate_clauses(
             module=unit.name, pkg=pkg,
         )
         clause = translate_contract(expr, ctx)
-        if clause.kind == "pconst" and clause.value:
+        if clause.kind == ExprKind.PCONST and clause.value:
             continue  # `True` clause: vacuous
         out.append(clause)
     return tuple(out)
