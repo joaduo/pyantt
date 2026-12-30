@@ -1,9 +1,11 @@
 # Releasing pyantt
 
-Pushing an annotated semver tag `vX.Y.Z` to the GitHub mirror triggers
-`.github/workflows/release.yml`, which builds the **stable** artifacts
-and publishes `pyantt` to PyPI via OIDC **trusted publishing** — no
-stored API tokens anywhere.
+`release.yml` is **dispatch-only** — pushing a tag does not release
+anything by itself. `scripts/release.sh` pushes the tag and then runs
+`gh workflow run release.yml --ref vX.Y.Z`, which builds the artifacts,
+publishes `pyantt` to PyPI via OIDC **trusted publishing** — no stored
+API tokens — and creates the GitHub Release with the artifacts
+attached.
 
 ## One-time setup
 
@@ -25,89 +27,126 @@ see the GitHub mirror, so the mirror is a hard prerequisite.
 scripts/release.sh v0.2.0
 ```
 
-The script validates the semver tag, requires a clean tracked tree and a
-reachable GitHub mirror, bumps `__version__` in
-`src/pyantt/__init__.py`, commits `Release X.Y.Z`, creates the annotated
-tag, and pushes branch + tag to the mirror. It creates a GitHub Release
-only when an authenticated `gh` is present — PyPI does not need one.
+The script validates the semver tag, requires a clean tracked tree, an
+authenticated `gh` and a reachable GitHub mirror, bumps `__version__`
+in `src/pyantt/__init__.py`, commits `Release X.Y.Z`, creates the
+annotated tag, and pushes branch + tag to the mirror. It then sets the
+`PYANTT_MACOS_RUNS_ON` repository variable (see below), dispatches
+`release.yml` on the tag and waits for the run to finish.
 
 GitHub mirror resolution order: `GH_REMOTE` → a remote named `github` →
 any remote with `github.com` in its URL → `GH_REPO=owner/repo` (https).
 
-## Self-hosted macOS runner
+## macOS wheel backend
 
-The `wheels-macos` job in `package.yml` builds on a **self-hosted
-runner** (`runs-on: [self-hosted, macOS, ARM64, pyantt-mac]`) — GitHub's
-hosted macOS runners are not used. The runner lives in
-`temp/actions-runner` inside the repo (gitignored) and is **not a
-service**: it only runs while a release needs it.
+`wheels-macos` in `package.yml` is skipped unless a runs-on value
+reaches it. The value is used verbatim as `runs-on:` and resolves in
+this order:
 
-`release.sh --runner` manages the whole lifecycle:
+1. the `macos_runs_on` input of a manual `gh workflow run` dispatch
+   (per-run override — no repo state touched);
+2. the `PYANTT_MACOS_RUNS_ON` repository variable;
+3. empty → the job is skipped.
+
+Values: a GitHub-hosted image (`macos-latest`, `macos-15`, …) or a
+self-hosted runner label (`pyantt-mac`). `release.sh` keeps the
+variable in sync on every release — the flag mapping:
+
+| Flags                                          | `PYANTT_MACOS_RUNS_ON` | `wheels-macos` runs on |
+|------------------------------------------------|------------------------|-------------------------|
+| *(none)*                                       | deleted                | skipped                 |
+| `--macos-binary`                               | `macos-latest`         | GitHub-hosted           |
+| `--macos-binary --macos-runs-on macos-15`      | `macos-15`             | GitHub-hosted           |
+| `--gh-runner`                                  | `macos-latest`         | GitHub-hosted (explicit)|
+| `--local-runner`                               | `pyantt-mac`           | self-hosted runner      |
+
+Because the variable is set or deleted on every release, a flagless
+release can never inherit a stale `pyantt-mac` label and leave the job
+queued forever.
+
+## Self-hosted macOS runner (`--local-runner`)
+
+GitHub-hosted macOS runners may have no capacity; `--local-runner`
+builds the wheel on a runner inside `temp/actions-runner` in the repo
+(gitignored). It is **not a service**: provisioned on demand and only
+running while a release needs it.
+
+`release.sh --local-runner` manages the whole lifecycle:
 
 1. Provisions `temp/actions-runner` if absent — downloads the latest
    `actions-runner-osx-arm64` release and registers it as `pyantt-mac`
    via `gh api` (needs an authenticated `gh`, `curl`, macOS arm64).
 2. Starts `./run.sh` under `caffeinate` and waits for the runner to
    report `online`.
-3. Runs the normal release flow (bump → tag → push).
-4. Waits for the `release.yml` run on the tag to complete, then stops
-   the runner process. The GitHub-side registration stays — the runner
-   shows *Offline* until the next `--runner` run reuses it.
+3. Runs the normal release flow (bump → tag → push → var → dispatch).
+4. Waits for the `release.yml` run to complete, then stops the runner
+   process. The GitHub-side registration stays — the runner shows
+   *Offline* until the next `--local-runner` run reuses it.
 
 ```sh
-scripts/release.sh v0.2.0 --runner          # release + runner lifecycle
-scripts/release.sh v0.2.0 --runner --clean  # …and delete everything after
-scripts/release.sh --clean                  # teardown only, no release
+scripts/release.sh v0.2.0 --local-runner          # release + runner lifecycle
+scripts/release.sh v0.2.0 --local-runner --clean  # …and delete everything after
+scripts/release.sh --clean                        # teardown only, no release
 ```
 
 `--clean` stops any runner process, deregisters `pyantt-mac`
 (`config.sh remove` via a remove-token) and `rm -rf`s the runner dir —
-next `--runner` re-provisions from scratch. `PYANTT_RUNNER_DIR` overrides
-the default `<repo>/temp/actions-runner`.
+next `--local-runner` re-provisions from scratch. `PYANTT_RUNNER_DIR`
+overrides the default `<repo>/temp/actions-runner`. `--runner` is
+accepted as an alias of `--local-runner`.
 
-The job is gated by the `macos` input on `package.yml`
-(`self-hosted` | `github` | `skip`): `release.yml` always passes
-`self-hosted`; push/PR/schedule runs skip the macOS leg entirely (the
-input is unset there — `github.event_name` inside a called workflow is
-the *caller's* event, so it cannot gate this). Manual
-`workflow_dispatch` runs of `package.yml` can pick `self-hosted` or
-`github` (`macos-latest`) from the dispatch form. If the runner is
-offline when a release is pushed, the macOS wheel job **queues** on
-GitHub until a runner connects — it does not fail.
+If the runner is offline when a workflow is dispatched some other way,
+the macOS wheel job **queues** on GitHub until a runner connects — it
+does not fail.
 
 ## What the workflow does
 
-1. **verify** — on a tag push, fails unless the tag is semver and equals
-   `v` + `__version__`; resolves the publish channel (`stable` for
-   tags). On `workflow_dispatch` it just records the `channel` input.
-2. **package** — calls `package.yml` with the resolved `channels`
-   input, so a stable tag builds only the stable wheels (the sdist is
-   always built).
+1. **verify** — for `stable`/`all`, the dispatched ref must be a semver
+   tag equal to `v` + `__version__` at that commit (dispatching from
+   `main` is rejected for those channels); `rolling` accepts any ref.
+   Resolves the publish channel and the wheel artifact pattern.
+2. **package** — calls `package.yml` with `channels` plus
+   `macos_runs_on`, resolved as: dispatch input → `PYANTT_MACOS_RUNS_ON`
+   var → empty (job skipped).
 3. **publish** — downloads the channel's artifacts and uploads `dist/`
-   to PyPI with `pypa/gh-action-pypi-publish` (`id-token: write`).
+   to PyPI with `pypa/gh-action-pypi-publish` (`id-token: write`,
+   `skip-existing: true`).
+4. **github-release** — only on semver tag refs with `channel !=
+   rolling`: downloads the artifacts and creates the GitHub Release
+   with them attached (or uploads new files to it on re-dispatch).
 
 ## Channel matrix
 
-| Channel  | Trigger                        | Artifacts uploaded                                |
-|----------|--------------------------------|---------------------------------------------------|
-| `stable` | `v*` tag push, or dispatch     | `pyantt` sdist + stable wheels                    |
-| `rolling`| dispatch only                  | `pyantt-rolling` wheels only (no sdist exists)    |
-| `all`    | dispatch only                  | everything `package.yml` produced                 |
+| Channel  | Ref                            | Artifacts uploaded                            |
+|----------|--------------------------------|-----------------------------------------------|
+| `stable` | `vX.Y.Z` tag == `__version__`  | `pyantt` sdist + stable wheels                |
+| `rolling`| any (usually `main`)           | `pyantt-rolling` wheels only (no sdist)       |
+| `all`    | `vX.Y.Z` tag == `__version__`  | everything `package.yml` produced             |
 
 `pyantt-rolling` versions are `<base>.post<YYYYMMDD>` (computed at build
-time), so dispatching `release.yml` with `channel: rolling` publishes a
-dated post-release from the current tree.
+time), so dispatching `release.yml` with `channel: rolling` on `main`
+publishes a dated post-release from the current tree.
 
 ## Re-running and first-publish notes
 
 - The first publish activates the pending trusted publisher
   automatically; nothing else flips on.
-- To re-run a failed publish without re-tagging: Actions → `release` →
-  Run workflow → pick the ref and channel. Note that a `stable`
-  dispatch builds wheels with whatever `__version__` sits in that tree —
-  PyPI rejects filenames that already exist, so a rerun of an
-  already-published version fails at upload (the fix is a new version,
-  not a retry).
+- **Retrying with different parameters needs no new tag** — dispatch
+  again on the same ref:
+
+  ```sh
+  gh workflow run release.yml --repo <owner>/<repo> --ref v0.2.0 \
+    -f channel=stable -f macos_runs_on=macos-15
+  ```
+
+  `skip-existing` makes the PyPI publish idempotent: files already
+  uploaded are skipped and only missing ones (e.g. the macOS wheel) are
+  added; the GitHub Release step uploads new artifacts to the existing
+  release. A re-dispatch rebuilds every wheel — there is no macOS-only
+  lane yet.
+- `gh run rerun --failed` retries failed jobs inside the same run; its
+  inputs are frozen and the vars snapshot may not refresh, so switching
+  backend or image means a fresh dispatch, not a rerun.
 - Artifact name selection lives in the `verify` job's outputs; the
   `package.yml` `channels` input only narrows the wheel matrix.
 

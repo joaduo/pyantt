@@ -158,24 +158,26 @@ top-level lib mounts must resolve; deeper `tests/`/`examples/` projects
 are upstream dev artifacts and may keep dead mounts).
 
 CI: `.github/workflows/package.yml` (push/PR/dispatch/weekly + callable —
-its `channels` input narrows the wheel matrix for callers, `macos`
-selects the macOS wheel's runner: `self-hosted`/`github`/`skip`)
-builds sdist +
+its `channels` input narrows the wheel matrix for callers,
+`macos_runs_on` selects the macOS wheel's `runs-on` — empty skips the
+job) builds sdist +
 `{stable,rolling} × {manylinux_2_28_x86_64 in a manylinux
 container, macosx_11_0_arm64}` wheels and smoke-installs each
-(`pyantt check` with no antt setup); `release.yml` publishes the
-artifacts to PyPI via OIDC trusted publishing — no stored tokens. It
-runs on an annotated `vX.Y.Z` tag push (stable channel only — a `verify`
-job rejects tags that don't equal `v` + `__version__`) and on manual
-dispatch with a `channel` input (`stable`/`rolling`/`all`; rolling has
-no sdist). The macOS wheel builds on a self-hosted runner
-(`[self-hosted, macOS, ARM64, pyantt-mac]`, no `macos-latest`) that
-`scripts/release.sh --runner` provisions under `temp/actions-runner`,
-starts for the release and stops afterwards (`--clean` also
-deregisters + deletes it); `github.event_name` inside a called workflow
-is the caller's event, so `package.yml` gates the job on its `macos`
-input, not the event. `scripts/release.sh` is the tag cutter (bump
-`__version__` →
+(`pyantt check` with no antt setup); `release.yml` is dispatch-only —
+`scripts/release.sh` pushes the tag then runs
+`gh workflow run release.yml --ref vX.Y.Z`, which publishes to PyPI via
+OIDC trusted publishing (no stored tokens, `skip-existing` for retries)
+and creates the GitHub Release with the artifacts attached. `verify`
+requires `stable`/`all` to run on a semver tag ref matching
+`v` + `__version__`; `rolling` accepts any ref. The macOS backend is the
+`macos_runs_on` value used verbatim as `runs-on` — `release.sh` flags
+map onto the `PYANTT_MACOS_RUNS_ON` repo var (set or deleted every
+release, never sticky): no flags → var deleted → job skipped;
+`--macos-binary` → `macos-latest`; `--macos-runs-on VALUE` → explicit;
+`--local-runner`/`--runner` → `pyantt-mac` plus provisioning
+`temp/actions-runner`, starting it for the release and stopping after
+(`--clean` deregisters + deletes); `--gh-runner` is the explicit remote
+alias. `scripts/release.sh` is the tag cutter (bump `__version__` →
 `Release X.Y.Z` commit → annotated tag → push branch+tag to the GitHub
 mirror — the canonical remote stays the local gitserver);
 `docs/release.md` is the runbook.

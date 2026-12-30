@@ -18,15 +18,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      macos:
-        description: "macOS wheel job: skip, self-hosted runner, or github-hosted"
+      macos_runs_on:
+        description: "runs-on value for the macOS wheel job (empty = skip; e.g. macos-latest, pyantt-mac)"
         required: false
-        type: choice
-        default: skip
-        options:
-          - skip
-          - self-hosted
-          - github
+        type: string
+        default: ""
   workflow_call:
     inputs:
       channels:
@@ -34,11 +30,11 @@ on:
         required: false
         type: string
         default: all
-      macos:
-        description: "macOS wheel job: skip, self-hosted runner, or github-hosted"
+      macos_runs_on:
+        description: "runs-on value for the macOS wheel job (empty = skip)"
         required: false
         type: string
-        default: skip
+        default: ""
   schedule:
     # Mondays 08:11 UTC — the rolling wheels pick up any upstream rattle
     # movement once a week, alongside the antt-pin bump.
@@ -181,13 +177,13 @@ jobs:
   wheels-macos:
     name: ${{ matrix.channel }} macosx_11_0_arm64
     needs: channels
-    # github.event_name inside a called workflow is the *caller's* event
-    # (a release tag push looks like 'push'), so the gate is an input:
-    # release.yml passes macos=self-hosted; push/PR/schedule leave it
-    # unset and the job is skipped — the self-hosted runner only exists
-    # while scripts/release.sh --runner has it up.
-    if: inputs.macos == 'self-hosted' || inputs.macos == 'github'
-    runs-on: ${{ inputs.macos == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64", "pyantt-mac"]') || 'macos-latest' }}
+    # macos_runs_on is a runs-on value passed verbatim: a GitHub-hosted
+    # image (macos-latest, macos-15, …) or a self-hosted runner label
+    # (pyantt-mac — only registered while scripts/release.sh
+    # --local-runner has it up). Empty skips the job, which is what
+    # push/PR/schedule triggers get.
+    if: inputs.macos_runs_on
+    runs-on: ${{ inputs.macos_runs_on }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
