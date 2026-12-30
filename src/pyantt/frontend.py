@@ -29,7 +29,7 @@ from .contracts import (
     translate_contract,
 )
 from .errors import Loc, PyanttError
-from .imports import Import, ModuleIndex, scan_imports
+from .imports import Import, ImportKind, ModuleIndex, scan_imports
 from .ir import (
     AnttRef,
     CalleeRef,
@@ -148,11 +148,11 @@ class _Package:
                 return "noncontract", None
             b = unit.bindings.get(attr)
             if b is not None:
-                if b.kind == "symbol":
+                if b.kind == ImportKind.SYMBOL:
                     return self.resolve_symbol(
                         b.module, b.attr, (*_seen, (mod, attr))
                     )
-                if b.kind == "module":
+                if b.kind == ImportKind.MODULE:
                     return "module", b.module
                 return "outside", b.module
         cand = f"{mod}.{attr}" if mod else attr

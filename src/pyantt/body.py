@@ -64,7 +64,7 @@ from .contracts import (
     _translate,
 )
 from .errors import Loc, PyanttError
-from .imports import Import
+from .imports import Import, ImportKind
 from .ir import (
     CalleeRef,
     Expr,
@@ -1481,7 +1481,7 @@ class BodyCompiler:
                 while isinstance(v, ast.Attribute):
                     v = v.value
                 b = self.imports.get(v.id) if isinstance(v, ast.Name) else None
-                if b is not None and b.kind == "outside":
+                if b is not None and b.kind == ImportKind.OUTSIDE:
                     raise PyanttError(
                         f"`{v.id}` comes from `import {b.module}` — "
                         f"`{b.module}` is outside the checked root, so "
@@ -1597,14 +1597,14 @@ class BodyCompiler:
         self, name: str, binding: Import, node: ast.Call, env: dict[str, Expr], loc: Loc
     ) -> Expr:
         """`name(...)` where `name` was bound by `import`/`from … import`."""
-        if binding.kind == "outside":
+        if binding.kind == ImportKind.OUTSIDE:
             raise PyanttError(
                 f"`{name}` comes from `import {binding.module}` — "
                 f"`{binding.module}` is outside the checked root, so the "
                 "call can't be verified",
                 loc,
             )
-        if binding.kind == "module":
+        if binding.kind == ImportKind.MODULE:
             raise PyanttError(
                 f"`{name}` is the imported module `{binding.module}` — "
                 f"modules aren't callable; call a function on it: "

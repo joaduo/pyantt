@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .errors import Loc, PyanttError
-from .imports import Import
+from .imports import Import, ImportKind
 from .ir import (
     LFOLD_ACC,
     LFOLD_ELEM,
@@ -64,7 +64,7 @@ def _fraction_name(binding: Import | None) -> bool:
     constructor (attr `Fraction` of the outside module `fractions`)."""
     return (
         binding is not None
-        and binding.kind == "outside"
+        and binding.kind == ImportKind.OUTSIDE
         and binding.module == "fractions"
         and binding.attr == "Fraction"
     )
@@ -77,7 +77,7 @@ def _fraction_attr(func: ast.Attribute, imports: "dict[str, Import]") -> bool:
         return False
     b = imports.get(func.value.id)
     return (
-        b is not None and b.kind == "outside" and b.module == "fractions"
+        b is not None and b.kind == ImportKind.OUTSIDE and b.module == "fractions"
     )
 
 
@@ -157,7 +157,7 @@ def _annotation_ty(
         )
     if isinstance(node, ast.Attribute):
         fb = imports.get(node.value.id) if isinstance(node.value, ast.Name) else None
-        if fb is not None and fb.kind == "outside" and fb.module == "fractions":
+        if fb is not None and fb.kind == ImportKind.OUTSIDE and fb.module == "fractions":
             if node.attr == "Fraction":
                 return Ty.RAT
             raise PyanttError(
@@ -250,13 +250,13 @@ def _imported_ty(binding: Import, name: str, what: str, loc: Loc, pkg) -> Ty:
     """A record type named through a `from m import X` binding."""
     if _fraction_name(binding):
         return Ty.RAT
-    if binding.kind == "outside":
+    if binding.kind == ImportKind.OUTSIDE:
         raise PyanttError(
             f"`{name}` is imported from `{binding.module}` — that module is "
             f"outside the checked root, so it can't be a type for {what}",
             loc,
         )
-    if binding.kind == "module":
+    if binding.kind == ImportKind.MODULE:
         raise PyanttError(
             f"`{name}` is the imported module `{binding.module}` — "
             f"modules are not types",
@@ -1571,14 +1571,14 @@ def _bound_spec_call(
         return fraction_literal(
             name, node, lambda a: _translate(a, ctx), loc
         )
-    if binding.kind == "outside":
+    if binding.kind == ImportKind.OUTSIDE:
         raise PyanttError(
             f"`{name}` comes from `import {binding.module}` — "
             f"`{binding.module}` is outside the checked root, so it can't "
             "be applied in a contract",
             loc,
         )
-    if binding.kind == "module":
+    if binding.kind == ImportKind.MODULE:
         raise PyanttError(
             f"`{name}` is the imported module `{binding.module}` — apply a "
             f"spec on it: `{name}.<spec>(...)`",
@@ -1687,7 +1687,7 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
                 if isinstance(func.value, ast.Name)
                 else None
             )
-            if b is not None and b.kind == "outside":
+            if b is not None and b.kind == ImportKind.OUTSIDE:
                 if _fraction_attr(func, ctx.imports):
                     return fraction_literal(
                         ast.unparse(func), node, lambda a: _translate(a, ctx), loc

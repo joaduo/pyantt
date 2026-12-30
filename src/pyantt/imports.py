@@ -37,11 +37,19 @@ from .errors import Loc, PyanttError
 _BLANKET = {"__future__", "typing", "dataclasses"}
 
 
+class ImportKind:
+    """`Import.kind` tags — what an `import`/`from` binds a name to."""
+
+    MODULE = "module"
+    SYMBOL = "symbol"
+    OUTSIDE = "outside"
+
+
 @dataclasses.dataclass(frozen=True)
 class Import:
     """What one `import`/`from` statement binds a module-level name to."""
 
-    kind: str  # "module" | "symbol" | "outside"
+    kind: str  # an `ImportKind` tag
     module: str  # dotted path inside the root (or the written name)
     attr: str = ""  # "symbol": the imported name in `module`
     loc: Loc | None = None
@@ -121,9 +129,9 @@ class ModuleIndex:
             b = bindings.get(node.id)
             if b is None:
                 return None
-            if b.kind == "module":
+            if b.kind == ImportKind.MODULE:
                 return b.module
-            if b.kind == "symbol":
+            if b.kind == ImportKind.SYMBOL:
                 # `from pkg import mod` — the symbol may itself be a
                 # submodule (file modules resolve lazily at use sites)
                 cand = f"{b.module}.{b.attr}" if b.module else b.attr
@@ -179,12 +187,12 @@ def scan_imports(
                 if a.asname:
                     bound = a.asname
                     mod = resolved if resolved is not None else written
-                    kind = "module" if resolved is not None else "outside"
+                    kind = ImportKind.MODULE if resolved is not None else ImportKind.OUTSIDE
                 else:
                     # `import a.b` binds `a`; `a.b` navigates through it.
                     bound = written.split(".")[0]
                     mod = bound if resolved is not None else written
-                    kind = "module" if resolved is not None else "outside"
+                    kind = ImportKind.MODULE if resolved is not None else ImportKind.OUTSIDE
                 bindings[bound] = Import(kind, mod, loc=loc)
                 if resolved is not None and resolved in index.files:
                     deps.add(resolved)
@@ -201,7 +209,7 @@ def scan_imports(
             base = index.from_base(package, node.level, node.module)
             resolved = index.resolve_module(base) if base is not None else None
             if resolved is not None:
-                kind, mod = "symbol", resolved
+                kind, mod = ImportKind.SYMBOL, resolved
                 for a in node.names:
                     # `from pkg import sub` — `sub` may be a submodule;
                     # that file is the real dep. Otherwise the name is a
@@ -216,7 +224,7 @@ def scan_imports(
                     elif not resolved and "__init__" in index.files:
                         deps.add("__init__")
             else:
-                kind, mod = "outside", node.module or ""
+                kind, mod = ImportKind.OUTSIDE, node.module or ""
             for a in node.names:
                 bindings[a.asname or a.name] = Import(kind, mod, a.name, loc)
     return bindings, deps
