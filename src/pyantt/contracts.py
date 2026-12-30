@@ -40,6 +40,7 @@ from .ir import (
     ExprKind,
     Sort,
     Ty,
+    TyKind,
     dead_expr,
     promote_int_literal,
     tys_compatible,
@@ -301,10 +302,10 @@ def field_access(inner: Expr, attr: str, loc: Loc) -> Expr:
                 loc,
             )
         i = ty.fields.index(attr)
-        if ty.kind == "record":
+        if ty.kind == TyKind.RECORD:
             return Expr.attr(inner, attr, loc=loc)
         return Expr.proj(inner, i, loc=loc)
-    if ty is not None and ty.kind == "rat":
+    if ty is not None and ty.kind == TyKind.RAT:
         if attr == "numerator":
             return Expr(ExprKind.RNUM, Sort.INT, children=(inner,), loc=loc, ty=Ty.INT)
         if attr == "denominator":
@@ -381,7 +382,7 @@ def record_literal(
                 Loc.from_node(bound[f]),
             )
         children.append(child)
-    if ty.kind == "record":
+    if ty.kind == TyKind.RECORD:
         return Expr.record(ty, tuple(children), loc=loc)
     return Expr.tuple(tuple(children), ty=ty, loc=loc)
 
@@ -393,7 +394,7 @@ def is_none_literal(node: ast.expr) -> bool:
 
 def _has_bint(ty: Ty) -> bool:
     """Whether `ty` contains a bounded-int position anywhere."""
-    return ty.kind == "bint" or any(_has_bint(a) for a in ty.args)
+    return ty.kind == TyKind.BINT or any(_has_bint(a) for a in ty.args)
 
 
 def bound_clauses(ty: Ty, e: Expr) -> list[Expr]:
@@ -412,7 +413,7 @@ def bound_clauses(ty: Ty, e: Expr) -> list[Expr]:
     counter = itertools.count()
 
     def walk(t: Ty, term: Expr) -> list[Expr]:
-        if t.kind == "bint":
+        if t.kind == TyKind.BINT:
             lo, hi = t.bounds
             return [
                 Expr(ExprKind.CMP, Sort.PROP, value="<=",
@@ -420,17 +421,17 @@ def bound_clauses(ty: Ty, e: Expr) -> list[Expr]:
                 Expr(ExprKind.CMP, Sort.PROP, value="<",
                      children=(term, Expr.const(hi)), loc=term.loc),
             ]
-        if t.kind == "tuple" and t.args:
+        if t.kind == TyKind.TUPLE and t.args:
             return [
                 c for i, a in enumerate(t.args)
                 for c in walk(a, Expr.proj(term, i))
             ]
-        if t.kind == "record" and t.args:
+        if t.kind == TyKind.RECORD and t.args:
             return [
                 c for f, a in zip(t.fields, t.args)
                 for c in walk(a, Expr.attr(term, f))
             ]
-        if t.kind == "option" and t.args and _has_bint(t.args[0]):
+        if t.kind == TyKind.OPTION and t.args and _has_bint(t.args[0]):
             inner = t.args[0]
             payload = Expr(
                 ExprKind.OGET, inner.sort,
@@ -816,7 +817,7 @@ def _translate(node: ast.expr, ctx: ContractContext) -> Expr:
                 ExprKind.GETELEM, Sort.OPTION, children=(inner, idx), loc=loc,
                 ty=Ty.option(elem),
             )
-        if inner.ty is None or inner.ty.kind != "tuple":
+        if inner.ty is None or inner.ty.kind != TyKind.TUPLE:
             raise PyanttError(
                 "subscripts in contracts are only supported on tuple-typed and "
                 "list/str/bytes-typed values (e.g. `pa.var.result[0]`, "
@@ -1530,7 +1531,7 @@ def _symbol_spec_call(
             children=_spec_args(display, params, node, ctx, loc), loc=loc,
         )
     if kind == "record":
-        if payload.kind == "bint":
+        if payload.kind == TyKind.BINT:
             return bounded_literal(
                 display, payload, node.args, node.keywords,
                 lambda a, _fty: _translate(a, ctx), loc,
@@ -1633,7 +1634,7 @@ def _translate_spec_call(node: ast.Call, ctx: ContractContext) -> Expr:
     if rec is not None:
         if isinstance(rec, str):
             raise PyanttError(rec, loc)
-        if rec.kind == "bint":
+        if rec.kind == TyKind.BINT:
             # `U8(e)` — the bounded-int constructor narrows an int term.
             return bounded_literal(
                 name, rec, node.args, node.keywords,
@@ -1724,7 +1725,7 @@ def _translate_call(node: ast.Call, ctx: ContractContext) -> Expr:
         if len(node.args) != 1 or node.keywords:
             raise PyanttError("`pa.len` takes exactly one argument", loc)
         inner = _translate(node.args[0], ctx)
-        if inner.ty is not None and inner.ty.kind == "tuple":
+        if inner.ty is not None and inner.ty.kind == TyKind.TUPLE:
             return Expr.const(len(inner.ty.args), loc=loc)
         if inner.sort is not Sort.LIST:
             raise PyanttError("`pa.len` requires a list (or tuple) operand", loc)
@@ -1833,7 +1834,7 @@ def _pa_sum(arg: ast.expr, ctx: ContractContext, loc: Loc) -> Expr:
             ExprKind.LFOLD, Sort.INT, value="r",
             children=(inner, Expr.const(0, loc=loc), step), loc=loc, ty=Ty.INT,
         )
-    if elem.kind == "rat":
+    if elem.kind == TyKind.RAT:
         step = Expr(
             ExprKind.BINOP, Sort.RAT, value="+", children=(av, ev), ty=Ty.RAT
         )

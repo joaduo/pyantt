@@ -74,6 +74,7 @@ from .ir import (
     Signature,
     Sort,
     Ty,
+    TyKind,
     WhileLoopHelper,
     dead_expr,
     tys_compatible,
@@ -289,7 +290,7 @@ class BodyCompiler:
         """`a, b = f()` / `a, b = (e1, e2)` — bind each name to a `.j`
         projection of the right-hand tuple. Nested targets recurse."""
         loc = Loc.from_node(target)
-        if term.ty is None or term.ty.kind != "tuple":
+        if term.ty is None or term.ty.kind != TyKind.TUPLE:
             raise PyanttError(
                 "tuple unpacking requires a value of tuple type "
                 "(a tuple literal or a call returning `tuple[…]`)",
@@ -426,7 +427,7 @@ class BodyCompiler:
                     f"variable `{name}` may be unbound on some path", loc
                 )
             raise PyanttError(f"`append` on undefined name `{name}`", loc)
-        if cur.ty is not None and cur.ty.kind in ("str", "bytes"):
+        if cur.ty is not None and cur.ty.kind in (TyKind.STR, TyKind.BYTES):
             raise PyanttError(
                 f"`{name}.append(…)` — `{cur.ty.value}` has no `append` "
                 f"method (use `{name} += <other {cur.ty.value}>` to "
@@ -458,7 +459,7 @@ class BodyCompiler:
         `none` — the exception value is discarded (the subset has no
         exception clauses; `try`/`except` stay rejected)."""
         loc = Loc.from_node(stmt)
-        if self.return_ty.kind != "option":
+        if self.return_ty.kind != TyKind.OPTION:
             raise PyanttError(
                 "`raise` is only supported in functions returning "
                 "`Optional[…]`/`T | None`, where it lowers to `none` — "
@@ -566,7 +567,7 @@ class BodyCompiler:
         """
         loc = Loc.from_node(stmt)
         subj = self._value(stmt.subject, env)
-        if subj.ty is None or subj.ty.kind != "list" or not subj.ty.args:
+        if subj.ty is None or subj.ty.kind != TyKind.LIST or not subj.ty.args:
             raise PyanttError(
                 "only `match` on a `list[T]` value is supported — "
                 "`[]` / `[x, …, *rest]` / `_` sequence patterns "
@@ -1051,8 +1052,8 @@ class BodyCompiler:
         if expected is None or term.ty == expected:
             return term
         ty = term.ty
-        if expected.kind == "option":
-            if ty is not None and ty.kind == "option":
+        if expected.kind == TyKind.OPTION:
+            if ty is not None and ty.kind == TyKind.OPTION:
                 if not ty.args:
                     return Expr.none(expected, loc=term.loc)
                 if not expected.args or tys_compatible(ty.args[0], expected.args[0]):
@@ -1076,7 +1077,7 @@ class BodyCompiler:
                 f"{desc}{expected.value}, got {ty.value if ty else term.sort.value}",
                 loc,
             )
-        if expected.kind == "bint":
+        if expected.kind == TyKind.BINT:
             if term.sort is Sort.INT:
                 lo, hi = expected.bounds
                 if (
@@ -1095,7 +1096,7 @@ class BodyCompiler:
                 f"{ty.value if ty else term.sort.value}",
                 loc,
             )
-        if expected.kind == "list" and ty is not None and ty.kind == "list":
+        if expected.kind == TyKind.LIST and ty is not None and ty.kind == TyKind.LIST:
             if (
                 not ty.args
                 or not expected.args
@@ -1107,9 +1108,9 @@ class BodyCompiler:
                 return dataclasses.replace(term, ty=expected)
             raise PyanttError(f"{desc}{expected.value}, got {ty.value}", loc)
         if (
-            expected.kind == "tuple"
+            expected.kind == TyKind.TUPLE
             and ty is not None
-            and ty.kind == "tuple"
+            and ty.kind == TyKind.TUPLE
             and tys_compatible(ty, expected)
         ):
             return dataclasses.replace(term, ty=expected)
@@ -1130,7 +1131,7 @@ class BodyCompiler:
 
         if isinstance(node, ast.Constant):
             if node.value is None:
-                if expected is not None and expected.kind == "option":
+                if expected is not None and expected.kind == TyKind.OPTION:
                     return Expr.none(expected, loc=loc)
                 raise PyanttError(
                     "cannot infer the Optional type of bare `None` — annotate "
@@ -1167,7 +1168,7 @@ class BodyCompiler:
             elem_expected: tuple[Ty | None, ...] = (
                 expected.args
                 if expected is not None
-                and expected.kind == "tuple"
+                and expected.kind == TyKind.TUPLE
                 and len(expected.args) == len(node.elts)
                 else (None,) * len(node.elts)
             )
@@ -1180,7 +1181,7 @@ class BodyCompiler:
         if isinstance(node, ast.List):
             elem_exp: Ty | None = (
                 expected.args[0]
-                if expected is not None and expected.kind == "list" and expected.args
+                if expected is not None and expected.kind == TyKind.LIST and expected.args
                 else None
             )
             children = tuple(self._value_in(e, env, elem_exp) for e in node.elts)
@@ -1205,7 +1206,7 @@ class BodyCompiler:
                     "destructuring or `for x in xs`",
                     Loc.from_node(node.value),
                 )
-            if inner.ty is None or inner.ty.kind != "tuple":
+            if inner.ty is None or inner.ty.kind != TyKind.TUPLE:
                 raise PyanttError(
                     "subscripts are only supported on tuple-typed values",
                     Loc.from_node(node.value),
@@ -1352,9 +1353,9 @@ class BodyCompiler:
                         "cannot infer the Optional type of `None` here", loc
                     )
                 branch_expected = (
-                    probe.ty if probe.ty.kind == "option" else Ty.option(probe.ty)
+                    probe.ty if probe.ty.kind == TyKind.OPTION else Ty.option(probe.ty)
                 )
-            elif expected is not None and expected.kind == "option":
+            elif expected is not None and expected.kind == TyKind.OPTION:
                 branch_expected = expected
             then = self._value_in(node.body, env, branch_expected)
             otherwise = self._value_in(node.orelse, env, branch_expected)
@@ -1518,7 +1519,7 @@ class BodyCompiler:
         if rec is not None:
             if isinstance(rec, str):
                 raise PyanttError(rec, loc)
-            if rec.kind == "bint":
+            if rec.kind == TyKind.BINT:
                 # `U8(e)` — the bounded-int constructor narrows an int
                 # term; a literal must already be in range.
                 return bounded_literal(
@@ -1541,7 +1542,7 @@ class BodyCompiler:
             ):
                 raise PyanttError("`len` takes exactly one argument", loc)
             inner = self._value(node.args[0], env)
-            if inner.ty is not None and inner.ty.kind == "tuple":
+            if inner.ty is not None and inner.ty.kind == TyKind.TUPLE:
                 return Expr.const(len(inner.ty.args), loc=loc)
             if inner.sort is not Sort.LIST:
                 raise PyanttError(
@@ -1582,13 +1583,13 @@ class BodyCompiler:
             raise PyanttError("`Some` takes exactly one argument", loc)
         inner_expected = (
             expected.args[0]
-            if expected is not None and expected.kind == "option" and expected.args
+            if expected is not None and expected.kind == TyKind.OPTION and expected.args
             else None
         )
         inner = self._value_in(node.args[0], env, inner_expected)
         return Expr.some(
             inner,
-            ty=expected if expected is not None and expected.kind == "option" else None,
+            ty=expected if expected is not None and expected.kind == TyKind.OPTION else None,
             loc=loc,
         )
 
@@ -1629,7 +1630,7 @@ class BodyCompiler:
             ref, sig = payload
             return self._contract_call(ref, sig, display, node, env, loc)
         if kind == "record":
-            if payload.kind == "bint":
+            if payload.kind == TyKind.BINT:
                 return bounded_literal(
                     display, payload, node.args, node.keywords,
                     lambda a, fty: self._value_in(
@@ -1754,7 +1755,7 @@ class BodyCompiler:
             )
         ty = left.ty if left.ty is not None and left.ty.args else right.ty
         if left.sort is Sort.TUPLE:
-            if ty is None or ty.kind != "tuple":
+            if ty is None or ty.kind != TyKind.TUPLE:
                 raise PyanttError(
                     "cannot decide `==` on a tuple of unknown arity", loc
                 )
@@ -1776,7 +1777,7 @@ class BodyCompiler:
         if left.sort is Sort.RECORD:
             # `dataclass` generates `__eq__` — fieldwise equality, same
             # shape as the tuple decider but with named projections.
-            if ty is None or ty.kind != "record":
+            if ty is None or ty.kind != TyKind.RECORD:
                 raise PyanttError(
                     "cannot decide `==` on a record of unknown type", loc
                 )
@@ -1796,7 +1797,7 @@ class BodyCompiler:
                 )
             return acc
         if left.sort is Sort.OPTION:
-            if ty is None or ty.kind != "option" or not ty.args:
+            if ty is None or ty.kind != TyKind.OPTION or not ty.args:
                 raise PyanttError(
                     "cannot decide `==` on `Optional[?]` — the element "
                     "type is unknown",

@@ -27,6 +27,7 @@ from .ir import (
     LoopHelper,
     Sort,
     Ty,
+    TyKind,
     WhileLoopHelper,
 )
 
@@ -255,7 +256,7 @@ def provably_positive(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
     ty = e.ty
     return (
         ty is not None
-        and ty.kind == "bint"
+        and ty.kind == TyKind.BINT
         and bool(ty.bounds)
         and ty.bounds[0] >= 1
     )
@@ -280,7 +281,7 @@ def provably_nonzero(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
     ty = e.ty
     return (
         ty is not None
-        and ty.kind == "bint"
+        and ty.kind == TyKind.BINT
         and bool(ty.bounds)
         and (ty.bounds[0] >= 1 or ty.bounds[1] <= 0)
     )
@@ -317,7 +318,7 @@ def provably_nonneg(e: Expr, facts: dict[str, frozenset[str]]) -> bool:
     ty = e.ty
     return (
         ty is not None
-        and ty.kind == "bint"
+        and ty.kind == TyKind.BINT
         and bool(ty.bounds)
         and ty.bounds[0] >= 0
     )
@@ -441,11 +442,11 @@ def helper_exprs(
 
 def warn_annotation_ty(ty: Ty, loc: Loc | None, warn: Warn) -> None:
     """Annotation-level deltas: the `str`/`bytes`/`bint` type models."""
-    if ty.kind == "str":
+    if ty.kind == TyKind.STR:
         warn(loc, "str", _STR_MSG)
-    elif ty.kind == "bytes":
+    elif ty.kind == TyKind.BYTES:
         warn(loc, "bytes", _BYTES_MSG)
-    elif ty.kind == "bint":
+    elif ty.kind == TyKind.BINT:
         warn(
             loc, "bint",
             f"`{ty.value}` bounds are contract certificates, not runtime "

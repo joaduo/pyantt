@@ -38,6 +38,24 @@ class Sort(Enum):
     RAT = "rat"
 
 
+class TyKind:
+    """`Ty.kind` tags — the first-class type vocabulary. Plain strings
+    (not an `Enum`): `Ty.kind` is a `str` field compared with `==`/`in`
+    across modules."""
+
+    INT = "int"
+    BOOL = "bool"
+    FLOAT = "float"
+    TUPLE = "tuple"
+    OPTION = "option"
+    LIST = "list"
+    RECORD = "record"
+    RAT = "rat"
+    STR = "str"
+    BYTES = "bytes"
+    BINT = "bint"
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class Ty:
     """A first-class type of the subset.
@@ -63,7 +81,7 @@ class Ty:
     in the sort or the rendering.
     """
 
-    kind: str  # "int"|"bool"|"float"|"tuple"|"option"|"list"|"record"|"rat"|"str"|"bytes"|"bint"
+    kind: str  # a `TyKind` tag
     args: tuple["Ty", ...] = ()
     name: str = ""  # record/namedtuple/bint class name ("" for plain types)
     fields: tuple[str, ...] = ()  # field names in declaration order
@@ -80,7 +98,7 @@ class Ty:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Ty):
             return NotImplemented
-        if self.kind in ("record", "bint") or other.kind in ("record", "bint"):
+        if self.kind in (TyKind.RECORD, TyKind.BINT) or other.kind in (TyKind.RECORD, TyKind.BINT):
             # nominal types: identity is the defining class, not the shape
             return (
                 self.kind == other.kind
@@ -92,90 +110,90 @@ class Ty:
         return self.kind == other.kind and self.args == other.args
 
     def __hash__(self) -> int:
-        if self.kind in ("record", "bint"):
+        if self.kind in (TyKind.RECORD, TyKind.BINT):
             return hash((self.kind, self.name, self.module, self.args, self.bounds))
         return hash((self.kind, self.args))
 
     @property
     def sort(self) -> Sort:
         return {
-            "int": Sort.INT,
-            "bool": Sort.BOOL,
-            "float": Sort.FLOAT,
-            "tuple": Sort.TUPLE,
-            "option": Sort.OPTION,
-            "list": Sort.LIST,
-            "record": Sort.RECORD,
-            "rat": Sort.RAT,
-            "str": Sort.LIST,
-            "bytes": Sort.LIST,
-            "bint": Sort.INT,
+            TyKind.INT: Sort.INT,
+            TyKind.BOOL: Sort.BOOL,
+            TyKind.FLOAT: Sort.FLOAT,
+            TyKind.TUPLE: Sort.TUPLE,
+            TyKind.OPTION: Sort.OPTION,
+            TyKind.LIST: Sort.LIST,
+            TyKind.RECORD: Sort.RECORD,
+            TyKind.RAT: Sort.RAT,
+            TyKind.STR: Sort.LIST,
+            TyKind.BYTES: Sort.LIST,
+            TyKind.BINT: Sort.INT,
         }[self.kind]
 
     @property
     def listish(self) -> bool:
         """Whether the type lowers onto `List` machinery — `list[T]`,
         `str` and `bytes` (both `List ℤ` of code points)."""
-        return self.kind in ("list", "str", "bytes")
+        return self.kind in (TyKind.LIST, TyKind.STR, TyKind.BYTES)
 
     @property
     def value(self) -> str:
         """Python-style display name for messages (`tuple[int, bool]`)."""
         if self.name:
             return self.name
-        if self.kind == "tuple":
+        if self.kind == TyKind.TUPLE:
             return "tuple[" + ", ".join(a.value for a in self.args) + "]"
-        if self.kind == "option":
+        if self.kind == TyKind.OPTION:
             inner = self.args[0].value if self.args else "?"
             return f"Optional[{inner}]"
-        if self.kind == "list":
+        if self.kind == TyKind.LIST:
             inner = self.args[0].value if self.args else "?"
             return f"list[{inner}]"
-        if self.kind == "rat":
+        if self.kind == TyKind.RAT:
             return "Fraction"
         return self.kind
 
     @staticmethod
     def tuple(*args: "Ty") -> "Ty":
-        return Ty("tuple", tuple(args))
+        return Ty(TyKind.TUPLE, tuple(args))
 
     @staticmethod
     def namedtuple(
         name: str, fields: tuple[str, ...], *args: "Ty", module: str = ""
     ) -> "Ty":
         """A `class X(NamedTuple)` — a ``tuple`` ``Ty`` with field names."""
-        return Ty("tuple", tuple(args), name=name, fields=tuple(fields), module=module)
+        return Ty(TyKind.TUPLE, tuple(args), name=name, fields=tuple(fields), module=module)
 
     @staticmethod
     def record(
         name: str, fields: tuple[str, ...], *args: "Ty", module: str = ""
     ) -> "Ty":
         """A ``@dataclass(frozen=True)`` class — an AnTT ``record``."""
-        return Ty("record", tuple(args), name=name, fields=tuple(fields), module=module)
+        return Ty(TyKind.RECORD, tuple(args), name=name, fields=tuple(fields), module=module)
 
     @staticmethod
     def bounded(name: str, lo: int, hi: int, module: str = "") -> "Ty":
         """A ``class X(int)`` with ``__pa_bounds__ = (lo, hi)`` — a
         bounded-int newtype: nominal, ``ℤ``-sorted, range ``[lo, hi)``."""
-        return Ty("bint", (), name=name, module=module, bounds=(lo, hi))
+        return Ty(TyKind.BINT, (), name=name, module=module, bounds=(lo, hi))
 
     @staticmethod
     def option(inner: "Ty | None" = None) -> "Ty":
-        return Ty("option", () if inner is None else (inner,))
+        return Ty(TyKind.OPTION, () if inner is None else (inner,))
 
     @staticmethod
     def list(inner: "Ty | None" = None) -> "Ty":
         """`list[T]`; ``Ty.list()`` is a bare ``[]`` whose element type is
         unknown (it never equals a fully-known list type)."""
-        return Ty("list", () if inner is None else (inner,))
+        return Ty(TyKind.LIST, () if inner is None else (inner,))
 
 
-Ty.INT = Ty("int")
-Ty.BOOL = Ty("bool")
-Ty.FLOAT = Ty("float")
-Ty.RAT = Ty("rat")
-Ty.STR = Ty("str", (Ty.INT,))
-Ty.BYTES = Ty("bytes", (Ty.INT,))
+Ty.INT = Ty(TyKind.INT)
+Ty.BOOL = Ty(TyKind.BOOL)
+Ty.FLOAT = Ty(TyKind.FLOAT)
+Ty.RAT = Ty(TyKind.RAT)
+Ty.STR = Ty(TyKind.STR, (Ty.INT,))
+Ty.BYTES = Ty(TyKind.BYTES, (Ty.INT,))
 
 _SORT_TY = {
     Sort.INT: Ty.INT,
@@ -199,18 +217,18 @@ def tys_compatible(l: Ty | None, r: Ty | None) -> bool:
     """
     if l is None or r is None or l == r:
         return True
-    if l.kind in ("int", "bint") and r.kind in ("int", "bint"):
+    if l.kind in (TyKind.INT, TyKind.BINT) and r.kind in (TyKind.INT, TyKind.BINT):
         # bounded ints and plain ints are all ℤ — a `bint`'s bound is a
         # contract-level certificate re-verified wherever a boundary
         # demands it, so the types interconvert freely
         return True
     if l.kind != r.kind:
         return False
-    if l.kind == "tuple":
+    if l.kind == TyKind.TUPLE:
         return len(l.args) == len(r.args) and all(
             tys_compatible(a, b) for a, b in zip(l.args, r.args)
         )
-    if l.kind in ("option", "list"):
+    if l.kind in (TyKind.OPTION, TyKind.LIST):
         return not l.args or not r.args or tys_compatible(l.args[0], r.args[0])
     return False
 
@@ -466,14 +484,14 @@ class Expr:
             # bare literal's type for the projection anyway.
             return inner.children[index]
         ty = None
-        if inner.ty is not None and inner.ty.kind == "tuple":
+        if inner.ty is not None and inner.ty.kind == TyKind.TUPLE:
             ty = inner.ty.args[index]
         sort = ty.sort if ty is not None else Sort.INT
         return Expr(ExprKind.PROJ, sort, children=(inner,), value=index, loc=loc, ty=ty)
 
     @staticmethod
     def attr(inner: "Expr", field: str, loc: Loc | None = None) -> "Expr":
-        if inner.ty is not None and inner.ty.kind == "record":
+        if inner.ty is not None and inner.ty.kind == TyKind.RECORD:
             i = inner.ty.fields.index(field)
             if inner.kind == ExprKind.RECORD:
                 # `.f` of a `record { … }` literal collapses at IR level.
@@ -708,23 +726,23 @@ def dead_expr(ty: Ty) -> Expr:
     """A syntactically valid inhabitant of `ty` — the `f_rec zero`
     clause's replacement for self-calls, and the never-taken default of
     `get_or xs (length xs - 1)` in list-loop last-element reads."""
-    if ty.kind == "int":
+    if ty.kind == TyKind.INT:
         return Expr.const(0)
-    if ty.kind == "bint":
+    if ty.kind == TyKind.BINT:
         return Expr.const(ty.bounds[0])  # `lo` — an in-range inhabitant
-    if ty.kind == "bool":
+    if ty.kind == TyKind.BOOL:
         return Expr.const(False)
-    if ty.kind == "float":
+    if ty.kind == TyKind.FLOAT:
         return Expr.const(0.0)
-    if ty.kind == "option":
+    if ty.kind == TyKind.OPTION:
         return Expr.none(ty)
-    if ty.kind == "tuple":
+    if ty.kind == TyKind.TUPLE:
         return Expr.tuple(tuple(dead_expr(a) for a in ty.args), ty=ty)
-    if ty.kind == "list" or ty.kind in ("str", "bytes"):
+    if ty.kind == TyKind.LIST or ty.kind in (TyKind.STR, TyKind.BYTES):
         return Expr.list((), ty=ty)
-    if ty.kind == "rat":
+    if ty.kind == TyKind.RAT:
         return Expr(ExprKind.OFINT, Sort.RAT, children=(Expr.const(0),), ty=Ty.RAT)
-    if ty.kind == "record":
+    if ty.kind == TyKind.RECORD:
         return Expr.record(ty, tuple(dead_expr(a) for a in ty.args))
     raise PyanttError(f"cannot make a dead value of type kind {ty.kind!r}")
 

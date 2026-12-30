@@ -41,6 +41,7 @@ from .ir import (
     LoopHelper,
     Sort,
     Ty,
+    TyKind,
     dead_expr,
     ty_of_sort,
     tys_compatible,
@@ -785,7 +786,7 @@ def _apply_append(
             loc,
         )
     if target.sort is not Sort.LIST or (
-        target.ty is not None and target.ty.kind in ("str", "bytes")
+        target.ty is not None and target.ty.kind in (TyKind.STR, TyKind.BYTES)
     ):
         raise PyanttError(
             f"`{name}.append(…)` needs a list target — `{name}` is "
@@ -898,7 +899,7 @@ def analyze_list_for(
         x_names = tuple(elt.id for elt in target.elts)  # type: ignore[union-attr]
         if len(set(x_names)) != len(x_names):
             raise PyanttError("duplicate names in the `for` target", Loc.from_node(target))
-        if elem_ty.kind != "tuple" or len(elem_ty.args) != len(x_names):
+        if elem_ty.kind != TyKind.TUPLE or len(elem_ty.args) != len(x_names):
             raise PyanttError(
                 f"cannot unpack `{x_names}` — the element type is {elem_ty.value}",
                 Loc.from_node(target),
@@ -1026,10 +1027,10 @@ def analyze_list_for(
                 f"{r.ty.value if r.ty else r.sort.value})",
                 loc,
             )
-        if acc_ty.listish and acc_ty.kind == "list" and not acc_ty.args:
+        if acc_ty.listish and acc_ty.kind == TyKind.LIST and not acc_ty.args:
             # `out = []` left the element type unknown — take it from
             # the step's type when the step carries one.
-            if r.ty is not None and r.ty.kind == "list" and r.ty.args:
+            if r.ty is not None and r.ty.kind == TyKind.LIST and r.ty.args:
                 acc_ty = r.ty
             else:
                 raise PyanttError(
@@ -1037,7 +1038,7 @@ def analyze_list_for(
                     f"`{name}` — annotate it (`{name}: list[T] = []`)",
                     loc,
                 )
-        affine_ok = acc_ty.kind in ("int", "bint") or acc_ty.listish
+        affine_ok = acc_ty.kind in (TyKind.INT, TyKind.BINT) or acc_ty.listish
         delta_terms: list[tuple[int, Expr]] = []
         if affine_ok:
             terms = _spine_terms(r, acc_ty.sort)
