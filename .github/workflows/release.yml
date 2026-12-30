@@ -116,7 +116,7 @@ jobs:
       # step carries its own OIDC token and PyPI validates it against
       # that project's trusted publisher (same repo + workflow).
       - name: Publish pyantt to PyPI
-        uses: pypa/gh-action-pypi-publish@release-v1
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist-pyantt/
           # A re-dispatch (e.g. retry that adds a missing macOS payload
@@ -125,7 +125,7 @@ jobs:
           skip-existing: true
 
       - name: Publish pyantt-binary to PyPI
-        uses: pypa/gh-action-pypi-publish@release-v1
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist-binary/
           skip-existing: true
