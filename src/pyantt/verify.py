@@ -56,7 +56,9 @@ def resolve_antt_home(explicit: str | None = None) -> Path:
     raise PyanttError(
         "cannot locate the AnTT libraries. Pass --antt-home / set ANTT_HOME "
         "to the antt repository root or its lib/ directory "
-        "(e.g. a checkout of github.com/anthropics/rattle/antt)."
+        "(e.g. a checkout of github.com/anthropics/rattle/antt), or install "
+        "the pyantt wheel — it bundles them (the sdist does not). "
+        "The libraries are needed even for `pyantt emit`; only `show` works without them."
     )
 
 
@@ -84,7 +86,10 @@ def resolve_antt_bin(explicit: str | None = None) -> str:
             return str(bundled)
     raise PyanttError(
         "cannot find the `antt` binary. Build it (`cargo build --release -p antt` "
-        "in the antt crate), put it on PATH, or set ANTT_BIN / --antt-bin."
+        "in a checkout of github.com/anthropics/rattle), put it on PATH, or set "
+        "ANTT_BIN / --antt-bin — the platform wheels bundle it. "
+        "To translate without verifying, run `pyantt emit <files> -o <dir>` "
+        "(needs the AnTT libraries, not the binary)."
     )
 
 

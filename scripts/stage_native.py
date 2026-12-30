@@ -8,6 +8,10 @@ std tree (`antt-project.json` + `src/`), `native`, `native-text`,
 value rewritten to a path relative inside `lib/` — plus an executable
 `bin/antt` and a `REVISION` file recording which rattle commit went in.
 
+`--libs-only` stages `lib/` + `REVISION` without `bin/` — that is the
+payload for the pure `py3-none-any` wheel, where `emit` works out of
+the box and `check` still needs a user-supplied antt binary.
+
 Sources:
 
 - `--from DIR`: an already-assembled tree with the same shape (e.g.
@@ -65,16 +69,17 @@ def stage(
     out: Path,
     lib_src: Path,
     extra: dict[str, Path],
-    antt_bin: Path,
+    antt_bin: Path | None,
     sha: str,
     date: str | None,
     source: str,
 ) -> None:
-    """Assemble `out` = {lib, bin/antt, REVISION} from the given inputs.
+    """Assemble `out` = {lib, [bin/antt], REVISION} from the given inputs.
 
     `lib_src` is the std library root; `extra` maps additional lib
     subdir names to their source dirs (the `semantics` libs in a rattle
-    checkout, empty for an already-bundled `--from` tree).
+    checkout, empty for an already-bundled `--from` tree). `antt_bin`
+    is None for `--libs-only` payloads.
     """
     if out.exists():
         shutil.rmtree(out)
@@ -83,12 +88,13 @@ def stage(
     for name, src in extra.items():
         copy_tree(src, out_lib / name)
 
-    bin_dst = out / "bin" / "antt"
-    bin_dst.parent.mkdir(parents=True, exist_ok=True)
-    if not antt_bin.is_file():
-        raise _fail(f"antt binary not found: {antt_bin}")
-    shutil.copyfile(antt_bin.resolve(), bin_dst)
-    bin_dst.chmod(0o755)
+    if antt_bin is not None:
+        bin_dst = out / "bin" / "antt"
+        bin_dst.parent.mkdir(parents=True, exist_ok=True)
+        if not antt_bin.is_file():
+            raise _fail(f"antt binary not found: {antt_bin}")
+        shutil.copyfile(antt_bin.resolve(), bin_dst)
+        bin_dst.chmod(0o755)
 
     # Mount-table: resolved source dir -> its dir inside out/lib. Mounts
     # in project files at the mountable depth (`lib/` and its direct
@@ -167,7 +173,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--antt-bin",
         type=Path,
-        help="antt binary (default: <rattle>/antt/target/release/antt)",
+        help="antt binary (default: <rattle>/antt/target/release/antt; "
+        "ignored with --libs-only)",
+    )
+    ap.add_argument(
+        "--libs-only",
+        action="store_true",
+        help="stage lib/ + REVISION without bin/antt (pure py3-none-any wheel)",
     )
     ap.add_argument("--sha", help="rattle commit SHA recorded in REVISION")
     ap.add_argument("--date", help="date recorded in REVISION (YYYY-MM-DD)")
@@ -192,7 +204,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.bundled:
         root = args.bundled.expanduser()
         lib_src = root / "lib"
-        antt_bin = args.antt_bin or root / "bin" / "antt"
+        antt_bin = (
+            None if args.libs_only
+            else args.antt_bin or root / "bin" / "antt"
+        )
         if not sha:
             sha = read_pin(root / "REVISION")[0] or ""
         stage(out=args.out, lib_src=lib_src, extra={}, antt_bin=antt_bin,
@@ -202,7 +217,10 @@ def main(argv: list[str] | None = None) -> int:
     rattle = args.rattle.expanduser()
     lib_src = rattle / "antt" / "lib"
     extra = {name: rattle / rel for name, rel in SEMANTICS_LIBS.items()}
-    antt_bin = args.antt_bin or rattle / "antt" / "target" / "release" / "antt"
+    antt_bin = (
+        None if args.libs_only
+        else args.antt_bin or rattle / "antt" / "target" / "release" / "antt"
+    )
     if not sha:
         try:
             sha = subprocess.run(

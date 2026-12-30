@@ -63,6 +63,25 @@ See [docs/release.md](docs/release.md).
      installs).
   3. the copy bundled at `~/.local/share/pyantt/` (`lib/` + `bin/antt`).
 
+Building your own antt (the auditable path — required for sdist and
+binary-free installs):
+
+```sh
+git clone https://github.com/anthropics/rattle
+cd rattle/antt
+cargo build --release -p antt   # ~15 min first time; rust-toolchain.toml
+                                # pins the nightly, rustup picks it up
+export ANTT_HOME=/path/to/rattle/antt
+export ANTT_BIN=/path/to/rattle/antt/target/release/antt   # optional —
+                                # antt is found via ANTT_HOME anyway
+```
+
+`pyantt emit` only needs the libraries (`ANTT_HOME`); `check` also
+needs the binary (`ANTT_BIN`, `antt` on PATH, or the checkout's
+`target/release/antt`). Installed from the sdist but want the bundled
+libraries anyway? `pip install --only-binary :all: pyantt` gives you a
+platform wheel instead.
+
 Building the wheels locally (the payload is staged from a rattle
 checkout or an existing bundled copy):
 

@@ -12,6 +12,9 @@ artifact:
   `scripts/stage_native.py`), the wheel force-includes it at
   `pyantt/_native/` and takes the platform tag `PYANTT_WHEEL_TAG`
   (e.g. `py3-none-macosx_11_0_arm64`, `py3-none-manylinux_2_28_x86_64`).
+  A libs-only payload (`lib/` + `REVISION`, no `bin/` — stage_native.py
+  `--libs-only`) is also accepted and stays a pure `py3-none-any`:
+  `emit` works out of the box, `check` still needs a user antt.
   Without the env vars the wheel stays a pure `py3-none-any`.
 """
 
@@ -45,20 +48,23 @@ class NativeWheelHook(BuildHookInterface):
         if not native:
             return
         src = Path(native)
-        if not (src / "lib" / "antt-project.json").is_file() or not (
-            src / "bin" / "antt"
-        ).is_file():
+        if not (src / "lib" / "antt-project.json").is_file():
             raise OSError(
                 f"PYANTT_NATIVE_DIR={native} is not a staged antt payload "
-                "(expected lib/antt-project.json and bin/antt — stage one "
-                "with scripts/stage_native.py)"
+                "(expected lib/antt-project.json — stage one with "
+                "scripts/stage_native.py)"
             )
+        if not (src / "bin" / "antt").is_file():
+            # Libs-only payload: pure wheel — `emit` works, `check`
+            # needs a user-supplied antt binary.
+            build_data["force_include"][str(src.resolve())] = "pyantt/_native"
+            return
         tag = os.environ.get("PYANTT_WHEEL_TAG")
         if not tag:
             raise OSError(
-                "PYANTT_NATIVE_DIR is set, so the wheel needs a platform tag: "
-                "set PYANTT_WHEEL_TAG (e.g. py3-none-macosx_11_0_arm64, "
-                "py3-none-manylinux_2_28_x86_64)"
+                "PYANTT_NATIVE_DIR carries bin/antt, so the wheel needs a "
+                "platform tag: set PYANTT_WHEEL_TAG (e.g. "
+                "py3-none-macosx_11_0_arm64, py3-none-manylinux_2_28_x86_64)"
             )
         build_data["force_include"][str(src.resolve())] = "pyantt/_native"
         build_data["pure_python"] = False

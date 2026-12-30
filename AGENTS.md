@@ -115,6 +115,9 @@ Library sources, resolved in this order (`verify.py`):
 Binary resolution: `--antt-bin` → `PYANTT_ANTT_BIN`/`ANTT_BIN` → `antt`
 on PATH → `<ANTT_HOME>/target/release/antt` → vendored `_native/bin/antt`
 → bundled `bin/antt`. `pyantt antt-info` prints what resolution picked.
+Translate-only mode: `emit` needs the antt **libraries** (`ANTT_HOME` or
+vendored `_native/lib`) but not the binary; `check` dies cleanly with a
+hint to `pyantt emit <files> -o <dir>` when only the binary is missing.
 
 ### Building antt from source (own checkout)
 
@@ -176,7 +179,13 @@ is `__init__.py`'s `__version__` via `[tool.hatch.version]`.
 `rattle/logic/semantics/{ieee,integers}` from a rattle checkout and
 rewrites `antt-project.json` mounts to `lib/`-relative paths (only
 top-level lib mounts must resolve; deeper `tests/`/`examples/` projects
-are upstream dev artifacts and may keep dead mounts).
+are upstream dev artifacts and may keep dead mounts). `--libs-only`
+stages `lib/` + `REVISION` without the binary: with
+`PYANTT_NATIVE_DIR` pointing there and no `PYANTT_WHEEL_TAG`, the wheel
+stays `py3-none-any` carrying `pyantt/_native/lib` — `emit` works with
+zero antt setup (vendored libs resolve mounts) while `check` still
+needs a user-supplied binary. This is the auditable-install building
+block for the extras model in `.plans/binary-extras.md`.
 
 CI: `.github/workflows/package.yml` (push/PR/dispatch/weekly + callable —
 its `channels` input narrows the wheel matrix for callers,
