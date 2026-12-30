@@ -105,11 +105,7 @@ def build(antt_bin: Path, version: str, tag: str, out_dir: Path) -> Path:
     wheel_path = out_dir / wheel_name
     with zipfile.ZipFile(wheel_path, "w") as zf:
         for name, data, mode in files:
-            zi = _zip_info(name, mode)
-            if name.endswith("/antt"):
-                # ~48 MB of already-compiled code: stored, not deflated.
-                zi.compress_type = zipfile.ZIP_STORED
-            zf.writestr(zi, data)
+            zf.writestr(_zip_info(name, mode), data)
     print(f"built {wheel_path} ({wheel_path.stat().st_size / 1e6:.1f} MB)")
     return wheel_path
 
