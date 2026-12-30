@@ -805,7 +805,7 @@ def f(x: float) -> float:
 
 
 def test_float_render_smoke(tmp_path, monkeypatch):
-    monkeypatch.setattr(backend, "_find_ieee", lambda home: __import__("pathlib").Path("/x/ieee"))
+    monkeypatch.setattr("pyantt.backend.project._find_ieee", lambda home: __import__("pathlib").Path("/x/ieee"))
     fns = parse_file(write(tmp_path, """
 import pyantt as pa
 

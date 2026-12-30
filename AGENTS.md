@@ -16,15 +16,23 @@ Read first, in order:
 
 ```
 src/pyantt/
-  frontend.py   AST -> IR entry point (parse_package/parse_file, _Package
-                unit loader, signature pass, alias scan, clauses,
-                call-graph SCC pass (`_link_groups` tags mutual
-                groups))
+  frontend.py   AST -> IR entry point (parse_package/parse_file re-exports,
+                signature pass, alias scan, clauses, call-graph SCC pass
+                (`_link_groups` tags mutual groups))
+  frontend_pkg.py   `_Unit`/`_Package` unit loader + `parse_package`/
+                `parse_file` (module-level name scans)
+  frontend_types.py record/bint type registry (`_record_types`,
+                `_typing_names`)
+  frontend_specs.py `@pa.spec`/`@pa.lemma` declaration parsing
   imports.py    ModuleIndex + `scan_imports`: dotted names of `*.py`
                 under the root, `import`/`from` → name bindings
                 (module | symbol | outside), dep graph feeding `load`
-  contracts.py  contract-expression AST -> PROP IR (`pa.var`, `old/all/any`)
-  body.py       statement/expression bodies -> value IR (SSA-ish env merge,
+  contracts.py  contract-expression AST -> PROP IR (`pa.var`, `old/all/any`,
+                spec-call machinery)
+  contracts_types.py  annotation -> `Ty` machinery, `ContractContext`/
+                `as_prop`/`translate_contract`, bounded/fraction literals
+  contracts_numeric.py  `power_expr`…`promote_pair` arithmetic helpers
+  body.py       statement bodies -> value IR (SSA-ish env merge,
                 `call` nodes for contract functions in the package,
                 `xs.append(e)` statement sugar, list-comprehension
                 desugar to `for`+`append`, `match` on `list[T]` ->
@@ -32,11 +40,14 @@ src/pyantt/
                 -> `take`/`drop` (`contracts.list_slice`, shared with
                 contract clauses), `raise` -> `none` in
                 `T | None` returns)
-  loops.py      `for i in range(…)` + `for x in xs` recognition —
-                affine-form engine (range) / spine-analysis (lists);
-                non-affine `a = step(a, x)` updates become "fold" accs
-                (a generated `F_j` + `F_j_fold` `≡ foldl` decl); coupled
-                updates are rejected
+  body_expr.py  `BodyExprMixin`: expression -> value IR (`_term`/`_call`/
+                `_compare`/`_bool_test`/`_list_comp`/`_lookup`/`_value*`)
+  loops.py      `for` recognition — `analyze_for` dispatch, affine-form
+                engine (range), `append_call`; coupled updates rejected
+  list_loops.py list `for` spine/fold/append analysis
+                (`analyze_list_for`): non-affine `a = step(a, x)` updates
+                become "fold" accs (a generated `F_j` + `F_j_fold`
+                `≡ foldl` decl)
   ir.py         Expr/Sort/Ty/Param/Signature/Function/LoopHelper/
                 ListLoopHelper dataclasses
   warnings.py   semantic-delta warnings (docs/subset.md §3.3):
@@ -50,7 +61,14 @@ src/pyantt/
                 outrun `grind`'s case-split search) —
                 suppressed by literals, `bint` bounds, `requires` sign
                 facts (`param_facts`)
-  backend.py    IR -> .antt text + antt-project.json (the only AnTT-aware file)
+  backend/      IR -> .antt text + antt-project.json (the only AnTT-aware
+                code; `__init__` re-exports `render_project`):
+                `names.py` naming tables + `_RenderCtx`, `constants.py`
+                emitted syntax fragments, `sites.py` pure IR analyses,
+                `mounts.py` `pa.antt` refs + lib mounts, `expr`/`specs`/
+                `loops`/`fns`/`proofs`/`ratproofs` `_Renderer` mixins by
+                concern, `renderer.py` the mixin composition,
+                `project.py` `render_project`
   verify.py     orchestration: resolve antt, emit project, run `antt check`
   cli.py        typer CLI: check / emit / show
 tests/

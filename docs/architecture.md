@@ -95,7 +95,7 @@ pkg/**/*.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶
   AnTT sort, plus `Param`/`Signature`/`Function`/`SpecDecl` and the
   `LoopHelper`/`WhileLoopHelper`/`ListLoopHelper` records for generated
   loop workers. Independent of both `ast` and AnTT.
-- **backend** (`backend.py`, the only AnTT-aware file): renders IR to
+- **backend** (`backend/`, the only AnTT-aware package): renders IR to
   `.antt` — one module per Python module (`sub.x` → `sub__x`), `pub`
   decls for mutual groups, record decls in their home module, the
   `SolverZ.antt` record-instances shim when the nonlinear channel is
@@ -103,7 +103,12 @@ pkg/**/*.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶
   cascade, `ring`/`nlinarith` solver calls, `let`-scripts for call
   sites, fuel recursion for loops and `decreases=`, `?spec` holes in
   `--holes` mode), and writes `antt-project.json` with the
-  `std`/`native`/`solver`/`RattleIeee` mounts.
+  `std`/`native`/`solver`/`RattleIeee` mounts. The renderer is a
+  `_Renderer` class composed of per-concern mixins (`expr`, `specs`,
+  `loops`, `fns`, `proofs`, `ratproofs`) over shared naming tables and
+  `_RenderCtx` (`names`), emitted-fragment constants (`constants`),
+  pure IR analyses (`sites`), `pa.antt` ref/mount resolution
+  (`mounts`), and the `render_project` orchestration (`project`).
 - **verify.py / cli.py**: `verify.py` resolves the `antt` binary and
   library (own checkout via `ANTT_HOME`/`--antt-home`, a `pyantt/_native`
   payload vendored into platform wheels, or the bundled copy at
