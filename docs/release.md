@@ -108,17 +108,27 @@ a release that already went out without the macOS file (PyPI accepts
 new filenames on an existing version).
 
 ```sh
-scripts/release-macos-local.sh v0.2.0           # pyantt 0.2.0
-scripts/release-macos-local.sh --rolling        # pyantt-rolling <base>.post<today>
-scripts/release-macos-local.sh v0.2.0 --no-upload   # build only
+scripts/release-macos-local.sh v0.2.0                    # pyantt 0.2.0 (stable antt)
+scripts/release-macos-local.sh --channel rolling         # pyantt-rolling <base>.post<today>
+scripts/release-macos-local.sh v0.2.0 --no-upload        # build only
 ```
 
-What it does: resolves the antt ref (stable → `.github/antt-pin`,
-rolling → rattle `main`), fetches `anthropics/rattle` into
-`temp/rattle` (sparse checkout, same path set as CI), builds antt with
-the pinned nightly toolchain (`cargo`'s `target/` cache makes rebuilds
-incremental), stages the payload with `stage_native.py`, builds the
-wheel, and publishes with `uv publish`.
+`--channel` picks the antt source: `stable` (default) uses the pinned
+`.github/antt-pin` sha; `rolling` tracks rattle `main` (`--version`
+overrides the computed `.post<date>` — e.g. to match a version CI
+already published).
+
+What it does: resolves the antt ref, fetches `anthropics/rattle` into
+a dedicated checkout, builds antt with the pinned nightly toolchain
+(`cargo`'s `target/` cache makes rebuilds incremental), stages the
+payload with `stage_native.py`, builds the wheel, and publishes with
+`uv publish`.
+
+Two rattle checkouts live in `~/src` — `rattle-stable` pinned at the
+`antt-pin` sha and `rattle-rolling` tracking `main` — each with its own
+sparse checkout (same path set as CI) and its own cargo cache, so
+stable builds stay cached and rolling rebuilds only when `main`
+moves. `PYANTT_RATTLE_DIR` overrides the checkout for a run.
 
 Differences vs. the CI path:
 
@@ -129,8 +139,8 @@ Differences vs. the CI path:
   be the release commit.
 - The wheel is also attached to the GitHub Release when one exists
   (`gh` authenticated).
-- `PYANTT_RATTLE_DIR` overrides the rattle checkout dir (default
-  `temp/rattle`, gitignored and reused across runs).
+- `PYANTT_RATTLE_DIR` overrides the rattle checkout for a run
+  (defaults `~/src/rattle-stable`, `~/src/rattle-rolling`).
 
 Ordering is flexible: run it after `release.yml` finishes (the usual
 case), or any time — whichever upload lands first creates the PyPI

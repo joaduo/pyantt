@@ -33,7 +33,10 @@ cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
 source "$REPO_ROOT/scripts/release-common.sh"
 
-RATTLE_DIR="${PYANTT_RATTLE_DIR:-$REPO_ROOT/temp/rattle}"
+# Two dedicated rattle checkouts live under ~/src — one per channel —
+# so each keeps its own cargo target/ cache: rattle-stable stays at the
+# pinned sha forever, rattle-rolling tracks main. PYANTT_RATTLE_DIR
+# overrides whichever one this run needs.
 NATIVE_DIR="$REPO_ROOT/temp/_native_macos"
 DIST_DIR="$REPO_ROOT/temp/dist-macos"
 WHEEL_TAG="py3-none-macosx_11_0_arm64"
@@ -45,15 +48,18 @@ NO_UPLOAD=0
 
 usage() {
   cat <<'EOF'
-Usage: scripts/release-macos-local.sh vX.Y.Z [--no-upload]
-       scripts/release-macos-local.sh --rolling [--version VER] [--no-upload]
+Usage: scripts/release-macos-local.sh vX.Y.Z [--channel stable] [--no-upload]
+       scripts/release-macos-local.sh --channel rolling [--version VER] [--no-upload]
        scripts/release-macos-local.sh --help
 
 Build the macOS arm64 wheel on this machine and publish it to PyPI.
+--channel picks the antt source: stable (default) uses the pinned
+.github/antt-pin sha in ~/src/rattle-stable; rolling tracks rattle
+main in ~/src/rattle-rolling.
 
-  scripts/release-macos-local.sh v0.2.0            # pyantt 0.2.0 macOS wheel
-  scripts/release-macos-local.sh --rolling         # pyantt-rolling <base>.post<today>
-  scripts/release-macos-local.sh v0.2.0 --no-upload   # build only, no publish
+  scripts/release-macos-local.sh v0.2.0                     # pyantt 0.2.0, stable antt
+  scripts/release-macos-local.sh --channel rolling          # pyantt-rolling <base>.post<today>
+  scripts/release-macos-local.sh v0.2.0 --no-upload         # build only, no publish
 
 The version must already exist on PyPI for stable releases — this
 script *adds* the macOS wheel file to it (sdist + Linux wheels come
@@ -65,14 +71,18 @@ rattle/antt/rust-toolchain.toml), uv, python3, curl; for publishing,
 UV_PUBLISH_TOKEN and an authenticated gh (GitHub Release attach is
 best-effort). macOS arm64 host.
 
-Env: PYANTT_RATTLE_DIR overrides the rattle checkout dir
-(default <repo>/temp/rattle).
+Env: PYANTT_RATTLE_DIR overrides the rattle checkout for this run
+(defaults: ~/src/rattle-stable, ~/src/rattle-rolling).
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --rolling) CHANNEL="rolling" ;;
+    --channel)
+      [ $# -ge 2 ] || die "--channel needs a value (stable|rolling)"
+      CHANNEL="$2"; shift ;;
+    --channel=*) CHANNEL="${1#--channel=}" ;;
+    --rolling) CHANNEL="rolling" ;;  # shorthand for --channel rolling
     --version)
       [ $# -ge 2 ] || die "--version needs a value"
       DIST_VERSION="$2"; shift ;;
@@ -86,6 +96,17 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+case "$CHANNEL" in
+  stable|rolling) ;;
+  *) die "--channel must be stable or rolling (got '$CHANNEL')" ;;
+esac
+
+if [ -n "${PYANTT_RATTLE_DIR:-}" ]; then
+  RATTLE_DIR="$PYANTT_RATTLE_DIR"
+else
+  RATTLE_DIR="$HOME/src/rattle-$CHANNEL"
+fi
 
 command -v git >/dev/null || die "git not found"
 command -v cargo >/dev/null || die "cargo not found — install rustup"
@@ -106,7 +127,6 @@ BASE_VERSION="$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' "$VERSION_FILE")"
 
 if [ "$CHANNEL" = stable ]; then
   [ -n "$VERSION_ARG" ] || die "stable needs a version — vX.Y.Z"
-  [ -z "$DIST_VERSION" ] || true   # --version may override
   SEMVER="${VERSION_ARG#v}"
   [[ "$SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
     || die "'$VERSION_ARG' is not a valid semver — expected vX.Y.Z"
@@ -125,13 +145,16 @@ if [ "$CHANNEL" = stable ]; then
   DIST_NAME="pyantt"
 else
   [ -z "$VERSION_ARG" ] \
-    || die "positional version is only for stable — use --version with --rolling"
+    || die "positional version is only for stable — use --version with --channel rolling"
   TODAY="$(date -u +%Y%m%d)"
   [ -n "$DIST_VERSION" ] || DIST_VERSION="${BASE_VERSION}.post${TODAY}"
   ANTT_SHA="$(git ls-remote https://github.com/anthropics/rattle.git refs/heads/main | cut -f1)"
   [ -n "$ANTT_SHA" ] || die "could not resolve rattle main HEAD"
   DIST_NAME="pyantt-rolling"
 fi
+
+[[ "$DIST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
+  || die "dist version '$DIST_VERSION' doesn't look like a release version"
 
 echo ">> channel=$CHANNEL dist=$DIST_NAME version=$DIST_VERSION antt=$ANTT_SHA"
 

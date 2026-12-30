@@ -196,8 +196,9 @@ release, never sticky): no flags → var deleted → job skipped;
 `temp/actions-runner`, starting it for the release and stopping after
 (`--clean` deregisters + deletes); `--gh-runner` is the explicit remote
 alias. `scripts/release-macos-local.sh` is the no-runner path: it
-builds the macOS wheel locally (rattle sparse checkout in `temp/rattle`
-+ `cargo build -p antt` + `stage_native.py`) and publishes it with
+builds the macOS wheel locally (`--channel stable|rolling` → dedicated
+rattle checkouts `~/src/rattle-stable`/`~/src/rattle-rolling`, sparse +
+`cargo build -p antt` + `stage_native.py`) and publishes it with
 `uv publish` (`UV_PUBLISH_TOKEN` — trusted publishing is Actions-only),
 adding the file to an existing PyPI version. `scripts/release.sh` is
 the tag cutter (bump `__version__` →
