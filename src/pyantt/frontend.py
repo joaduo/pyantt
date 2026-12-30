@@ -20,10 +20,10 @@ from pathlib import Path
 from typing import Iterable
 
 from .body import BodyCompiler
-from .contracts import (
+from .contracts import _translate
+from .contracts_numeric import _int_literal
+from .contracts_types import (
     ContractContext,
-    _int_literal,
-    _translate,
     annotation_ty,
     bound_clauses,
     translate_contract,

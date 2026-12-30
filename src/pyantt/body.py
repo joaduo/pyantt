@@ -40,28 +40,29 @@ from __future__ import annotations
 import ast
 import dataclasses
 
-from .contracts import (
-    FLOAT_ARITH_OPS,
-    ContractContext,
-    annotation_ty,
-    bounded_literal,
-    field_access,
+from .contracts import FLOAT_ARITH_OPS, _translate
+from .contracts_numeric import (
     float_arith,
     fraction_literal,
-    is_none_literal,
-    list_slice,
     num_builtin,
     power_expr,
     promote_pair,
     rat_arith,
     rat_of,
     rat_power_expr,
+)
+from .contracts_types import (
+    ContractContext,
+    _fraction_attr,
+    _fraction_name,
+    annotation_ty,
+    bounded_literal,
+    field_access,
+    is_none_literal,
+    list_slice,
     record_literal,
     translate_contract,
     tuple_index,
-    _fraction_attr,
-    _fraction_name,
-    _translate,
 )
 from .errors import Loc, PyanttError
 from .imports import Import, ImportKind, SymbolKind
