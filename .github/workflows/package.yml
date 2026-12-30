@@ -17,6 +17,12 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runs_on:
+        description: "runs-on value for the macOS wheel job (empty = skip; e.g. macos-latest, pyantt-mac)"
+        required: false
+        type: string
+        default: ""
   workflow_call:
     inputs:
       channels:
@@ -24,6 +30,11 @@ on:
         required: false
         type: string
         default: all
+      macos_runs_on:
+        description: "runs-on value for the macOS wheel job (empty = skip)"
+        required: false
+        type: string
+        default: ""
   schedule:
     # Mondays 08:11 UTC — the rolling wheels pick up any upstream rattle
     # movement once a week, alongside the antt-pin bump.
@@ -166,7 +177,13 @@ jobs:
   wheels-macos:
     name: ${{ matrix.channel }} macosx_11_0_arm64
     needs: channels
-    runs-on: macos-latest
+    # macos_runs_on is a runs-on value passed verbatim: a GitHub-hosted
+    # image (macos-latest, macos-15, …) or a self-hosted runner label
+    # (pyantt-mac — only registered while scripts/release.sh
+    # --local-runner has it up). Empty skips the job, which is what
+    # push/PR/schedule triggers get.
+    if: inputs.macos_runs_on
+    runs-on: ${{ inputs.macos_runs_on }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -187,6 +204,11 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "channel=${{ matrix.channel }} antt ref: $sha"
 
+      # The self-hosted runner's PATH may lack the rustup shim; the
+      # pinned toolchain comes from rattle/antt/rust-toolchain.toml.
+      - name: Put the rustup shim on PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Build and stage antt
         uses: ./.github/actions/build-antt
         with:
@@ -197,7 +219,7 @@ jobs:
 
       - name: Stage the _native payload
         run: |
-          python3 scripts/stage_native.py \
+          uv run --no-project --python 3.12 python scripts/stage_native.py \
             --from-rattle rattle \
             --antt-bin .cache/antt/antt \
             --sha ${{ steps.ref.outputs.sha }} \
