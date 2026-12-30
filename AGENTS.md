@@ -107,8 +107,9 @@ Library sources, resolved in this order (`verify.py`):
 
 1. `--antt-home` / `ANTT_HOME` / `PYANTT_ANTT_HOME` → dir containing
    `lib/antt-project.json` (accepts repo root, `lib/`, or `lib/native/`).
-2. Vendored `pyantt/_native/` (`lib/` + `bin/antt`) — shipped inside
-   platform wheels; absent in source/binary-free installs.
+2. Vendored `pyantt/_native/` — the pure wheel ships `lib/` +
+   `REVISION`; the `pyantt-binary` payload adds `bin/antt`. Absent in
+   source/sdist installs.
 3. Bundled copy at `~/.local/share/pyantt/` (`lib/` + `bin/antt`) —
    **this is the default and already works on this machine.**
 
@@ -164,64 +165,78 @@ goals), `--allow-axioms`, `--step-limit`, `--no-advice`, `--no-cache`.
 
 ### Packaging / distribution
 
-Two PyPI distributions from one source tree: `pyantt` (stable — antt at
-the `.github/antt-pin` ref) and `pyantt-rolling` (antt at rattle main;
-version `<base>.post<YYYYMMDD>`). The hatch `custom` hooks in
-`hatch_build.py` read `PYANTT_DIST_NAME`/`PYANTT_VERSION` (metadata hook)
-and `PYANTT_NATIVE_DIR`/`PYANTT_WHEEL_TAG` (build hook — force-includes
-the staged payload at `pyantt/_native/` and sets the platform tag;
-without them the wheel stays pure `py3-none-any`). The project version
-is `__init__.py`'s `__version__` via `[tool.hatch.version]`.
+Two PyPI projects per release, disjoint file sets:
 
-`scripts/stage_native.py` produces the payload (`lib/` + `bin/antt` +
-`REVISION`) — `--from DIR` copies an assembled tree like
-`~/.local/share/pyantt`, `--from-rattle DIR` flattens `antt/lib` +
-`rattle/logic/semantics/{ieee,integers}` from a rattle checkout and
-rewrites `antt-project.json` mounts to `lib/`-relative paths (only
-top-level lib mounts must resolve; deeper `tests/`/`examples/` projects
-are upstream dev artifacts and may keep dead mounts). `--libs-only`
-stages `lib/` + `REVISION` without the binary: with
-`PYANTT_NATIVE_DIR` pointing there and no `PYANTT_WHEEL_TAG`, the wheel
-stays `py3-none-any` carrying `pyantt/_native/lib` — `emit` works with
-zero antt setup (vendored libs resolve mounts) while `check` still
-needs a user-supplied binary. This is the auditable-install building
-block for the extras model in `.plans/binary-extras.md`.
+- `pyantt` — sdist (binary-free, the auditable path) + one
+  `py3-none-any` wheel: code + `pyantt/_native/lib` + `REVISION`.
+  `show`/`emit` work zero-setup; `check` needs a user antt or the
+  `binary` extra.
+- `pyantt-binary` — platform wheels (`manylinux_2_28_x86_64`,
+  `macosx_11_0_arm64`) containing **only** `pyantt/_native/bin/antt`,
+  built by `scripts/build_pybinary.py` (hand-assembled wheel:
+  METADATA `Requires-Dist: pyantt` + WHEEL + RECORD). Pulled in by
+  `pip install pyantt[binary]` — the extra's PEP 508 markers in
+  `pyproject.toml` gate it to the shipped platforms. `binary-dist/`
+  is a local stub + `[tool.uv.sources]` path override so `uv lock`
+  resolves the extra before the first PyPI publish (sources never
+  reach package metadata).
+- `pyantt-rolling` is **retired from PyPI** — upstream rattle is
+  dormant; rolling returns as GitHub Release assets, never a published
+  dist. `PYANTT_DIST_NAME`/`PYANTT_VERSION` in `hatch_build.py` remain
+  for that future path.
+
+The hatch `custom` hooks in `hatch_build.py` read
+`PYANTT_DIST_NAME`/`PYANTT_VERSION` (metadata hook) and
+`PYANTT_NATIVE_DIR`/`PYANTT_WHEEL_TAG` (build hook — force-includes the
+staged payload at `pyantt/_native/` and sets the platform tag; a
+libs-only payload with no `PYANTT_WHEEL_TAG` stays `py3-none-any`).
+The project version is `__init__.py`'s `__version__` via
+`[tool.hatch.version]`.
+
+`scripts/stage_native.py` produces the lib payload (`lib/` +
+`REVISION`; `--libs-only` skips `bin/`) — `--from DIR` copies an
+assembled tree like `~/.local/share/pyantt`, `--from-rattle DIR`
+flattens `antt/lib` + `rattle/logic/semantics/{ieee,integers}` from a
+rattle checkout and rewrites `antt-project.json` mounts to
+`lib/`-relative paths (only top-level lib mounts must resolve; deeper
+`tests/`/`examples/` projects are upstream dev artifacts and may keep
+dead mounts).
 
 CI: `.github/workflows/package.yml` builds for releases only —
 `workflow_call` from `release.yml` plus a manual `workflow_dispatch`
 escape hatch (push/PR/schedule removed; `tests.yml` covers those).
-Its `channels` input picks the wheel matrix for callers, empty =
-stable only; `rolling`/`all` are opt-in while upstream rattle is
-dormant, `macos_runs_on` selects the macOS wheel's `runs-on` — empty
-skips the job. It builds sdist +
-`{channels} × {manylinux_2_28_x86_64 in a manylinux
-container, macosx_11_0_arm64}` wheels and smoke-installs each
-(`pyantt check` with no antt setup); `release.yml` is dispatch-only —
-`scripts/release.sh` pushes the tag then runs
-`gh workflow run release.yml --ref vX.Y.Z`, which publishes to PyPI via
-OIDC trusted publishing (no stored tokens, `skip-existing` for retries)
-and creates the GitHub Release with the artifacts attached. `verify`
-requires `stable`/`all` to run on a semver tag ref matching
-`v` + `__version__`; `rolling` accepts any ref. The macOS backend is the
-`macos_runs_on` value used verbatim as `runs-on` — `release.sh` flags
-map onto the `PYANTT_MACOS_RUNS_ON` repo var (set or deleted every
-release, never sticky): no flags → var deleted → job skipped;
-`--macos-binary` → `macos-latest`; `--macos-runs-on VALUE` → explicit;
+Jobs: `sdist` (asserts no `_native`), `wheel-pure` (sparse rattle
+**libs-only** checkout → `stage_native.py --libs-only` → `uv build
+--wheel` — no cargo at all), `binary-linux` (manylinux container, cargo
+build of antt → `build_pybinary.py`), `binary-macos` (`macos_runs_on`
+gated). Smoke tests install wheels with `HOME`/antt env isolated so a
+self-hosted runner's bundled antt can't mask a broken payload.
+`release.yml` is dispatch-only — `scripts/release.sh` pushes the tag
+then runs `gh workflow run release.yml --ref vX.Y.Z`; `verify`
+requires a semver tag ref matching `v` + `__version__`; `publish` runs
+`gh-action-pypi-publish` **once per PyPI project** (`dist-pyantt/` +
+`dist-binary/`, `skip-existing` for retries) — trusted publishers must
+be registered for both `pyantt` and `pyantt-binary`; `github-release`
+attaches all artifacts. The macOS backend is the `macos_runs_on` value
+used verbatim as `runs-on` — `release.sh` flags map onto the
+`PYANTT_MACOS_RUNS_ON` repo var (set or deleted every release, never
+sticky): no flags → var deleted → job skipped; `--macos-binary` →
+`macos-latest`; `--macos-runs-on VALUE` → explicit;
 `--local-runner`/`--runner` → `pyantt-mac` plus provisioning
 `temp/actions-runner`, starting it for the release and stopping after
 (`--clean` deregisters + deletes); `--gh-runner` is the explicit remote
 alias. `scripts/release-macos-local.sh` is the no-runner path: it
-builds the macOS wheel locally (`--channel stable|rolling` → dedicated
-rattle checkouts `~/src/rattle-stable`/`~/src/rattle-rolling`, sparse +
-`cargo build -p antt` + `stage_native.py`), reuses an existing
-`temp/dist-macos` wheel when present, and `--upload` publishes it with
-`uv publish` (`UV_PUBLISH_TOKEN` — trusted publishing is Actions-only),
-adding the file to an existing PyPI version; `--clean-wheel` /
-`--clean-antt-cargo` reset the wheel/cargo caches. `scripts/release.sh` is
-the tag cutter (bump `__version__` →
-`Release X.Y.Z` commit → annotated tag → push branch+tag to the GitHub
-mirror — the canonical remote stays the local gitserver);
-`docs/release.md` is the runbook.
+builds the macOS **payload** wheel locally (rattle checkout
+`~/src/rattle-stable` at the pin sha, sparse + `cargo build -p antt` +
+`build_pybinary.py`), reuses an existing `temp/dist-macos/
+pyantt_binary-<ver>-*.whl` when present, and `--upload` publishes just
+that file with `uv publish` (`UV_PUBLISH_TOKEN` for the
+`pyantt-binary` project — trusted publishing is Actions-only), adding
+it to an existing PyPI version; `--clean-wheel` / `--clean-antt-cargo`
+reset the wheel/cargo caches. `scripts/release.sh` is the tag cutter
+(bump `__version__` → `Release X.Y.Z` commit → annotated tag → push
+branch+tag to the GitHub mirror — the canonical remote stays the
+local gitserver); `docs/release.md` is the runbook.
 
 ## Conventions
 

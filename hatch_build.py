@@ -4,9 +4,8 @@ Two environment-driven behaviors, so one source tree produces every
 artifact:
 
 - **Distribution overrides** (metadata hook): `PYANTT_DIST_NAME` renames
-  the distribution (`pyantt` → e.g. `pyantt-rolling`) and
-  `PYANTT_VERSION` overrides the `__init__.py` version — that is how CI
-  emits the rolling channel from the same checkout.
+  the distribution and `PYANTT_VERSION` overrides the `__init__.py`
+  version — escape hatches for non-default builds from this tree.
 - **Vendored antt payload** (build hook): with `PYANTT_NATIVE_DIR`
   pointing at a staged `lib/` + `bin/antt` tree (produced by
   `scripts/stage_native.py`), the wheel force-includes it at

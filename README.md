@@ -28,28 +28,30 @@ integration.
 
 ## Install
 
-Two PyPI distributions ship the same `pyantt` CLI with AnTT vendored
-inside the wheel (the `pyantt/_native/` payload: `lib/` + `bin/antt`) —
-`pip install` gives a working `pyantt check` with zero setup:
+`pyantt` ships as a pure-Python wheel — code plus the AnTT **library
+sources** (`pyantt/_native/lib/`), but no binary. That keeps the default
+install small and fully auditable: `show` and `emit` work with zero
+setup, and `check` needs an `antt` binary you provide or opt into.
 
-- `pip install pyantt` — **stable**: AnTT at the pinned rattle commit
-  used by the project's own CI; releases are rare and deliberate.
-- `pip install pyantt-rolling` — **rolling**: AnTT at
-  `anthropics/rattle` main as of the last weekly build, for tracking
-  upstream AnTT features (paused while upstream is dormant — wheels
-  are opt-in, not rebuilt weekly).
+- `pip install pyantt` — `show`/`emit` out of the box; `check` works if
+  you have your own antt (see below).
+- `pip install pyantt[binary]` — additionally downloads the
+  `pyantt-binary` payload wheel (`pyantt/_native/bin/antt`, ~48 MB) on
+  the platforms that ship one — macOS arm64 and Linux x86_64 — so
+  `check` works with zero setup there. On other platforms the extra is
+  a no-op and `check` falls back to a user-supplied antt.
+- `pip install pyantt --no-binary :all:` (or from the sdist) — no AnTT
+  payload at all: the fully auditable path. Point `ANTT_HOME`/`ANTT_BIN`
+  at your own `anthropics/rattle` checkout (build instructions below).
 
-Install one, not both — they provide the same `pyantt` package and
-script. Platform wheels exist for macOS arm64 (`macosx_11_0_arm64`) and
-Linux x86_64 (`manylinux_2_28`); on other platforms pip falls back to the
-sdist, which ships no binary. The rattle commit baked into a wheel is
-recorded in `pyantt/_native/REVISION` — `pyantt antt-info` prints it
-along with the resolved library and binary.
+The rattle commit baked into a release is recorded in
+`pyantt/_native/REVISION` — `pyantt antt-info` prints it along with the
+resolved library and binary.
 
 Releases are tag-triggered: `scripts/release.sh vX.Y.Z` bumps
 `__version__`, tags, and pushes to the GitHub mirror, where
-`release.yml` publishes `pyantt` to PyPI via OIDC trusted publishing.
-See [docs/release.md](docs/release.md).
+`release.yml` publishes `pyantt` + `pyantt-binary` to PyPI via OIDC
+trusted publishing. See [docs/release.md](docs/release.md).
 
 ## Requirements (development / binary-free installs)
 
@@ -59,9 +61,9 @@ See [docs/release.md](docs/release.md).
      checkout of
      [anthropics/rattle](https://github.com/anthropics/rattle) (`antt/`
      with `lib/` and a built `target/release/antt`) — also the only
-     option for binary-free installs.
-  2. the vendored `pyantt/_native/` payload, when present (wheel
-     installs).
+     option for fully binary-free installs.
+  2. the vendored `pyantt/_native/` payload, when present: the pure
+     wheel ships `lib/`; the `pyantt-binary` payload adds `bin/antt`.
   3. the copy bundled at `~/.local/share/pyantt/` (`lib/` + `bin/antt`).
 
 Building your own antt (the auditable path — required for sdist and
@@ -77,26 +79,24 @@ export ANTT_BIN=/path/to/rattle/antt/target/release/antt   # optional —
                                 # antt is found via ANTT_HOME anyway
 ```
 
-`pyantt emit` only needs the libraries (`ANTT_HOME`); `check` also
-needs the binary (`ANTT_BIN`, `antt` on PATH, or the checkout's
-`target/release/antt`). Installed from the sdist but want the bundled
-libraries anyway? `pip install --only-binary :all: pyantt` gives you a
-platform wheel instead.
+`pyantt emit` only needs the libraries (vendored in the wheel, or
+`ANTT_HOME`); `check` also needs the binary (`pyantt[binary]`,
+`ANTT_BIN`, `antt` on PATH, or the checkout's `target/release/antt`).
 
-Building the wheels locally (the payload is staged from a rattle
-checkout or an existing bundled copy):
+Building the wheels locally — the pure wheel stages just the libs, the
+payload wheel packages a built antt:
 
 ```sh
 python3 scripts/stage_native.py --from-rattle /path/to/rattle \
-    --antt-bin /path/to/antt --out build/_native
-PYANTT_NATIVE_DIR=build/_native PYANTT_WHEEL_TAG=py3-none-macosx_11_0_arm64 \
-    uv build --wheel
+    --libs-only --out build/_native
+PYANTT_NATIVE_DIR=build/_native uv build --wheel
+python3 scripts/build_pybinary.py --antt-bin /path/to/antt \
+    --version X.Y.Z --tag py3-none-macosx_11_0_arm64 --out dist
 ```
 
-`PYANTT_DIST_NAME`/`PYANTT_VERSION` rename/re-version the distribution —
-that is how CI builds `pyantt-rolling` from the same source tree. See
-`scripts/stage_native.py --help`, `hatch_build.py` and
-`.github/workflows/package.yml`.
+`PYANTT_DIST_NAME`/`PYANTT_VERSION` rename/re-version the distribution.
+See `scripts/stage_native.py --help`, `scripts/build_pybinary.py
+--help`, `hatch_build.py` and `.github/workflows/package.yml`.
 
 ## Usage
 

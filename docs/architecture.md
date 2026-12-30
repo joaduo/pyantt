@@ -110,8 +110,9 @@ pkg/**/*.py ──ast──▶ frontend ──▶ IR ──▶ backend ──▶
   pure IR analyses (`sites`), `pa.antt` ref/mount resolution
   (`mounts`), and the `render_project` orchestration (`project`).
 - **verify.py / cli.py**: `verify.py` resolves the `antt` binary and
-  library (own checkout via `ANTT_HOME`/`--antt-home`, a `pyantt/_native`
-  payload vendored into platform wheels, or the bundled copy at
+  library (own checkout via `ANTT_HOME`/`--antt-home`, the
+  `pyantt/_native` payload — libs in the pure wheel, `bin/antt` in the
+  `pyantt-binary` extra — or the bundled copy at
   `~/.local/share/pyantt/`), emits the project and runs `antt check`;
   `cli.py` is the typer front end (`check` / `emit` / `show` /
   `antt-info`).
