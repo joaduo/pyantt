@@ -195,7 +195,12 @@ release, never sticky): no flags → var deleted → job skipped;
 `--local-runner`/`--runner` → `pyantt-mac` plus provisioning
 `temp/actions-runner`, starting it for the release and stopping after
 (`--clean` deregisters + deletes); `--gh-runner` is the explicit remote
-alias. `scripts/release.sh` is the tag cutter (bump `__version__` →
+alias. `scripts/release-macos-local.sh` is the no-runner path: it
+builds the macOS wheel locally (rattle sparse checkout in `temp/rattle`
++ `cargo build -p antt` + `stage_native.py`) and publishes it with
+`uv publish` (`UV_PUBLISH_TOKEN` — trusted publishing is Actions-only),
+adding the file to an existing PyPI version. `scripts/release.sh` is
+the tag cutter (bump `__version__` →
 `Release X.Y.Z` commit → annotated tag → push branch+tag to the GitHub
 mirror — the canonical remote stays the local gitserver);
 `docs/release.md` is the runbook.

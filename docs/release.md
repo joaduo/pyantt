@@ -99,6 +99,45 @@ If the runner is offline when a workflow is dispatched some other way,
 the macOS wheel job **queues** on GitHub until a runner connects — it
 does not fail.
 
+## macOS wheel without any runner (local publish)
+
+`scripts/release-macos-local.sh` builds the macOS arm64 wheel **on this
+machine** and publishes it directly — no GitHub runner involved. It is
+the manual counterpart of `wheels-macos` and also works as a rescue for
+a release that already went out without the macOS file (PyPI accepts
+new filenames on an existing version).
+
+```sh
+scripts/release-macos-local.sh v0.2.0           # pyantt 0.2.0
+scripts/release-macos-local.sh --rolling        # pyantt-rolling <base>.post<today>
+scripts/release-macos-local.sh v0.2.0 --no-upload   # build only
+```
+
+What it does: resolves the antt ref (stable → `.github/antt-pin`,
+rolling → rattle `main`), fetches `anthropics/rattle` into
+`temp/rattle` (sparse checkout, same path set as CI), builds antt with
+the pinned nightly toolchain (`cargo`'s `target/` cache makes rebuilds
+incremental), stages the payload with `stage_native.py`, builds the
+wheel, and publishes with `uv publish`.
+
+Differences vs. the CI path:
+
+- **Needs `UV_PUBLISH_TOKEN`** — a PyPI API token (Account → API
+  tokens). OIDC trusted publishing only works inside GitHub Actions.
+- For stable it requires `__version__ ==` the requested version and a
+  clean tracked tree — the wheel embeds the working tree, so it must
+  be the release commit.
+- The wheel is also attached to the GitHub Release when one exists
+  (`gh` authenticated).
+- `PYANTT_RATTLE_DIR` overrides the rattle checkout dir (default
+  `temp/rattle`, gitignored and reused across runs).
+
+Ordering is flexible: run it after `release.yml` finishes (the usual
+case), or any time — whichever upload lands first creates the PyPI
+version and the rest add files to it. If the version doesn't exist yet
+the script warns that the upload will create it with *only* the macOS
+wheel.
+
 ## What the workflow does
 
 1. **verify** — for `stable`/`all`, the dispatched ref must be a semver
