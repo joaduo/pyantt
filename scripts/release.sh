@@ -6,10 +6,10 @@
 # The canonical remote is the local gitserver; this script pushes only to
 # the GitHub mirror. Pushing the tag does NOT trigger anything — after the
 # push the script sets the PYANTT_MACOS_RUNS_ON repo variable (or deletes
-# it when the macOS wheel is skipped) and dispatches release.yml on the
+# it when the macOS payload wheel is skipped) and dispatches release.yml on the
 # tag:
 #
-#   gh workflow run release.yml --ref vX.Y.Z -f channel=stable
+#   gh workflow run release.yml --ref vX.Y.Z
 #
 # release.yml builds the artifacts, publishes them to PyPI via OIDC
 # trusted publishing (no stored tokens), and creates the GitHub Release
@@ -34,9 +34,9 @@ Usage: scripts/release.sh <version> [--macos-binary] [--macos-runs-on RUNS-ON]
 Cut a stable release of pyantt:
 
   scripts/release.sh v0.2.0                          # sdist + Linux wheels only
-  scripts/release.sh v0.2.0 --macos-binary           # + macOS wheel on macos-latest
+  scripts/release.sh v0.2.0 --macos-binary           # + macOS payload wheel on macos-latest
   scripts/release.sh v0.2.0 --macos-binary --macos-runs-on macos-15
-  scripts/release.sh v0.2.0 --local-runner           # + macOS wheel on the self-hosted runner
+  scripts/release.sh v0.2.0 --local-runner           # + macOS payload wheel on the self-hosted runner
   scripts/release.sh v0.2.0 --macos-binary --local-runner --clean
 
 What it does, in order:
@@ -51,8 +51,8 @@ What it does, in order:
   4. Commits "Release X.Y.Z", creates the annotated tag vX.Y.Z, and
      pushes both the branch and the tag to the GitHub mirror.
   5. Sets (or deletes) the PYANTT_MACOS_RUNS_ON repository variable —
-     release.yml reads it to pick the wheels-macos runs-on value.
-     No macOS flags -> the var is deleted -> wheels-macos is skipped.
+     release.yml reads it to pick the binary-macos runs-on value.
+     No macOS flags -> the var is deleted -> binary-macos is skipped.
   6. Dispatches release.yml on the tag and waits for the run to
      complete.
   7. With --local-runner: stops the runner process. The GitHub-side
@@ -62,13 +62,13 @@ What it does, in order:
      (config.sh remove) and deletes the runner dir entirely.
      `--clean` alone (no version) performs just this teardown.
 
-macOS wheel selection — every option below implies including the wheel;
+macOS payload wheel selection — every option below implies including the wheel;
 the default backend is the GitHub-hosted image macos-latest:
 
-  --macos-binary          include the macOS wheel (runs-on: macos-latest)
-  --macos-runs-on VALUE   include the macOS wheel with an explicit
+  --macos-binary          include the macOS payload wheel (runs-on: macos-latest)
+  --macos-runs-on VALUE   include the macOS payload wheel with an explicit
                           runs-on value (GitHub image or runner label)
-  --local-runner          include the macOS wheel on the self-hosted
+  --local-runner          include the macOS payload wheel on the self-hosted
                           runner (runs-on: pyantt-mac) and manage its
                           lifecycle — provision/start/stop around the
                           release
@@ -81,14 +81,17 @@ The dispatch runs .github/workflows/release.yml on the GitHub mirror,
 which builds the artifacts (sdist + manylinux wheels, plus the macOS
 wheel when selected), publishes them to PyPI via OIDC trusted
 publishing — no stored tokens — and creates the GitHub Release with
-the artifacts attached. A tag never publishes pyantt-rolling: the
-rolling lane stays on manual dispatches (channel=rolling on main).
+the artifacts attached. A tag publishes two PyPI projects: `pyantt`
+(sdist + pure py3-none-any wheel with the AnTT libs) and
+`pyantt-binary` (the platform payload wheels behind the `binary`
+extra). The rolling channel is paused — it returns as GitHub Release
+assets, never a PyPI project.
 
 Retrying with different parameters does not need a new tag — dispatch
 release.yml again on the same ref, e.g.:
 
   gh workflow run release.yml --repo joaduo/pyantt --ref v0.2.0 \
-    -f channel=stable -f macos_runs_on=macos-15
+    -f macos_runs_on=macos-15
 
 (PYPI publish uses skip-existing, so files already uploaded are
 skipped and only the missing wheel is added.)
@@ -99,7 +102,7 @@ Runner notes:
   - --local-runner requires an authenticated gh CLI, curl, and a
     macOS arm64 host.
   - If the runner is offline when the workflow is dispatched, the
-    macOS wheel job queues on GitHub until a runner connects — with
+    macOS payload wheel job queues on GitHub until a runner connects — with
     --local-runner the script waits for it to report online first.
 
 GitHub mirror resolution, in order:
@@ -149,7 +152,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Resolve which runs-on value wheels-macos gets, if any.
+# Resolve which runs-on value binary-macos gets, if any.
 [ "$LOCAL_RUNNER" = 1 ] && [ "$GH_RUNNER" = 1 ] \
   && die "--local-runner and --gh-runner are mutually exclusive"
 if [ "$LOCAL_RUNNER" = 1 ] && [ -n "$MACOS_RUNS_ON" ] \
@@ -388,22 +391,22 @@ git tag -a "$TAG" -m "Release $TAG"
 git push "$PUSH_URL" "HEAD:refs/heads/$BRANCH"
 git push "$PUSH_URL" "refs/tags/$TAG"
 
-# Select the wheels-macos backend for this release. The variable is
+# Select the binary-macos backend for this release. The variable is
 # always set or deleted — a flagless release can never inherit a stale
 # self-hosted label and queue the job forever.
 if [ "$WANT_MACOS" = 1 ]; then
   gh variable set PYANTT_MACOS_RUNS_ON --body "$MACOS_RUNS_ON" --repo "$OWNER_REPO" \
     || die "could not set PYANTT_MACOS_RUNS_ON on $OWNER_REPO"
-  echo ">> PYANTT_MACOS_RUNS_ON=$MACOS_RUNS_ON — wheels-macos will run on it"
+  echo ">> PYANTT_MACOS_RUNS_ON=$MACOS_RUNS_ON — binary-macos will run on it"
 else
   if gh variable delete PYANTT_MACOS_RUNS_ON --repo "$OWNER_REPO" 2>/dev/null; then
-    echo ">> deleted PYANTT_MACOS_RUNS_ON — wheels-macos will be skipped"
+    echo ">> deleted PYANTT_MACOS_RUNS_ON — binary-macos will be skipped"
   else
-    echo ">> PYANTT_MACOS_RUNS_ON already unset — wheels-macos will be skipped"
+    echo ">> PYANTT_MACOS_RUNS_ON already unset — binary-macos will be skipped"
   fi
 fi
 
-gh workflow run release.yml --repo "$OWNER_REPO" --ref "$TAG" -f channel=stable
+gh workflow run release.yml --repo "$OWNER_REPO" --ref "$TAG"
 DISPATCHED=1
 echo ">> dispatched release.yml on $TAG"
 

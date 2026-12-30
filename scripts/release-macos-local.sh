@@ -1,57 +1,54 @@
 #!/usr/bin/env bash
 #
-# Build the macOS arm64 wheel locally and publish it to PyPI — the
-# manual counterpart of package.yml's wheels-macos job. Use it when
-# GitHub-hosted macOS runners have no capacity and the self-hosted
-# runner (--local-runner) isn't wanted either: the wheel is *added* to
-# an already-published version (PyPI accepts new filenames on existing
-# versions), so it can also rescue a release that went out without the
-# macOS file.
+# Build the macOS arm64 pyantt-binary payload wheel locally and publish
+# it to PyPI — the manual counterpart of package.yml's binary-macos
+# job. Use it when GitHub-hosted macOS runners have no capacity and the
+# self-hosted runner (--local-runner) isn't wanted either: the wheel is
+# *added* to an already-published version (PyPI accepts new filenames
+# on existing versions), so it can also rescue a release that went out
+# without the macOS payload.
+#
+# The payload wheel contains only pyantt/_native/bin/antt — it pairs
+# with the py3-none-any pyantt wheel (code + AnTT libs) that release.yml
+# already published, giving `pip install pyantt[binary]` a working
+# `pyantt check` on macOS arm64.
 #
 # What it does, in order:
-#   1. Resolves the channel — stable: .github/antt-pin in
-#      ~/src/rattle-stable; rolling: rattle main HEAD in
-#      ~/src/rattle-rolling.
-#   2. Reuses temp/dist-macos/<dist>-<version>-*.whl when present;
-#      otherwise fetches anthropics/rattle (sparse checkout, same path
-#      set as CI), builds antt with the pinned nightly toolchain
-#      (cargo's target/ cache makes rebuilds incremental), stages the
-#      _native payload via scripts/stage_native.py, and builds the
-#      wheel (PYANTT_NATIVE_DIR + macosx_11_0_arm64 tag).
-#   3. With --upload, publishes to PyPI via `uv publish` — needs
-#      UV_PUBLISH_TOKEN (OIDC trusted publishing only works inside
-#      GitHub Actions) — and attaches the wheel to the GitHub Release
-#      when one exists.
+#   1. Resolves the antt ref from .github/antt-pin and reuses an
+#      existing temp/dist-macos/pyantt_binary-<version>-*.whl when
+#      present; otherwise fetches anthropics/rattle (sparse checkout,
+#      same path set as CI), builds antt with the pinned nightly
+#      toolchain (cargo's target/ cache makes rebuilds incremental),
+#      and packages the binary via scripts/build_pybinary.py
+#      (py3-none-macosx_11_0_arm64).
+#   2. With --upload, publishes to PyPI via `uv publish` — needs
+#      UV_PUBLISH_TOKEN with access to the pyantt-binary project (OIDC
+#      trusted publishing only works inside GitHub Actions) — and
+#      attaches the wheel to the GitHub Release when one exists.
 #
-# Usage: scripts/release-macos-local.sh vX.Y.Z [--channel stable] [--upload]
-#        scripts/release-macos-local.sh --channel rolling [--version VER] [--upload]
-#        scripts/release-macos-local.sh --clean-wheel [--clean-antt-cargo] [vX.Y.Z|--channel rolling]
+# Usage: scripts/release-macos-local.sh vX.Y.Z [--upload]
+#        scripts/release-macos-local.sh --clean-wheel [--clean-antt-cargo] [vX.Y.Z]
 #        scripts/release-macos-local.sh --help
 #
 # Without --upload the script only builds (or reuses) the wheel.
 # --clean-wheel wipes temp/dist-macos; --clean-antt-cargo wipes the
-# channel's rattle cargo target/. Both also work standalone as a reset.
+# rattle cargo target/. Both also work standalone as a reset.
 #
 # Env:
 #   PYANTT_RATTLE_DIR   rattle checkout location
-#                       (default: ~/src/rattle-<channel>)
+#                       (default: ~/src/rattle-stable)
 #   PYANTT_RATTLE_SYNC_DIR  bare repo for scripts/sync_rattle_fork.sh
 #                       (default: <repo>/temp/rattle-fork-sync.git)
-#   UV_PUBLISH_TOKEN    PyPI API token — required with --upload
+#   UV_PUBLISH_TOKEN    PyPI API token for pyantt-binary — required with --upload
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
 source "$REPO_ROOT/scripts/release-common.sh"
 
-# Two dedicated rattle checkouts live under ~/src — one per channel —
-# so each keeps its own cargo target/ cache: rattle-stable stays at the
-# pinned sha forever, rattle-rolling tracks main. PYANTT_RATTLE_DIR
-# overrides whichever one this run needs.
-NATIVE_DIR="$REPO_ROOT/temp/_native_macos"
+RATTLE_DIR="${PYANTT_RATTLE_DIR:-$HOME/src/rattle-stable}"
 DIST_DIR="$REPO_ROOT/temp/dist-macos"
 WHEEL_TAG="py3-none-macosx_11_0_arm64"
 
-CHANNEL="stable"
 VERSION_ARG=""
 DIST_VERSION=""
 UPLOAD=0
@@ -60,51 +57,39 @@ CLEAN_ANTT=0
 
 usage() {
   cat <<'EOF'
-Usage: scripts/release-macos-local.sh vX.Y.Z [--channel stable] [--upload]
-       scripts/release-macos-local.sh --channel rolling [--version VER] [--upload]
-       scripts/release-macos-local.sh --clean-wheel [--clean-antt-cargo] [version args]
+Usage: scripts/release-macos-local.sh vX.Y.Z [--upload]
+       scripts/release-macos-local.sh --clean-wheel [--clean-antt-cargo] [vX.Y.Z]
        scripts/release-macos-local.sh --help
 
-Build the macOS arm64 wheel on this machine; --upload also publishes
-it to PyPI. Without --upload the wheel is only built (or reused).
---channel picks the antt source: stable (default) uses the pinned
-.github/antt-pin sha in ~/src/rattle-stable; rolling tracks rattle
-main in ~/src/rattle-rolling.
+Build the macOS arm64 pyantt-binary payload wheel on this machine;
+--upload also publishes it to PyPI. Without --upload the wheel is only
+built (or reused). The antt source is the pinned .github/antt-pin sha
+in ~/src/rattle-stable (override with PYANTT_RATTLE_DIR).
 
-  scripts/release-macos-local.sh v0.2.0                  # build pyantt 0.2.0 wheel
+  scripts/release-macos-local.sh v0.2.0                  # build pyantt-binary 0.2.0 wheel
   scripts/release-macos-local.sh v0.2.0 --upload         # build (or reuse) + publish
-  scripts/release-macos-local.sh --channel rolling       # pyantt-rolling <base>.post<today>
   scripts/release-macos-local.sh --clean-wheel           # wipe temp/dist-macos
-  scripts/release-macos-local.sh --clean-antt-cargo      # wipe ~/src/rattle-<channel>/antt/target
+  scripts/release-macos-local.sh --clean-antt-cargo      # wipe ~/src/rattle-stable/antt/target
 
-A wheel already in temp/dist-macos for the requested dist+version is
-reused as-is — no rattle fetch, no cargo build. The version must
-already exist on PyPI for stable releases — this script *adds* the
-macOS wheel file to it (sdist + Linux wheels come from release.yml).
+A wheel already in temp/dist-macos for the requested version is
+reused as-is — no rattle fetch, no cargo build. __version__ must match
+the requested version and the tree must be clean (the wheel records
+the release's antt pin). The pyantt version must already exist on
+PyPI — this script *adds* the macOS payload file to the pyantt-binary
+project (sdist + pure wheel + Linux payload come from release.yml).
 If the version is absent, the upload creates it with only the macOS
 file — a warning is printed first.
 
 Requirements: git, uv, python3, curl; cargo (rustup shim — the pinned
 nightly comes from rattle/antt/rust-toolchain.toml) only when a build
-is needed; for publishing, UV_PUBLISH_TOKEN and an authenticated gh
-(GitHub Release attach is best-effort). macOS arm64 host.
-
-Env: PYANTT_RATTLE_DIR overrides the rattle checkout for this run
-(defaults: ~/src/rattle-stable, ~/src/rattle-rolling).
+is needed; for publishing, UV_PUBLISH_TOKEN (with pyantt-binary
+access) and an authenticated gh (GitHub Release attach is
+best-effort). macOS arm64 host.
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --channel)
-      [ $# -ge 2 ] || die "--channel needs a value (stable|rolling)"
-      CHANNEL="$2"; shift ;;
-    --channel=*) CHANNEL="${1#--channel=}" ;;
-    --rolling) CHANNEL="rolling" ;;  # shorthand for --channel rolling
-    --version)
-      [ $# -ge 2 ] || die "--version needs a value"
-      DIST_VERSION="$2"; shift ;;
-    --version=*) DIST_VERSION="${1#--version=}" ;;
     --upload) UPLOAD=1 ;;
     --clean-wheel) CLEAN_WHEEL=1 ;;
     --clean-antt-cargo) CLEAN_ANTT=1 ;;
@@ -116,17 +101,6 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-
-case "$CHANNEL" in
-  stable|rolling) ;;
-  *) die "--channel must be stable or rolling (got '$CHANNEL')" ;;
-esac
-
-if [ -n "${PYANTT_RATTLE_DIR:-}" ]; then
-  RATTLE_DIR="$PYANTT_RATTLE_DIR"
-else
-  RATTLE_DIR="$HOME/src/rattle-$CHANNEL"
-fi
 
 # --- clean flags (also standalone resets) ------------------------------
 if [ "$CLEAN_WHEEL" = 1 ]; then
@@ -146,14 +120,14 @@ if [ "$CLEAN_ANTT" = 1 ]; then
   fi
 fi
 # Cleans with no build/upload intent are a standalone reset.
-if [ $((CLEAN_WHEEL + CLEAN_ANTT)) -gt 0 ] && [ -z "$VERSION_ARG$DIST_VERSION" ] && [ "$UPLOAD" = 0 ]; then
+if [ $((CLEAN_WHEEL + CLEAN_ANTT)) -gt 0 ] && [ -z "$VERSION_ARG" ] && [ "$UPLOAD" = 0 ]; then
   echo ">> done — clean only"
   exit 0
 fi
 
 if [ "$UPLOAD" = 1 ]; then
   [ -n "${UV_PUBLISH_TOKEN:-}" ] \
-    || die "UV_PUBLISH_TOKEN is not set — create a PyPI API token (pypi.org → Account → API tokens) and export it"
+    || die "UV_PUBLISH_TOKEN is not set — create a PyPI API token with access to pyantt-binary (pypi.org → Account → API tokens) and export it"
 fi
 
 command -v git >/dev/null || die "git not found"
@@ -161,38 +135,26 @@ command -v uv >/dev/null || die "uv not found"
 command -v python3 >/dev/null || die "python3 not found"
 command -v curl >/dev/null || die "curl not found"
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] \
-  || die "this script builds the macOS arm64 wheel — run it on Apple Silicon (this is $(uname -sm))"
+  || die "this script builds the macOS arm64 payload — run it on Apple Silicon (this is $(uname -sm))"
 
 VERSION_FILE=src/pyantt/__init__.py
 [ -f "$VERSION_FILE" ] || die "$VERSION_FILE not found"
 BASE_VERSION="$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' "$VERSION_FILE")"
 [ -n "$BASE_VERSION" ] || die "no __version__ found in $VERSION_FILE"
 
-if [ "$CHANNEL" = stable ]; then
-  [ -n "$VERSION_ARG" ] || die "stable needs a version — vX.Y.Z"
-  SEMVER="${VERSION_ARG#v}"
-  [[ "$SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
-    || die "'$VERSION_ARG' is not a valid semver — expected vX.Y.Z"
-  TAG="v$SEMVER"
-  [ -n "$DIST_VERSION" ] || DIST_VERSION="$SEMVER"
-  DIST_NAME="pyantt"
-else
-  [ -z "$VERSION_ARG" ] \
-    || die "positional version is only for stable — use --version with --channel rolling"
-  TODAY="$(date -u +%Y%m%d)"
-  [ -n "$DIST_VERSION" ] || DIST_VERSION="${BASE_VERSION}.post${TODAY}"
-  DIST_NAME="pyantt-rolling"
-fi
+[ -n "$VERSION_ARG" ] || die "a version is required — vX.Y.Z"
+SEMVER="${VERSION_ARG#v}"
+[[ "$SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+  || die "'$VERSION_ARG' is not a valid semver — expected vX.Y.Z"
+TAG="v$SEMVER"
+DIST_VERSION="$SEMVER"
+DIST_NAME="pyantt-binary"
 
-[[ "$DIST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
-  || die "dist version '$DIST_VERSION' doesn't look like a release version"
-
-echo ">> channel=$CHANNEL dist=$DIST_NAME version=$DIST_VERSION"
+echo ">> dist=$DIST_NAME version=$DIST_VERSION"
 
 # --- reuse an already-built wheel --------------------------------------
-WHEEL_DIST_NAME="${DIST_NAME//-/_}"
 shopt -s nullglob
-WHEEL_MATCHES=("$DIST_DIR"/${WHEEL_DIST_NAME}-${DIST_VERSION}-*.whl)
+WHEEL_MATCHES=("$DIST_DIR"/pyantt_binary-${DIST_VERSION}-*.whl)
 shopt -u nullglob
 
 if [ ${#WHEEL_MATCHES[@]} -gt 0 ]; then
@@ -205,21 +167,17 @@ else
   command -v cargo >/dev/null \
     || die "cargo not found — install rustup (only needed to build antt)"
 
-  if [ "$CHANNEL" = stable ]; then
-    # The wheel embeds the working tree — it must be the released code.
-    [ "$BASE_VERSION" = "$SEMVER" ] \
-      || die "__version__ is $BASE_VERSION but the wheel is for $SEMVER — check out the release commit first"
-    if [ -n "$(git status --porcelain | grep -v '^??')" ]; then
-      die "uncommitted changes to tracked files — the wheel must be built from a clean tree"
-    fi
-    git rev-parse -q --verify "refs/tags/$TAG" >/dev/null \
-      || echo ">> warning: tag $TAG not found locally — is $SEMVER actually released?" >&2
-    ANTT_SHA="$(sed -nE 's/^sha=([0-9a-f]{40})/\1/p' .github/antt-pin)"
-    [ -n "$ANTT_SHA" ] || die "no sha= in .github/antt-pin"
-  else
-    ANTT_SHA="$(git ls-remote https://github.com/anthropics/rattle.git refs/heads/main | cut -f1)"
-    [ -n "$ANTT_SHA" ] || die "could not resolve rattle main HEAD"
+  # The payload records the release's antt pin — it must be built from
+  # the released tree.
+  [ "$BASE_VERSION" = "$SEMVER" ] \
+    || die "__version__ is $BASE_VERSION but the wheel is for $SEMVER — check out the release commit first"
+  if [ -n "$(git status --porcelain | grep -v '^??')" ]; then
+    die "uncommitted changes to tracked files — the wheel must be built from a clean tree"
   fi
+  git rev-parse -q --verify "refs/tags/$TAG" >/dev/null \
+    || echo ">> warning: tag $TAG not found locally — is $SEMVER actually released?" >&2
+  ANTT_SHA="$(sed -nE 's/^sha=([0-9a-f]{40})/\1/p' .github/antt-pin)"
+  [ -n "$ANTT_SHA" ] || die "no sha= in .github/antt-pin"
   echo ">> building antt@$ANTT_SHA"
 
   # --- rattle checkout + antt build -------------------------------------
@@ -254,20 +212,14 @@ else
     echo ">> antt@$ANTT_SHA already built — reusing"
   fi
 
-  # --- stage payload + build wheel --------------------------------------
-  uv run --no-project --python 3.12 python scripts/stage_native.py \
-    --from-rattle "$RATTLE_DIR" \
-    --antt-bin "$RATTLE_DIR/antt/target/release/antt" \
-    --sha "$ANTT_SHA" \
-    --out "$NATIVE_DIR"
-
+  # --- package the payload wheel ----------------------------------------
   rm -rf "$DIST_DIR"
   mkdir -p "$DIST_DIR"
-  export PYANTT_NATIVE_DIR="$NATIVE_DIR"
-  export PYANTT_WHEEL_TAG="$WHEEL_TAG"
-  export PYANTT_DIST_NAME="$DIST_NAME"
-  export PYANTT_VERSION="$DIST_VERSION"
-  uv build --wheel -o "$DIST_DIR"
+  uv run --no-project --python 3.12 python scripts/build_pybinary.py \
+    --antt-bin "$RATTLE_DIR/antt/target/release/antt" \
+    --version "$DIST_VERSION" \
+    --tag "$WHEEL_TAG" \
+    --out "$DIST_DIR"
   ls -la "$DIST_DIR"
 
   WHEEL="$(ls "$DIST_DIR"/*.whl)"
@@ -286,11 +238,13 @@ else
     echo ">> warning: $DIST_NAME $DIST_VERSION does not exist on PyPI yet —" >&2
     echo "   this upload will create it with ONLY the macOS wheel." >&2
   fi
-  uv publish "$DIST_DIR"
+  # Publish only this wheel — temp/dist-macos may hold stale artifacts
+  # from earlier runs that must not be re-uploaded.
+  uv publish "$WHEEL"
 fi
 
-# Attach to the GitHub Release when one exists (stable tags only).
-if [ "$CHANNEL" = stable ] && [ "$UPLOAD" = 1 ] \
+# Attach to the GitHub Release when one exists.
+if [ "$UPLOAD" = 1 ] \
    && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
   resolve_push_target || true
   if [ -n "${OWNER_REPO:-}" ] \
