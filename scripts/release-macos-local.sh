@@ -21,9 +21,10 @@
 #      toolchain (cargo's target/ cache makes rebuilds incremental),
 #      and packages the binary via scripts/build_pybinary.py
 #      (py3-none-macosx_11_0_arm64).
-#   2. With --upload, publishes to PyPI via `uv publish` — needs
-#      UV_PUBLISH_TOKEN with access to the pyantt-binary project (OIDC
-#      trusted publishing only works inside GitHub Actions) — and
+#   2. With --upload, publishes to PyPI via `uv publish` — needs a PyPI
+#      API token with access to the pyantt-binary project (OIDC
+#      trusted publishing only works inside GitHub Actions); taken
+#      from UV_PUBLISH_TOKEN or prompted for interactively — and
 #      attaches the wheel to the GitHub Release when one exists.
 #
 # Usage: scripts/release-macos-local.sh vX.Y.Z [--upload]
@@ -39,7 +40,8 @@
 #                       (default: ~/src/rattle-stable)
 #   PYANTT_RATTLE_SYNC_DIR  bare repo for scripts/sync_rattle_fork.sh
 #                       (default: <repo>/temp/rattle-fork-sync.git)
-#   UV_PUBLISH_TOKEN    PyPI API token for pyantt-binary — required with --upload
+#   UV_PUBLISH_TOKEN    PyPI API token for pyantt-binary — with --upload;
+#                       prompted interactively when unset on a TTY
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
@@ -82,9 +84,10 @@ file — a warning is printed first.
 
 Requirements: git, uv, python3, curl; cargo (rustup shim — the pinned
 nightly comes from rattle/antt/rust-toolchain.toml) only when a build
-is needed; for publishing, UV_PUBLISH_TOKEN (with pyantt-binary
-access) and an authenticated gh (GitHub Release attach is
-best-effort). macOS arm64 host.
+is needed; for publishing, a PyPI API token for pyantt-binary
+(UV_PUBLISH_TOKEN, or prompted for when unset on a TTY) and an
+authenticated gh (GitHub Release attach is best-effort). macOS arm64
+host.
 EOF
 }
 
@@ -125,9 +128,24 @@ if [ $((CLEAN_WHEEL + CLEAN_ANTT)) -gt 0 ] && [ -z "$VERSION_ARG" ] && [ "$UPLOA
   exit 0
 fi
 
-if [ "$UPLOAD" = 1 ]; then
-  [ -n "${UV_PUBLISH_TOKEN:-}" ] \
-    || die "UV_PUBLISH_TOKEN is not set — create a PyPI API token with access to pyantt-binary (pypi.org → Account → API tokens) and export it"
+if [ "$UPLOAD" = 1 ] && [ -z "${UV_PUBLISH_TOKEN:-}" ]; then
+  if [ -t 0 ]; then
+    echo ">> UV_PUBLISH_TOKEN is not set." >&2
+    echo "   Create a PyPI API token with access to pyantt-binary" >&2
+    echo "   (pypi.org → Account → API tokens) and paste it below —" >&2
+    echo "   input is hidden." >&2
+    printf "   Token: " >&2
+    if ! read -rs UV_PUBLISH_TOKEN; then
+      echo >&2
+      die "no token read — aborted"
+    fi
+    echo >&2
+    UV_PUBLISH_TOKEN="${UV_PUBLISH_TOKEN//[[:space:]]/}"
+    [ -n "$UV_PUBLISH_TOKEN" ] || die "empty token — aborted"
+    export UV_PUBLISH_TOKEN
+  else
+    die "UV_PUBLISH_TOKEN is not set and stdin is not a TTY — export it, or run interactively to be prompted"
+  fi
 fi
 
 command -v git >/dev/null || die "git not found"
@@ -234,10 +252,8 @@ elif curl -fsS "https://pypi.org/pypi/$DIST_NAME/$DIST_VERSION/json" 2>/dev/null
      | grep -qxF "$WHEEL_NAME"; then
   echo ">> $WHEEL_NAME is already on PyPI — nothing to upload"
 else
-  if ! curl -fsS "https://pypi.org/pypi/$DIST_NAME/$DIST_VERSION/json" >/dev/null 2>&1; then
-    echo ">> warning: $DIST_NAME $DIST_VERSION does not exist on PyPI yet —" >&2
-    echo "   this upload will create it with ONLY the macOS wheel." >&2
-  fi
+  echo ">> warning: $DIST_NAME $DIST_VERSION does not exist on PyPI yet —" >&2
+  echo "   this upload will create it with ONLY the macOS wheel." >&2
   # Publish only this wheel — temp/dist-macos may hold stale artifacts
   # from earlier runs that must not be re-uploaded.
   uv publish "$WHEEL"
