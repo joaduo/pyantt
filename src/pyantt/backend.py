@@ -35,6 +35,7 @@ from .ir import (
     LoopHelper,
     Sort,
     SpecDecl,
+    SpecKind,
     Ty,
     WhileLoopHelper,
     dead_expr,
@@ -908,7 +909,7 @@ class _Renderer:
         binders = " ".join(param_names[p.name] for p in decl.params)
         lines.append(f"{abbrev_name} {binders} = ({self.render(decl.body)})".rstrip())
         lines.append("")
-        if decl.kind == "lemma" and proof_name is not None:
+        if decl.kind == SpecKind.LEMMA and proof_name is not None:
             telescope = [
                 f"({param_names[p.name]} : {self._ty(p.ty)})" for p in decl.params
             ]
@@ -4839,7 +4840,7 @@ def render_project(
         lemma_proof_names = {
             d.name: sanitize(f"{spec_abbrev_names[d.name]}_proof", used_names)
             for d in spec_decls
-            if d.kind == "lemma"
+            if d.kind == SpecKind.LEMMA
         }
         antt_names: dict[str, str] = {}
         for fn in fns:
@@ -5117,7 +5118,7 @@ def render_project(
             s_params = {p.name: sanitize(p.name, s_used) for p in d.params}
             proof_name = (
                 lemma_proof_names[d.name]
-                if d.kind == "lemma" and d.proof is None
+                if d.kind == SpecKind.LEMMA and d.proof is None
                 else None
             )
             chunks.append(
@@ -5125,7 +5126,7 @@ def render_project(
                     d, spec_abbrev_names[d.name], proof_name, s_params
                 )
             )
-            if d.kind == "lemma":
+            if d.kind == SpecKind.LEMMA:
                 if d.proof is not None:
                     renderer.ctx.lemmas.append(
                         (d.proof.decl, ref_mods[d.proof.path])

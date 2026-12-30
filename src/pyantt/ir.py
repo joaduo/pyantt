@@ -812,6 +812,13 @@ class Function:
         return CalleeRef(self.module, self.name)
 
 
+class SpecKind:
+    """`SpecDecl.kind` tags — which `@pa.*` decorator produced the decl."""
+
+    SPEC = "spec"
+    LEMMA = "lemma"
+
+
 @dataclasses.dataclass(frozen=True)
 class SpecDecl:
     """A `@pa.spec` / `@pa.lemma` declaration: a named, reusable contract
@@ -832,7 +839,7 @@ class SpecDecl:
     """
 
     name: str  # the application/emitted name (`name=` kwarg or python name)
-    kind: str  # "spec" | "lemma"
+    kind: str  # a `SpecKind` tag
     params: tuple[Param, ...]
     body: Expr  # PROP-sorted proposition
     proof: AnttRef | None = None  # lemma only: external `path.antt#decl`

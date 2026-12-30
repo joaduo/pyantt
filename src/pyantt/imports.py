@@ -45,6 +45,21 @@ class ImportKind:
     OUTSIDE = "outside"
 
 
+class SymbolKind:
+    """`_Package.resolve_symbol` result tags — what an attribute of a
+    package module resolves to (payload shapes are documented on
+    `resolve_symbol` in frontend.py)."""
+
+    FN = "fn"
+    SPEC = "spec"
+    RECORD = "record"
+    BADRECORD = "badrecord"
+    MODULE = "module"
+    NONCONTRACT = "noncontract"
+    OUTSIDE = "outside"
+    UNKNOWN = "unknown"
+
+
 @dataclasses.dataclass(frozen=True)
 class Import:
     """What one `import`/`from` statement binds a module-level name to."""

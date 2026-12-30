@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .errors import Loc, PyanttError
-from .imports import Import, ImportKind
+from .imports import Import, ImportKind, SymbolKind
 from .ir import (
     LFOLD_ACC,
     LFOLD_ELEM,
@@ -268,18 +268,18 @@ def _imported_ty(binding: Import, name: str, what: str, loc: Loc, pkg) -> Ty:
 def _module_ty(mod: str, attr: str, what: str, loc: Loc, pkg) -> Ty:
     """A record type `m.X` resolved inside the checked package."""
     kind, payload = pkg.resolve_symbol(mod, attr)
-    if kind == "record":
+    if kind == SymbolKind.RECORD:
         return payload
-    if kind == "badrecord":
+    if kind == SymbolKind.BADRECORD:
         raise PyanttError(payload, loc)
-    if kind == "outside":
+    if kind == SymbolKind.OUTSIDE:
         raise PyanttError(
             f"`{mod}.{attr}` comes from `import {payload}` — "
             f"`{payload}` is outside the checked root, so it can't be "
             f"a type for {what}",
             loc,
         )
-    if kind == "unknown":
+    if kind == SymbolKind.UNKNOWN:
         raise PyanttError(f"module `{mod}` has no `{attr}`", loc)
     raise PyanttError(
         f"`{mod}.{attr}` is not a supported type — it can't annotate {what}",
@@ -1524,13 +1524,13 @@ def _symbol_spec_call(
     """`attr` of module `mod` applied in a contract — a @pa.spec/@pa.lemma
     application, a record literal, or a rejection for the other kinds."""
     kind, payload = ctx.pkg.resolve_symbol(mod, attr)
-    if kind == "spec":
+    if kind == SymbolKind.SPEC:
         ref, params = payload
         return Expr(
             ExprKind.SPECREF, Sort.PROP, value=ref,
             children=_spec_args(display, params, node, ctx, loc), loc=loc,
         )
-    if kind == "record":
+    if kind == SymbolKind.RECORD:
         if payload.kind == TyKind.BINT:
             return bounded_literal(
                 display, payload, node.args, node.keywords,
@@ -1540,21 +1540,21 @@ def _symbol_spec_call(
             display, payload, node.args, node.keywords,
             lambda a, _fty: _translate(a, ctx), loc,
         )
-    if kind == "badrecord":
+    if kind == SymbolKind.BADRECORD:
         raise PyanttError(payload, loc)
-    if kind == "fn":
+    if kind == SymbolKind.FN:
         raise PyanttError(
             f"`{display}` is a @pyantt.contract function — it composes in "
             "bodies, not inside contract expressions",
             loc,
         )
-    if kind == "module":
+    if kind == SymbolKind.MODULE:
         raise PyanttError(
             f"`{display}` is a module — apply a spec on it: "
             f"`{display}.<spec>(...)`",
             loc,
         )
-    if kind == "noncontract":
+    if kind == SymbolKind.NONCONTRACT:
         raise PyanttError(
             f"`{display}` is not a @pa.spec/@pa.lemma — only specs apply "
             "in contract expressions",

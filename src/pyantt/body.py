@@ -64,7 +64,7 @@ from .contracts import (
     _translate,
 )
 from .errors import Loc, PyanttError
-from .imports import Import, ImportKind
+from .imports import Import, ImportKind, SymbolKind
 from .ir import (
     CalleeRef,
     Expr,
@@ -1626,10 +1626,10 @@ class BodyCompiler:
         """A call to `attr` of module `mod` — contract function, record
         constructor, or a clear rejection for the other symbol kinds."""
         kind, payload = self.pkg.resolve_symbol(mod, attr)
-        if kind == "fn":
+        if kind == SymbolKind.FN:
             ref, sig = payload
             return self._contract_call(ref, sig, display, node, env, loc)
-        if kind == "record":
+        if kind == SymbolKind.RECORD:
             if payload.kind == TyKind.BINT:
                 return bounded_literal(
                     display, payload, node.args, node.keywords,
@@ -1645,25 +1645,25 @@ class BodyCompiler:
                 ),
                 loc,
             )
-        if kind == "badrecord":
+        if kind == SymbolKind.BADRECORD:
             raise PyanttError(payload, loc)
-        if kind == "spec":
+        if kind == SymbolKind.SPEC:
             raise PyanttError(
                 f"`{display}` is a @pa.spec/@pa.lemma proposition — it "
                 "applies inside contracts, not bodies",
                 loc,
             )
-        if kind == "module":
+        if kind == SymbolKind.MODULE:
             raise PyanttError(
                 f"`{display}` is a module — modules aren't callable", loc
             )
-        if kind == "noncontract":
+        if kind == SymbolKind.NONCONTRACT:
             raise PyanttError(
                 f"`{display}` is not a @pyantt.contract function — only "
                 "contract functions compose across modules",
                 loc,
             )
-        if kind == "outside":
+        if kind == SymbolKind.OUTSIDE:
             raise PyanttError(
                 f"`{display}` comes from `import {payload}` — "
                 f"`{payload}` is outside the checked root, so the "

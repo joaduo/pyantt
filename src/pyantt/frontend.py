@@ -29,7 +29,7 @@ from .contracts import (
     translate_contract,
 )
 from .errors import Loc, PyanttError
-from .imports import Import, ImportKind, ModuleIndex, scan_imports
+from .imports import Import, ImportKind, ModuleIndex, SymbolKind, scan_imports
 from .ir import (
     AnttRef,
     CalleeRef,
@@ -40,6 +40,7 @@ from .ir import (
     Signature,
     Sort,
     SpecDecl,
+    SpecKind,
     Ty,
 )
 from .warnings import (
@@ -113,15 +114,15 @@ class _Package:
     def resolve_symbol(self, mod: str, attr: str, _seen: tuple = ()):
         """Classify `attr` of module `mod` -> ``(kind, payload)``:
 
-        - ``"fn"``         → ``(CalleeRef, Signature)`` — a contract call
-        - ``"spec"``       → ``(CalleeRef, params)`` — a spec application
-        - ``"record"``     → ``Ty`` — a record constructor / annotation
-        - ``"badrecord"``  → ``str`` rejection message
-        - ``"module"``     → dotted name — `attr` is a submodule
-        - ``"noncontract"``→ a def/class that isn't verifiable
-        - ``"outside"``    → written module — `attr` re-exports an
+        - ``SymbolKind.FN``         → ``(CalleeRef, Signature)`` — a contract call
+        - ``SymbolKind.SPEC``       → ``(CalleeRef, params)`` — a spec application
+        - ``SymbolKind.RECORD``     → ``Ty`` — a record constructor / annotation
+        - ``SymbolKind.BADRECORD``  → ``str`` rejection message
+        - ``SymbolKind.MODULE``     → dotted name — `attr` is a submodule
+        - ``SymbolKind.NONCONTRACT``→ a def/class that isn't verifiable
+        - ``SymbolKind.OUTSIDE``    → written module — `attr` re-exports an
           import from outside the checked root
-        - ``"unknown"``    → `mod` has no such name
+        - ``SymbolKind.UNKNOWN``    → `mod` has no such name
 
         `mod` is a file module or a package (`""` is the root package,
         whose symbols live in `__init__.py`); packages prefer symbols
@@ -131,21 +132,25 @@ class _Package:
         if (mod, attr) in _seen:
             # chasing re-export bindings looped back (`from . import x`
             # binding x, or a symbol cycle) — nothing definable here
-            return "unknown", None
+            return SymbolKind.UNKNOWN, None
         file_mod = mod or "__init__"
         if file_mod in self.index.files:
             unit = self.load(file_mod)
             sig = unit.sigs.get(attr)
             if sig is not None:
-                return "fn", (CalleeRef(file_mod, attr), sig)
+                return SymbolKind.FN, (CalleeRef(file_mod, attr), sig)
             params = unit.spec_sigs.get(attr)
             if params is not None:
-                return "spec", (CalleeRef(file_mod, attr), params)
+                return SymbolKind.SPEC, (CalleeRef(file_mod, attr), params)
             rec = unit.records.get(attr)
             if rec is not None:
-                return ("record", rec) if isinstance(rec, Ty) else ("badrecord", rec)
+                return (
+                    (SymbolKind.RECORD, rec)
+                    if isinstance(rec, Ty)
+                    else (SymbolKind.BADRECORD, rec)
+                )
             if attr in unit.defs:
-                return "noncontract", None
+                return SymbolKind.NONCONTRACT, None
             b = unit.bindings.get(attr)
             if b is not None:
                 if b.kind == ImportKind.SYMBOL:
@@ -153,12 +158,12 @@ class _Package:
                         b.module, b.attr, (*_seen, (mod, attr))
                     )
                 if b.kind == ImportKind.MODULE:
-                    return "module", b.module
-                return "outside", b.module
+                    return SymbolKind.MODULE, b.module
+                return SymbolKind.OUTSIDE, b.module
         cand = f"{mod}.{attr}" if mod else attr
         if cand in self.index.files or self.index.is_package(cand):
-            return "module", cand
-        return "unknown", None
+            return SymbolKind.MODULE, cand
+        return SymbolKind.UNKNOWN, None
 
 
 def parse_package(
@@ -531,10 +536,10 @@ def _pyantt_names(tree: ast.Module) -> tuple[
             for alias in node.names:
                 if alias.name == "contract":
                     contract_names.add(alias.asname or "contract")
-                elif alias.name == "spec":
-                    spec_names.add(alias.asname or "spec")
-                elif alias.name == "lemma":
-                    lemma_names.add(alias.asname or "lemma")
+                elif alias.name == SpecKind.SPEC:
+                    spec_names.add(alias.asname or SpecKind.SPEC)
+                elif alias.name == SpecKind.LEMMA:
+                    lemma_names.add(alias.asname or SpecKind.LEMMA)
                 elif alias.name == "tactics":
                     tactics_names.add(alias.asname or "tactics")
                 elif alias.name == "unfolds":
@@ -834,12 +839,12 @@ def _spec_decorator(
         kind: str | None = None
         if isinstance(target, ast.Name):
             if target.id in spec_names:
-                kind = "spec"
+                kind = SpecKind.SPEC
             elif target.id in lemma_names:
-                kind = "lemma"
+                kind = SpecKind.LEMMA
         elif (
             isinstance(target, ast.Attribute)
-            and target.attr in ("spec", "lemma")
+            and target.attr in (SpecKind.SPEC, SpecKind.LEMMA)
             and isinstance(target.value, ast.Name)
             and target.value.id in module_aliases
         ):
@@ -875,7 +880,7 @@ def _spec_kwargs(
                     Loc.from_node(kw),
                 )
         elif kw.arg == "proof":
-            if kind != "lemma":
+            if kind != SpecKind.LEMMA:
                 raise PyanttError("`proof=` is only valid on @pa.lemma", Loc.from_node(kw))
             if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)):
                 raise PyanttError(
