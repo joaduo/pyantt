@@ -44,7 +44,7 @@ from .ir import (
     dead_expr,
     tys_compatible,
 )
-from .loops import analyze_list_for
+from .list_loops import analyze_list_for
 
 INT_BINOPS = {
     ast.Add: "+",
