@@ -129,6 +129,9 @@ cargo build --release -p antt        # ~15 min first time; workspace root is ant
 - Output binary: `antt/target/release/antt` (~48 MB).
 - Then either `export ANTT_HOME=/path/to/rattle/antt ANTT_BIN=/path/to/rattle/antt/target/release/antt`
   or just put `antt` on PATH.
+- Insurance fork: `github.com/joaduo/rattle` mirrors upstream — kept fresh
+  by `scripts/sync_rattle_fork.sh` (fast-forward only; refuses if upstream
+  rewrites history). Everything still builds against `anthropics/rattle`.
 
 ### macOS caveats (aarch64 build is unofficial)
 
