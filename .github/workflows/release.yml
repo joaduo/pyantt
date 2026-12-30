@@ -5,35 +5,36 @@ name: release
 # attached. Triggered ONLY by workflow_dispatch — scripts/release.sh
 # pushes the tag and then runs:
 #
-#   gh workflow run release.yml --ref vX.Y.Z -f channel=stable
+#   gh workflow run release.yml --ref vX.Y.Z
 #
-# A semver tag ref (vX.Y.Z matching __version__ at that commit) is the
-# stable lane; any other ref (e.g. main) is the rolling/emergency lane
-# driven by the `channel` input.
+# The ref must be a semver tag (vX.Y.Z) matching __version__ at that
+# commit — stable releases only. The rolling channel is paused while
+# upstream rattle is dormant; when it returns it ships as GitHub
+# Release assets, never as a PyPI project.
 #
-# The macOS wheel backend is selected per-run: the `macos_runs_on`
+# Two PyPI projects are published per release:
+#   pyantt          — sdist (auditable, binary-free) + py3-none-any
+#                     wheel (code + AnTT libs; `emit` works, `check`
+#                     needs a user antt)
+#   pyantt-binary   — platform payload wheels (pyantt/_native/bin/antt)
+#                     pulled in by `pip install pyantt[binary]`
+#
+# The macOS payload backend is selected per-run: the `macos_runs_on`
 # input overrides the PYANTT_MACOS_RUNS_ON repository variable; both
-# empty skips wheels-macos. Values are runs-on strings — a GitHub
-# image (macos-latest, macos-15, …) or a self-hosted runner label
-# (pyantt-mac). See docs/release.md.
+# empty skips binary-macos (the pure wheel still covers macOS for
+# emit/show; `check` there needs a user antt until the payload lands).
+# Values are runs-on strings — a GitHub image (macos-latest, macos-15, …)
+# or a self-hosted runner label (pyantt-mac). See docs/release.md.
 #
-# Requires pending/registered trusted publishers on PyPI for each
-# distribution (`pyantt`, `pyantt-rolling`) before its first publish.
+# Requires pending/registered trusted publishers on PyPI for BOTH
+# projects (`pyantt`, `pyantt-binary`) — same repo, same workflow file —
+# before the first publish.
 
 on:
   workflow_dispatch:
     inputs:
-      channel:
-        description: "Which artifacts to publish (stable/all require a matching semver tag ref)"
-        required: true
-        default: stable
-        type: choice
-        options:
-          - stable
-          - rolling
-          - all
       macos_runs_on:
-        description: "runs-on for the macOS wheel — overrides PYANTT_MACOS_RUNS_ON"
+        description: "runs-on for the macOS payload wheel — overrides PYANTT_MACOS_RUNS_ON"
         required: false
         type: string
         default: ""
@@ -50,58 +51,31 @@ jobs:
     name: verify
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      channel: ${{ steps.check.outputs.channel }}
-      wheel-pattern: ${{ steps.check.outputs.wheel-pattern }}
-      is_tag: ${{ steps.check.outputs.is_tag }}
     steps:
       - uses: actions/checkout@v7
-      - name: Resolve the channel and check the ref
-        id: check
+      - name: Check the ref is the release tag
         shell: bash
         run: |
-          channel="${{ inputs.channel }}"
           ref_name="${{ github.ref_name }}"
-          case "$channel" in
-            stable|rolling|all) ;;
-            *) echo "::error::unknown channel '$channel'"; exit 1 ;;
-          esac
-          is_tag=false
-          if [[ "$ref_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            is_tag=true
+          if [[ ! "$ref_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release requires a semver tag ref (got '$ref_name')"
+            exit 1
           fi
-          if [ "$channel" != rolling ]; then
-            # stable/all publish the pyantt dist — the ref must be the
-            # semver tag matching __version__ at that commit.
-            if [ "$is_tag" != true ]; then
-              echo "::error::channel '$channel' requires a semver tag ref (got '$ref_name')"
-              exit 1
-            fi
-            version="$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' src/pyantt/__init__.py)"
-            if [ -z "$version" ]; then
-              echo "::error::could not read __version__ from src/pyantt/__init__.py"
-              exit 1
-            fi
-            if [ "$ref_name" != "v$version" ]; then
-              echo "::error::ref '$ref_name' does not match __version__ '$version'"
-              exit 1
-            fi
+          version="$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' src/pyantt/__init__.py)"
+          if [ -z "$version" ]; then
+            echo "::error::could not read __version__ from src/pyantt/__init__.py"
+            exit 1
           fi
-          case "$channel" in
-            stable)  wheel_pattern='pyantt-stable-*' ;;
-            rolling) wheel_pattern='pyantt-rolling-*' ;;
-            all)     wheel_pattern='pyantt-*' ;;
-          esac
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-          echo "wheel-pattern=$wheel_pattern" >> "$GITHUB_OUTPUT"
-          echo "is_tag=$is_tag" >> "$GITHUB_OUTPUT"
-          echo "channel=$channel ref=$ref_name wheels=$wheel_pattern is_tag=$is_tag"
+          if [ "$ref_name" != "v$version" ]; then
+            echo "::error::ref '$ref_name' does not match __version__ '$version'"
+            exit 1
+          fi
+          echo "releasing $ref_name (pyantt $version + pyantt-binary $version)"
 
   package:
     needs: verify
     uses: ./.github/workflows/package.yml
     with:
-      channels: ${{ needs.verify.outputs.channel }}
       # inputs.macos_runs_on (per-dispatch override) wins over the
       # PYANTT_MACOS_RUNS_ON repo variable; both empty skips the job.
       macos_runs_on: ${{ inputs.macos_runs_on || vars.PYANTT_MACOS_RUNS_ON || '' }}
@@ -114,54 +88,60 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # Explicit names for the pyantt artifacts — a `pyantt-*` pattern
+      # would also swallow the pyantt-binary-* payload artifacts.
       - name: Collect the sdist
-        if: needs.verify.outputs.channel == 'stable'
         uses: actions/download-artifact@v4
         with:
           name: pyantt-sdist
-          path: dist
+          path: dist-pyantt
 
-      - name: Collect the wheels
+      - name: Collect the pure wheel
         uses: actions/download-artifact@v4
         with:
-          pattern: ${{ needs.verify.outputs.wheel-pattern }}
-          path: dist
+          name: pyantt-pure
+          path: dist-pyantt
+
+      - name: Collect the pyantt-binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pyantt-binary-*
+          path: dist-binary
           merge-multiple: true
 
       - name: Show the files being published
-        run: ls -la dist/
+        run: ls -la dist-pyantt/ dist-binary/
 
-      - name: Publish to PyPI
+      # One publish call per PyPI project: each gh-action-pypi-publish
+      # step carries its own OIDC token and PyPI validates it against
+      # that project's trusted publisher (same repo + workflow).
+      - name: Publish pyantt to PyPI
         uses: pypa/gh-action-pypi-publish@release-v1
         with:
-          packages-dir: dist/
-          # A re-dispatch (e.g. retry that adds a missing macOS wheel)
-          # must not fail on files already uploaded — PyPI accepts new
-          # filenames on an existing version.
+          packages-dir: dist-pyantt/
+          # A re-dispatch (e.g. retry that adds a missing macOS payload
+          # wheel) must not fail on files already uploaded — PyPI accepts
+          # new filenames on an existing version.
+          skip-existing: true
+
+      - name: Publish pyantt-binary to PyPI
+        uses: pypa/gh-action-pypi-publish@release-v1
+        with:
+          packages-dir: dist-binary/
           skip-existing: true
 
   github-release:
     name: GitHub release
     needs: [verify, package, publish]
-    # Only real version tags get a GitHub Release — rolling dispatches
-    # on main produce wheels but no release entry.
-    if: needs.verify.outputs.is_tag == 'true' && needs.verify.outputs.channel != 'rolling'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Collect the sdist
-        if: needs.verify.outputs.channel == 'stable'
+      - name: Collect all artifacts
         uses: actions/download-artifact@v4
         with:
-          name: pyantt-sdist
-          path: dist
-
-      - name: Collect the wheels
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ${{ needs.verify.outputs.wheel-pattern }}
+          pattern: pyantt-*
           path: dist
           merge-multiple: true
 
