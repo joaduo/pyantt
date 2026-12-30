@@ -108,21 +108,32 @@ a release that already went out without the macOS file (PyPI accepts
 new filenames on an existing version).
 
 ```sh
-scripts/release-macos-local.sh v0.2.0                    # pyantt 0.2.0 (stable antt)
+scripts/release-macos-local.sh v0.2.0                    # build pyantt 0.2.0 wheel
+scripts/release-macos-local.sh v0.2.0 --upload           # build (or reuse) + publish
 scripts/release-macos-local.sh --channel rolling         # pyantt-rolling <base>.post<today>
-scripts/release-macos-local.sh v0.2.0 --no-upload        # build only
+scripts/release-macos-local.sh --clean-wheel             # wipe temp/dist-macos
+scripts/release-macos-local.sh --clean-antt-cargo        # wipe the channel's cargo target/
 ```
 
-`--channel` picks the antt source: `stable` (default) uses the pinned
-`.github/antt-pin` sha; `rolling` tracks rattle `main` (`--version`
-overrides the computed `.post<date>` — e.g. to match a version CI
-already published).
+Without `--upload` the script only builds (or reuses) the wheel —
+publishing is always opt-in. `--channel` picks the antt source:
+`stable` (default) uses the pinned `.github/antt-pin` sha; `rolling`
+tracks rattle `main` (`--version` overrides the computed `.post<date>`
+— e.g. to match a version CI already published).
 
-What it does: resolves the antt ref, fetches `anthropics/rattle` into
-a dedicated checkout, builds antt with the pinned nightly toolchain
-(`cargo`'s `target/` cache makes rebuilds incremental), stages the
-payload with `stage_native.py`, builds the wheel, and publishes with
-`uv publish`.
+A wheel already in `temp/dist-macos` for the requested dist+version is
+reused as-is — no rattle fetch, no cargo build — so `--upload` can
+publish a previously built wheel in seconds. `--clean-wheel` wipes
+`temp/dist-macos` to force a rebuild; `--clean-antt-cargo` wipes the
+channel's `~/src/rattle-<channel>/antt/target` cargo cache. Both
+clean flags also work standalone as a reset.
+
+When a build is needed it resolves the antt ref, fetches
+`anthropics/rattle` into a dedicated checkout, builds antt with the
+pinned nightly toolchain (`cargo`'s `target/` cache makes rebuilds
+incremental), stages the payload with `stage_native.py`, and builds
+the wheel; `--upload` then publishes with `uv publish` and attaches
+the file to the GitHub Release when one exists.
 
 Two rattle checkouts live in `~/src` — `rattle-stable` pinned at the
 `antt-pin` sha and `rattle-rolling` tracking `main` — each with its own
@@ -132,15 +143,14 @@ moves. `PYANTT_RATTLE_DIR` overrides the checkout for a run.
 
 Differences vs. the CI path:
 
-- **Needs `UV_PUBLISH_TOKEN`** — a PyPI API token (Account → API
-  tokens). OIDC trusted publishing only works inside GitHub Actions.
-- For stable it requires `__version__ ==` the requested version and a
+- **Needs `UV_PUBLISH_TOKEN` with `--upload`** — a PyPI API token
+  (Account → API tokens). OIDC trusted publishing only works inside
+  GitHub Actions.
+- Stable *builds* require `__version__ ==` the requested version and a
   clean tracked tree — the wheel embeds the working tree, so it must
-  be the release commit.
+  be the release commit (a wheel reuse skips both checks).
 - The wheel is also attached to the GitHub Release when one exists
   (`gh` authenticated).
-- `PYANTT_RATTLE_DIR` overrides the rattle checkout for a run
-  (defaults `~/src/rattle-stable`, `~/src/rattle-rolling`).
 
 Ordering is flexible: run it after `release.yml` finishes (the usual
 case), or any time — whichever upload lands first creates the PyPI

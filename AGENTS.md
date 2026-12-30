@@ -201,9 +201,11 @@ release, never sticky): no flags → var deleted → job skipped;
 alias. `scripts/release-macos-local.sh` is the no-runner path: it
 builds the macOS wheel locally (`--channel stable|rolling` → dedicated
 rattle checkouts `~/src/rattle-stable`/`~/src/rattle-rolling`, sparse +
-`cargo build -p antt` + `stage_native.py`) and publishes it with
+`cargo build -p antt` + `stage_native.py`), reuses an existing
+`temp/dist-macos` wheel when present, and `--upload` publishes it with
 `uv publish` (`UV_PUBLISH_TOKEN` — trusted publishing is Actions-only),
-adding the file to an existing PyPI version. `scripts/release.sh` is
+adding the file to an existing PyPI version; `--clean-wheel` /
+`--clean-antt-cargo` reset the wheel/cargo caches. `scripts/release.sh` is
 the tag cutter (bump `__version__` →
 `Release X.Y.Z` commit → annotated tag → push branch+tag to the GitHub
 mirror — the canonical remote stays the local gitserver);
