@@ -148,10 +148,11 @@ import pyantt as pa
 v = pa.var  # optional alias for the contract variables
 
 @pa.contract(
-    pa.requires(v.x >= 0, v.y >= 0),  # clause calls (positional, first)
     pa.ensures(v.result >= v.x),
     pa.ensures(v.result >= v.y),
-    ensures=v.result <= v.x + v.y,    # kwargs: one clause (or a tuple)
+    pa.ensures(
+        (v.result == v.x) or (v.result == v.y)
+    ),
 )
 def max_of(x: int, y: int) -> int:
     if x > y:
